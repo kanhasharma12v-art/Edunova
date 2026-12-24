@@ -234,6 +234,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let isMounted = true;
     let initialResolved = false;
 
+    // Safety timeout so the loading screen can never stay stuck indefinitely
+    const safetyTimer = window.setTimeout(() => {
+      if (isMounted && !initialResolved) {
+        console.warn('Auth initialization timed out; showing entry screen.');
+        initialResolved = true;
+        setLoading(false);
+      }
+    }, 5000);
+
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (!initialResolved) {
         setLoading(true);
@@ -399,6 +408,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     return () => {
       isMounted = false;
+      window.clearTimeout(safetyTimer);
       unsubscribe();
     };
   }, []);
@@ -505,7 +515,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (code === 'auth/popup-blocked') {
         errMsg = 'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.';
       } else if (code === 'auth/unauthorized-domain') {
-        errMsg = 'This app domain is not authorized in Firebase Auth. Please verify configuration.';
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        errMsg = `Domain "${host}" is not authorized in Firebase Authentication. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains, then try again.`;
       } else if (code === 'auth/network-request-failed') {
         errMsg = 'Network error while connecting to Google. Please check your connection and try again.';
       } else if (err?.message) {
@@ -594,7 +605,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!okJson || !data) {
         let errMsg = 'Authentication server returned an unexpected response. Please try again.';
         if (res.status === 404 || res.status === 405) {
-          errMsg = 'Authentication service is unreachable on this URL. Please open the app directly and try again.';
+          errMsg = 'Backend API (/api) is not running on this host. Deploy the Node backend (server.ts) or use the hosted app URL to log in as Admin.';
         } else if (res.status === 502 || res.status === 503 || res.status === 504) {
           errMsg = 'Authentication server is restarting. Please wait a moment and try again.';
         }
@@ -603,8 +614,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, error: errMsg };
       }
 
-      if (!res.ok || !data.success) {
-        const errorMsg = data.error || 'Access verification failed.';
+      if (!res.ok || !data.success || !data.token || !data.userProfile || !data.role) {
+        const errorMsg = data.error || 'Access verification failed. Incomplete response from server.';
         setAuthError(errorMsg);
         return {
           success: false,
@@ -687,12 +698,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const { okJson, data } = await safeReadJson(res);
       if (!okJson || !data) {
-        const msg = 'Verification server returned an unexpected response. Please try again.';
+        const msg =
+          res.status === 404 || res.status === 405
+            ? 'Backend API (/api) is not running on this host. Deploy the Node backend (server.ts) or use the hosted app URL to log in as Teacher.'
+            : 'Verification server returned an unexpected response. Please try again.';
         setAuthError(msg);
         return { success: false, error: msg };
       }
 
-      if (!res.ok || !data.success) {
+      if (!res.ok || !data.success || !data.token || !data.userProfile) {
         const msg = data.error || 'Unable to verify assignment code.';
         setAuthError(msg);
         return { success: false, error: msg, codeStatus: data.codeStatus };

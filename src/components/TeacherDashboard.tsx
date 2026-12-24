@@ -70,26 +70,38 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'solving' | 'solved'>('all');
   const [switching, setSwitching] = useState(false);
 
-  const perms = activeAssignment.permissions;
-  const subjectName = activeAssignment.subjectName;
-  const classLevel = activeAssignment.classLevel;
-  const stream = activeAssignment.stream;
-  const batchId = activeAssignment.batchId;
+  const rawPerms = activeAssignment?.permissions;
+  const perms = {
+    canManageDoubts: rawPerms?.canManageDoubts ?? true,
+    canScheduleClasses: rawPerms?.canScheduleClasses ?? true,
+    canStartLive: rawPerms?.canStartLive ?? true,
+    canManageMaterials: rawPerms?.canManageMaterials ?? true,
+    canViewAttendance: rawPerms?.canViewAttendance ?? true,
+    canViewProgress: rawPerms?.canViewProgress ?? true,
+    canManageRecordings: rawPerms?.canManageRecordings ?? true,
+  };
+  const subjectName = activeAssignment?.subjectName || 'Subject';
+  const subjectIdLower = (activeAssignment?.subjectId || '').toLowerCase();
+  const subjectNameLower = subjectName.toLowerCase();
+  const classLevel = activeAssignment?.classLevel || '';
+  const classLevelLower = classLevel.toLowerCase();
+  const stream = activeAssignment?.stream || '';
+  const batchId = activeAssignment?.batchId || '';
 
   // Defensive UI scoping (backend strictly enforces authorization)
   const scopedDoubts = doubts.filter(
     (d) =>
-      d.subjectId.toLowerCase() === activeAssignment.subjectId.toLowerCase() &&
-      (!d.classLevel || d.classLevel.toLowerCase() === classLevel.toLowerCase())
+      (d.subjectId || '').toLowerCase() === subjectIdLower &&
+      (!d.classLevel || d.classLevel.toLowerCase() === classLevelLower)
   );
   const scopedClasses = liveClasses.filter(
     (c) =>
-      c.subjectId.toLowerCase() === activeAssignment.subjectId.toLowerCase() &&
-      c.classLevel.toLowerCase() === classLevel.toLowerCase()
+      (c.subjectId || '').toLowerCase() === subjectIdLower &&
+      (c.classLevel || '').toLowerCase() === classLevelLower
   );
   const scopedRecordings = scopedClasses.filter((c) => c.status === 'AVAILABLE' || Boolean(c.recordingUrl));
   const scopedMaterials = materials.filter(
-    (m) => m.subject.toLowerCase() === subjectName.toLowerCase()
+    (m) => (m.subject || '').toLowerCase() === subjectNameLower
   );
   const todayStr = new Date().toISOString().split('T')[0];
 
@@ -451,7 +463,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                         : 'text-emerald-700 dark:text-emerald-400'
                     }`}
                   >
-                    {cls.status.toLowerCase()}
+                    {(cls.status || '').toLowerCase()}
                   </span>
                 </div>
               ))}

@@ -32,6 +32,7 @@ import { DoubtDetailModal } from './components/DoubtDetailModal';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { NotificationsModal } from './components/NotificationsModal';
 import { LiveClassesView } from './components/LiveClassesView';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { Loader2, GraduationCap } from 'lucide-react';
 import {
   Doubt,
@@ -1015,12 +1016,16 @@ function MainApp() {
   };
 
   // Role-based strict scoping for Teachers (zero access to other subjects)
+  const activeSubjectIdLower = (activeAssignment?.subjectId || '').toLowerCase();
+  const activeSubjectNameLower = (activeAssignment?.subjectName || '').toLowerCase();
+  const activeClassLevelLower = (activeAssignment?.classLevel || '').toLowerCase();
+
   const scopedDoubtsForRole =
     role === 'teacher' && activeAssignment
       ? doubts.filter(
           (d) =>
-            d.subjectId.toLowerCase() === activeAssignment.subjectId.toLowerCase() &&
-            (!d.classLevel || d.classLevel.toLowerCase() === activeAssignment.classLevel.toLowerCase())
+            (d.subjectId || '').toLowerCase() === activeSubjectIdLower &&
+            (!d.classLevel || d.classLevel.toLowerCase() === activeClassLevelLower)
         )
       : doubts;
 
@@ -1028,14 +1033,14 @@ function MainApp() {
     role === 'teacher' && activeAssignment
       ? liveClasses.filter(
           (c) =>
-            c.subjectId.toLowerCase() === activeAssignment.subjectId.toLowerCase() &&
-            c.classLevel.toLowerCase() === activeAssignment.classLevel.toLowerCase()
+            (c.subjectId || '').toLowerCase() === activeSubjectIdLower &&
+            (c.classLevel || '').toLowerCase() === activeClassLevelLower
         )
       : liveClasses;
 
   const scopedMaterialsForRole =
     role === 'teacher' && activeAssignment
-      ? materials.filter((m) => m.subject.toLowerCase() === activeAssignment.subjectName.toLowerCase())
+      ? materials.filter((m) => (m.subject || '').toLowerCase() === activeSubjectNameLower)
       : materials;
 
   const scopedNotificationsForRole =
@@ -1043,7 +1048,7 @@ function MainApp() {
       ? notifications.filter(
           (n) =>
             n.userId === userProfile?.id ||
-            (n.subjectId && n.subjectId.toLowerCase() === activeAssignment.subjectId.toLowerCase())
+            (n.subjectId && n.subjectId.toLowerCase() === activeSubjectIdLower)
         )
       : notifications;
 
@@ -1355,9 +1360,11 @@ function MainApp() {
 export default function App() {
   return (
     <ThemeProvider>
-      <AuthProvider>
-        <MainApp />
-      </AuthProvider>
+      <ErrorBoundary>
+        <AuthProvider>
+          <MainApp />
+        </AuthProvider>
+      </ErrorBoundary>
     </ThemeProvider>
   );
 }

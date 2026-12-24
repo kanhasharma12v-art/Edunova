@@ -150,9 +150,20 @@ export const AdminTeacherAssignmentsPanel: React.FC = () => {
       const res = await fetch(`/api/admin/assignments?${params.toString()}`, {
         headers: authHeaders(),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setErrorMsg(data.error || 'Failed to load teacher assignments.');
+      const rawText = await res.text().catch(() => '');
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok || !data) {
+        setErrorMsg(
+          data?.error ||
+            (res.status === 404 || res.status === 405
+              ? 'Backend API (/api/admin/assignments) is not running on this host.'
+              : 'Failed to load teacher assignments.')
+        );
         return;
       }
       setAssignments(Array.isArray(data.assignments) ? data.assignments : []);
@@ -492,7 +503,7 @@ export const AdminTeacherAssignmentsPanel: React.FC = () => {
                 <span>Subject-Wise Teacher Count</span>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                {Object.entries(stats.subjectWiseTeacherCount).map(([subj, count]) => (
+                {Object.entries(stats.subjectWiseTeacherCount || {}).map(([subj, count]) => (
                   <div key={subj} className="bg-slate-50 rounded-xl px-2.5 py-2 border border-slate-100 flex items-center justify-between">
                     <span className="font-semibold text-slate-700 truncate">{subj}</span>
                     <span className="font-black text-slate-900 ml-1">{count}</span>
@@ -507,7 +518,7 @@ export const AdminTeacherAssignmentsPanel: React.FC = () => {
                 <span>Class-Wise Teacher Count</span>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                {Object.entries(stats.classWiseTeacherCount).map(([cls, count]) => (
+                {Object.entries(stats.classWiseTeacherCount || {}).map(([cls, count]) => (
                   <div key={cls} className="bg-slate-50 rounded-xl px-2.5 py-2 border border-slate-100 flex items-center justify-between">
                     <span className="font-semibold text-slate-700">{cls}</span>
                     <span className="font-black text-slate-900 ml-1">{count}</span>

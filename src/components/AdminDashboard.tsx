@@ -465,8 +465,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 const subSolved = subDoubts.filter((d) => d.status === 'solved').length;
                 const subMaterials = materials.filter(
                   (m) =>
-                    m.subject.toLowerCase() === sub.name.toLowerCase() ||
-                    m.subject.toLowerCase() === sub.id.toLowerCase()
+                    (m.subject || '').toLowerCase() === sub.name.toLowerCase() ||
+                    (m.subject || '').toLowerCase() === sub.id.toLowerCase()
                 );
                 const pct = subDoubts.length > 0 ? Math.round((subSolved / subDoubts.length) * 100) : 100;
 
@@ -845,7 +845,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               {topics.filter(
-                (t) => subjectFilter === 'all' || t.subjectName.toLowerCase() === subjectFilter.toLowerCase()
+                (t) => subjectFilter === 'all' || (t.subjectName || '').toLowerCase() === subjectFilter.toLowerCase()
               ).length === 0 ? (
                 <Card className="p-8 text-center text-slate-500 space-y-2">
                   <BookOpen className="w-8 h-8 text-slate-400 mx-auto" />
@@ -856,7 +856,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   {topics
                     .filter(
-                      (t) => subjectFilter === 'all' || t.subjectName.toLowerCase() === subjectFilter.toLowerCase()
+                      (t) => subjectFilter === 'all' || (t.subjectName || '').toLowerCase() === subjectFilter.toLowerCase()
                     )
                     .map((topic) => (
                       <Card key={topic.id} className="p-4 space-y-3 border-slate-200 hover:border-indigo-300 transition">
@@ -955,7 +955,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 {materials
                   .filter(
-                    (m) => subjectFilter === 'all' || m.subject.toLowerCase() === subjectFilter.toLowerCase()
+                    (m) => subjectFilter === 'all' || (m.subject || '').toLowerCase() === subjectFilter.toLowerCase()
                   )
                   .map((mat) => (
                     <Card key={mat.id} className="p-4 space-y-2.5 border-slate-200 hover:border-indigo-300 transition">

@@ -53,11 +53,11 @@ export const TeacherClassPickerPage: React.FC<TeacherClassPickerPageProps> = ({
   for (const cls of ALL_CLASSES) {
     assignmentsByClass.set(
       cls,
-      teacherAssignments.filter((a) => a.classLevel.toLowerCase() === cls.toLowerCase())
+      teacherAssignments.filter((a) => (a.classLevel || '').toLowerCase() === cls.toLowerCase())
     );
   }
   const extraAssignments = teacherAssignments.filter(
-    (a) => !ALL_CLASSES.some((c) => c.toLowerCase() === a.classLevel.toLowerCase())
+    (a) => !ALL_CLASSES.some((c) => c.toLowerCase() === (a.classLevel || '').toLowerCase())
   );
 
   const teacherName =
@@ -152,13 +152,13 @@ export const TeacherClassPickerPage: React.FC<TeacherClassPickerPageProps> = ({
               (d) =>
                 d.status === 'pending' &&
                 (!d.classLevel || d.classLevel.toLowerCase() === classLabel.toLowerCase()) &&
-                list.some((a) => a.subjectId.toLowerCase() === d.subjectId.toLowerCase())
+                list.some((a) => (a.subjectId || '').toLowerCase() === (d.subjectId || '').toLowerCase())
             ).length;
             const activeClassesCount = liveClasses.filter(
               (c) =>
                 (c.status === 'SCHEDULED' || c.status === 'LIVE') &&
-                c.classLevel.toLowerCase() === classLabel.toLowerCase() &&
-                list.some((a) => a.subjectId.toLowerCase() === c.subjectId.toLowerCase())
+                (c.classLevel || '').toLowerCase() === classLabel.toLowerCase() &&
+                list.some((a) => (a.subjectId || '').toLowerCase() === (c.subjectId || '').toLowerCase())
             ).length;
 
             if (list.length === 1 && primary) {
