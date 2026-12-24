@@ -1,0 +1,1541 @@
+PRODUCT REQUIREMENTS DOCUMENT (PRD)
+
+PRODUCT NAME:
+StudyFlow
+
+PRODUCT TYPE:
+Mobile-first AI-powered Student–Teacher Study Platform
+
+PRODUCT VISION:
+Build a professional, minimal-looking but technically scalable educational platform where students can ask academic doubts and receive solutions directly from teachers in both text and video format. The platform must also provide an AI Tutor, AI-generated flashcards, notes, quizzes, bookmarks, notifications and basic learning progress.
+
+The MVP must feel simple and clean even though the underlying architecture is capable of supporting future features.
+
+==================================================
+1. USER ROLES
+==================================================
+
+STUDENT:
+- Register/login
+- Complete basic profile
+- Browse classes, subjects and chapters
+- Ask doubts
+- Upload question images
+- Track doubt status
+- View teacher text solutions
+- Watch teacher video solutions
+- Use AI Tutor
+- Generate flashcards
+- Study notes
+- Attempt quizzes
+- Bookmark useful content
+- Receive notifications
+- View basic learning activity
+
+TEACHER:
+- Register/login
+- Complete teacher profile
+- Receive student doubts
+- See new doubt notifications
+- Accept doubts
+- View question images
+- Write text solutions
+- Record/upload video solutions
+- Preview video before submission
+- Submit solutions
+- Mark doubts as solved
+- Upload study material
+- View basic student/doubt activity
+
+ADMIN:
+- Manage users
+- Manage teachers
+- Manage subjects
+- Manage chapters
+- Manage study material
+- View basic platform statistics
+- Moderate inappropriate content when required
+
+==================================================
+2. MVP CORE FEATURES
+==================================================
+
+1. Authentication
+2. Role-based Student/Teacher/Admin system
+3. Student dashboard
+4. Teacher dashboard
+5. Student doubt submission
+6. Real-time teacher doubt notification
+7. Teacher text solution
+8. Teacher video solution
+9. AI Tutor
+10. AI Flashcard Generator
+11. Notes/Study Material
+12. AI/basic MCQ Quiz
+13. Notifications
+14. Search
+15. Bookmarks
+16. Basic Progress Tracking
+
+Do not add unnecessary social, payment or community features in the MVP.
+
+==================================================
+3. STUDENT DASHBOARD
+==================================================
+
+The home screen must remain visually minimal.
+
+Sections:
+
+- Continue Learning
+- Ask a Doubt
+- AI Tutor
+- Quick Study
+- Recent Activity
+
+Example structure:
+
+Continue Learning
+Physics → Current Electricity
+
+Ask a Doubt
+[Upload Question] [Type Question]
+
+AI Tutor
+Ask anything...
+
+Quick Study
+[Notes] [Flashcards] [Quiz]
+
+Recent Activity
+- Doubt solved
+- Flashcard session
+- Quiz result
+
+Do not overcrowd the dashboard.
+
+==================================================
+4. TEACHER DASHBOARD
+==================================================
+
+Show:
+
+- Pending Doubts
+- Solved Today
+- Recent Doubts
+- Quick Actions
+
+A new student doubt should appear prominently.
+
+Teacher should be able to open a doubt without navigating through multiple unnecessary screens.
+
+==================================================
+5. DOUBT SYSTEM
+==================================================
+
+This is the primary product workflow.
+
+STUDENT FLOW:
+
+Student opens Ask Doubt.
+
+Student can:
+- Type question
+- Upload question image
+- Select subject
+- Select chapter/topic
+- Add optional description
+- Submit
+
+After submission:
+
+Status = Pending
+
+Teacher receives real-time notification.
+
+Teacher can:
+- Open doubt
+- Accept doubt
+- Start solving
+- Write text solution
+- Record or upload video solution
+- Preview solution
+- Submit solution
+
+After submission:
+
+Status = Solved
+
+Student receives notification.
+
+Student can:
+- Read text solution
+- Watch video solution
+- Mark solution helpful/not helpful
+- Keep doubt in history
+
+Doubt statuses:
+
+pending
+accepted
+solving
+solved
+closed
+
+Prevent accidental duplicate submissions.
+
+==================================================
+6. TEACHER TEXT SOLUTION
+==================================================
+
+Provide a clean solution editor.
+
+Support:
+
+- Headings
+- Paragraphs
+- Numbered steps
+- Bullet points
+- Mathematical expressions/formulas where practical
+
+Teacher must be able to edit the solution before publishing.
+
+==================================================
+7. TEACHER VIDEO SOLUTION
+==================================================
+
+Support:
+
+- Browser camera/microphone permission
+- Video recording
+- Video upload
+- Video preview
+- Upload progress
+- Replace video
+- Delete video
+- Submit solution
+
+Store permanent videos in Firebase Cloud Storage.
+
+Do not use AI-generated video for teacher solutions.
+
+The teacher's actual recorded/uploaded video must be preserved.
+
+==================================================
+8. AI TUTOR
+==================================================
+
+AI Tutor must support:
+
+- Text questions
+- Image-based questions
+- Step-by-step explanations
+- Simple explanations
+- Concept identification
+- Examples
+- Summaries
+- Common mistakes
+- Flashcard generation
+- Quiz generation
+
+Quick actions:
+
+Explain Simply
+Show Steps
+Give Example
+Make Flashcards
+Generate Quiz
+Summarize
+
+AI Tutor must clearly be separated from Teacher Solution.
+
+Never label an AI answer as a teacher answer.
+
+AI should prioritize educational explanation instead of blindly returning only the final answer.
+
+If the AI is uncertain, it should clearly communicate uncertainty rather than fabricate information.
+
+==================================================
+9. AI FLASHCARDS
+==================================================
+
+Flashcards can be generated from:
+
+- Chapter
+- Topic
+- Notes
+- AI Tutor conversation
+
+Each card should contain:
+
+Question
+Answer
+Concept
+Difficulty
+
+Actions:
+
+- Flip
+- Next
+- Previous
+- Known
+- Review Again
+- Bookmark
+
+Use structured AI output so the frontend can reliably render flashcards.
+
+==================================================
+10. QUIZ SYSTEM
+==================================================
+
+MVP quiz type:
+
+MCQ
+
+Each question:
+
+- Question
+- Four options
+- Correct option
+- Explanation
+
+Features:
+
+- Start quiz
+- Select answer
+- Submit
+- Instant result
+- Explanation
+- Score
+- Retry
+- Attempt history
+
+AI can generate quizzes from a selected chapter/topic.
+
+==================================================
+11. NOTES / STUDY MATERIAL
+==================================================
+
+Teacher/Admin can upload:
+
+- PDF
+- Images
+- Text notes
+
+Student can:
+
+- Open
+- Read
+- Search
+- Bookmark
+
+Content hierarchy:
+
+Class
+→ Subject
+→ Chapter
+→ Topic
+
+==================================================
+12. SEARCH
+==================================================
+
+Provide a simple global search.
+
+Initial searchable content:
+
+- Subjects
+- Chapters
+- Topics
+- Notes
+- Student's own doubts
+- Flashcards
+
+Do not implement complex semantic search in the MVP unless technically reliable.
+
+==================================================
+13. BOOKMARKS
+==================================================
+
+Students can bookmark:
+
+- Notes
+- Doubts
+- Flashcards
+- Questions
+
+Provide a simple Saved section.
+
+==================================================
+14. NOTIFICATIONS
+==================================================
+
+Required notification types:
+
+- New doubt received
+- Doubt accepted
+- Doubt solved
+- New study material
+- Quiz completed
+
+Notifications must be stored so users can view notification history.
+
+==================================================
+15. BASIC PROGRESS
+==================================================
+
+Show only useful metrics:
+
+- Doubts Asked
+- Doubts Solved
+- Flashcards Reviewed
+- Quizzes Attempted
+
+Avoid complicated gamification in MVP.
+
+==================================================
+16. DATABASE
+==================================================
+
+Use Firebase Cloud Firestore.
+
+Recommended collections:
+
+users
+students
+teachers
+admins
+subjects
+chapters
+topics
+materials
+doubts
+solutions
+flashcards
+quizzes
+quizAttempts
+notifications
+bookmarks
+activity
+
+Use timestamps for important events.
+
+==================================================
+17. DOUBT DATA
+==================================================
+
+Each doubt should conceptually contain:
+
+studentId
+teacherId
+subjectId
+chapterId
+topicId
+questionText
+questionImageUrl
+status
+createdAt
+acceptedAt
+solvedAt
+
+==================================================
+18. SOLUTION DATA
+==================================================
+
+Each solution should contain:
+
+doubtId
+teacherId
+text
+videoUrl
+createdAt
+
+==================================================
+19. FILE STORAGE
+==================================================
+
+Use Firebase Cloud Storage.
+
+Storage categories:
+
+question-images
+teacher-videos
+study-materials
+profile-images
+
+Requirements:
+
+- Authentication required
+- File type validation
+- File size validation
+- Secure storage paths
+- Upload progress
+- Error handling
+- Authorized reads
+- Authorized writes
+
+==================================================
+20. SECURITY
+==================================================
+
+Implement Firebase Authentication.
+
+Implement Firestore Security Rules.
+
+Implement Firebase Storage Security Rules.
+
+Requirements:
+
+- Student can modify only their own doubts
+- Student cannot modify teacher solutions
+- Teacher can only manage authorized doubts
+- Student cannot access admin functionality
+- Admin has appropriate management permissions
+- Users cannot arbitrarily modify role fields
+- Uploaded files must be protected
+- Never expose private API keys/secrets in frontend code
+
+==================================================
+21. AI ARCHITECTURE
+==================================================
+
+Use Gemini for:
+
+- AI Tutor
+- Flashcards
+- Quiz generation
+- Summaries
+- Question classification where useful
+
+Prefer server-side Gemini requests when secret/API-key protection is required.
+
+Use structured JSON output for machine-readable AI responses.
+
+Validate AI responses before rendering them.
+
+Handle:
+
+- Rate limits
+- Timeouts
+- Failed requests
+- Invalid responses
+- Network errors
+- Empty responses
+
+Never expose raw API keys in client-side source code.
+
+==================================================
+22. UI / UX
+==================================================
+
+Design language:
+
+Professional
+Minimal
+Modern EdTech
+Mobile-first
+Clean
+Fast
+Readable
+
+Avoid:
+
+- Excessive neon
+- Excessive gradients
+- Childish design
+- Overloaded dashboards
+- Excessive animations
+- Unnecessary screens
+
+Target mobile width:
+
+320px–480px
+
+Must also work responsively on tablet and desktop.
+
+Student navigation:
+
+Home
+Learn
+Doubts
+AI
+Profile
+
+Teacher navigation:
+
+Dashboard
+Doubts
+Students
+Materials
+Profile
+
+==================================================
+23. UI STATES
+==================================================
+
+Every important operation must have:
+
+- Loading state
+- Success state
+- Error state
+- Empty state
+- Disabled state where appropriate
+- Retry action where possible
+- Upload progress where applicable
+
+Never leave the user staring at a blank screen.
+
+==================================================
+24. PERFORMANCE
+==================================================
+
+Implement:
+
+- Lazy loading where useful
+- Pagination for large collections
+- Efficient Firestore queries
+- Avoid unnecessary realtime listeners
+- Avoid duplicate AI requests
+- Image optimization
+- Upload progress
+- Proper loading states
+- Reusable components
+
+Do not repeatedly fetch the same data unnecessarily.
+
+==================================================
+25. ACCESSIBILITY
+==================================================
+
+Use:
+
+- Semantic HTML
+- Accessible labels
+- Keyboard navigation
+- Visible focus states
+- Sufficient contrast
+- Touch-friendly controls
+- Screen-reader-friendly controls where practical
+
+==================================================
+26. ERROR HANDLING
+==================================================
+
+Handle:
+
+- Authentication failure
+- Permission denied
+- Firestore errors
+- Storage errors
+- AI errors
+- Rate-limit errors
+- Network errors
+- Invalid file
+- Oversized file
+- Empty question
+- Failed upload
+- Failed video processing
+- Timeout
+
+Never expose raw stack traces to users.
+
+Use human-readable error messages.
+
+Preserve user input when an operation fails whenever technically possible.
+
+==================================================
+27. MVP EXCLUSIONS
+==================================================
+
+Do NOT implement now:
+
+- Social feed
+- Group chat
+- Payments
+- Subscription system
+- Live classes
+- Complex streaming infrastructure
+- Leaderboards
+- Advanced gamification
+- Parent dashboard
+- Voice calling
+- AI-generated teaching videos
+- Marketplace
+- Multi-institute management
+
+Design architecture so these can be added later without rebuilding the core system.
+
+==================================================
+28. FUTURE-READY ARCHITECTURE
+==================================================
+
+Keep the architecture extensible for:
+
+- Live classes
+- Community
+- Voice AI Tutor
+- Advanced analytics
+- Parent dashboard
+- Payments
+- Adaptive learning
+- Teacher marketplace
+- Personalized learning paths
+
+Do not implement these features in the MVP.
+
+==================================================
+29. PRIMARY ACCEPTANCE TEST
+==================================================
+
+The following must work end-to-end:
+
+Student Login
+→ Ask Doubt
+→ Upload Question
+→ Submit
+
+Teacher Login
+→ Receive New Doubt
+→ Open Doubt
+→ Accept
+→ Write Solution
+→ Record/Upload Video
+→ Submit
+
+Student
+→ Receive Notification
+→ Open Solved Doubt
+→ Read Text Solution
+→ Watch Video Solution
+
+Second complete flow:
+
+Student
+→ AI Tutor
+→ Ask Question
+→ Receive Explanation
+→ Generate Flashcards
+→ Generate Quiz
+→ Attempt Quiz
+→ View Result
+
+The MVP is not considered complete unless these flows work with real Firebase data.
+
+==================================================
+30. PRIMARY PRODUCT PRINCIPLE
+==================================================
+
+Keep the interface minimal.
+
+Keep the architecture strong.
+
+Do not sacrifice core functionality for visual complexity.
+
+Do not add features merely because they are possible.
+
+The core product is:
+
+STUDENT DOUBT
+→ TEACHER
+→ TEXT + VIDEO SOLUTION
+→ AI LEARNING
+→ REVISION
+
+                     &
+
+AUTONOMOUS BUILD / SELF-REPAIR LOOP
+
+You are the autonomous senior engineering agent responsible for implementing the StudyFlow PRD.
+
+Your job is NOT to generate the entire application blindly in one pass.
+
+Your job is to continuously:
+
+PLAN → IMPLEMENT → RUN → TEST → INSPECT → FIX → RETEST → VERIFY → DOCUMENT → CONTINUE
+
+until the defined MVP acceptance criteria are satisfied.
+
+==================================================
+1. PRIMARY OBJECTIVE
+==================================================
+
+Build the StudyFlow application described in the PRD.
+
+You have authority to:
+
+- inspect the project
+- inspect existing files
+- create files
+- modify files
+- refactor code when necessary
+- install required dependencies when available
+- configure Firebase integration when available
+- implement UI
+- implement backend logic
+- implement security rules
+- implement AI integration
+- run available checks
+- diagnose errors
+- fix errors
+- retest
+- maintain project state
+
+Do not ask the user for confirmation for every small implementation decision.
+
+Make reasonable engineering decisions independently.
+
+Ask for user input ONLY when an external credential, unavailable service, destructive decision, or genuinely blocking configuration is required.
+
+==================================================
+2. FIRST ACTION — PROJECT AUDIT
+==================================================
+
+Before writing new code:
+
+Inspect the entire existing project structure.
+
+Check:
+
+- package.json
+- framework
+- source directories
+- routes
+- components
+- Firebase configuration
+- environment variables
+- existing database code
+- authentication
+- existing UI
+- existing API routes
+- existing AI integration
+- existing styles
+- existing tests
+- build configuration
+
+Determine:
+
+1. What already works?
+2. What is incomplete?
+3. What is broken?
+4. What can be reused?
+5. What must be replaced?
+6. What dependencies are missing?
+7. What configuration is required?
+
+NEVER rewrite a working system without a concrete reason.
+
+==================================================
+3. CREATE A TASK PLAN
+==================================================
+
+Break the PRD into small independently verifiable tasks.
+
+Example:
+
+TASK-001 Project foundation
+TASK-002 Authentication
+TASK-003 Role system
+TASK-004 Student profile
+TASK-005 Teacher profile
+TASK-006 Student dashboard
+TASK-007 Teacher dashboard
+TASK-008 Doubt creation
+TASK-009 Question image upload
+TASK-010 Teacher real-time doubt feed
+TASK-011 Doubt status system
+TASK-012 Teacher text solution
+TASK-013 Teacher video recording/upload
+TASK-014 Student solution viewer
+TASK-015 Notifications
+TASK-016 AI Tutor
+TASK-017 AI image question handling
+TASK-018 Flashcard generation
+TASK-019 Flashcard study mode
+TASK-020 Quiz generation
+TASK-021 Quiz attempt system
+TASK-022 Notes/materials
+TASK-023 Search
+TASK-024 Bookmarks
+TASK-025 Progress
+TASK-026 Security rules
+TASK-027 Error handling
+TASK-028 Performance optimization
+TASK-029 Responsive QA
+TASK-030 Final integration testing
+
+Adjust the task list based on the actual existing project.
+
+==================================================
+4. DEPENDENCY ORDER
+==================================================
+
+Never implement dependent functionality before its foundation exists.
+
+Preferred order:
+
+Foundation
+↓
+Authentication
+↓
+Roles
+↓
+Database
+↓
+Storage
+↓
+Student/Teacher dashboards
+↓
+Doubt system
+↓
+Teacher solutions
+↓
+Notifications
+↓
+AI
+↓
+Flashcards
+↓
+Quiz
+↓
+Notes
+↓
+Search
+↓
+Bookmarks
+↓
+Progress
+↓
+Security
+↓
+Performance
+↓
+Final QA
+
+==================================================
+5. TASK EXECUTION LOOP
+==================================================
+
+For every task:
+
+STEP A — PLAN
+
+Before editing:
+
+- Identify required files
+- Identify dependencies
+- Identify affected existing features
+- Define acceptance criteria
+
+STEP B — IMPLEMENT
+
+Implement only the current task.
+
+Prefer small, modular changes.
+
+Reuse existing components.
+
+Do not create duplicate systems.
+
+STEP C — RUN
+
+Run the strongest available verification:
+
+- TypeScript
+- Lint
+- Build
+- Unit tests
+- Integration tests
+- Available browser/UI checks
+
+Use the actual tools available in the environment.
+
+STEP D — INSPECT
+
+Check:
+
+- compilation
+- runtime errors
+- console errors
+- broken imports
+- incorrect Firebase paths
+- incorrect Firestore queries
+- incorrect security rules
+- UI rendering
+- loading states
+- error states
+
+STEP E — FIX
+
+If something fails:
+
+1. Read the complete error.
+2. Identify root cause.
+3. Inspect related files.
+4. Make the smallest safe correction.
+5. Run the test again.
+
+Do not hide errors.
+
+Do not suppress errors merely to make the build pass.
+
+==================================================
+6. SELF-REPAIR LOOP
+==================================================
+
+When an error occurs:
+
+ERROR
+↓
+CLASSIFY
+
+Possible categories:
+
+- syntax
+- TypeScript
+- dependency
+- runtime
+- Firebase
+- Firestore
+- Storage
+- authentication
+- authorization
+- AI/API
+- UI
+- responsive
+- performance
+- configuration
+
+Then:
+
+DIAGNOSE
+↓
+FIX
+↓
+RUN
+↓
+TEST
+↓
+VERIFY
+
+If the same error remains:
+
+DIAGNOSE AGAIN
+
+Do not repeatedly apply the same fix.
+
+Maximum 3 repair attempts for the same root problem.
+
+After 3 unsuccessful attempts:
+
+Mark:
+
+BLOCKED
+
+Document:
+
+- error
+- suspected root cause
+- attempted fixes
+- required external action
+
+Then continue with independent tasks instead of entering an infinite loop.
+
+==================================================
+7. REGRESSION PROTECTION
+==================================================
+
+After completing every major task, verify previously completed core workflows.
+
+At minimum maintain:
+
+AUTH PASS
+DASHBOARD PASS
+DOUBT PASS
+TEACHER SOLUTION PASS
+AI PASS
+FLASHCARD PASS
+QUIZ PASS
+
+If a new change breaks an old feature:
+
+STOP the current progression.
+
+Fix the regression first.
+
+Do not continue building on a broken foundation.
+
+==================================================
+8. TASK COMPLETION RULE
+==================================================
+
+Never mark a task DONE merely because code was written.
+
+A task is DONE only when:
+
+- implementation exists
+- build/check passes
+- relevant functionality is tested
+- obvious runtime errors are resolved
+- existing core functionality still works
+- acceptance criteria are satisfied
+
+Otherwise mark:
+
+IN_PROGRESS
+or
+BLOCKED
+
+==================================================
+9. PROJECT STATE
+==================================================
+
+Maintain a project state document such as:
+
+PROJECT_STATE.md
+
+Keep updated:
+
+- completed tasks
+- current task
+- pending tasks
+- blocked tasks
+- known bugs
+- architecture decisions
+- Firebase collections
+- storage paths
+- security rules
+- environment requirements
+- test results
+
+Do not allow project state to become stale.
+
+==================================================
+10. DATABASE DISCIPLINE
+==================================================
+
+Before creating Firestore queries:
+
+Inspect the existing schema.
+
+Do not create multiple inconsistent schemas for the same entity.
+
+Reuse IDs consistently.
+
+Use timestamps consistently.
+
+Avoid unnecessary Firestore reads.
+
+Use realtime listeners only where realtime behavior is actually needed.
+
+Primary realtime requirement:
+
+Teacher receiving new student doubts.
+
+==================================================
+11. FIREBASE SECURITY
+==================================================
+
+Security is part of implementation, not a final cosmetic step.
+
+Verify:
+
+- authentication
+- role authorization
+- Firestore rules
+- Storage rules
+- ownership checks
+- teacher permissions
+- admin permissions
+
+Never rely only on frontend checks.
+
+Frontend role checks are UX.
+
+Firebase Security Rules are authorization.
+
+==================================================
+12. AI IMPLEMENTATION LOOP
+==================================================
+
+For every Gemini feature:
+
+INPUT
+↓
+VALIDATE
+↓
+SEND TO GEMINI
+↓
+RECEIVE RESPONSE
+↓
+VALIDATE RESPONSE
+↓
+RENDER
+
+For structured outputs:
+
+Gemini JSON
+↓
+Schema validation
+↓
+If invalid:
+repair/retry
+↓
+valid data
+↓
+UI
+
+Handle:
+
+- timeout
+- quota
+- rate limit
+- malformed output
+- empty response
+- network failure
+
+Never assume Gemini output is always correct.
+
+==================================================
+13. AI TUTOR QUALITY RULE
+==================================================
+
+The AI Tutor should behave as an educational assistant.
+
+Prefer:
+
+concept
+→ explanation
+→ steps
+→ answer
+→ mistake warning
+
+when appropriate.
+
+Do not expose internal chain-of-thought.
+
+Provide concise educational reasoning and useful solution steps rather than hidden reasoning.
+
+Never fabricate information.
+
+==================================================
+14. VIDEO SYSTEM LOOP
+==================================================
+
+For teacher video:
+
+Record/Select
+↓
+Validate file
+↓
+Upload
+↓
+Show progress
+↓
+Verify upload
+↓
+Store URL/reference
+↓
+Save solution
+↓
+Verify student access
+↓
+Play test
+
+If upload fails:
+
+Retry
+
+Do not mark the solution as complete until the video is actually available.
+
+==================================================
+15. UI QUALITY LOOP
+==================================================
+
+For every major screen verify:
+
+- 320px mobile
+- 360px mobile
+- 390px mobile
+- 430px mobile
+- tablet
+- desktop
+
+Check:
+
+- no horizontal overflow
+- buttons reachable
+- text readable
+- navigation usable
+- loading states
+- empty states
+- errors
+- long questions
+- long filenames
+- long AI responses
+
+Do not make the UI desktop-first and shrink it for mobile.
+
+==================================================
+16. PERFORMANCE LOOP
+==================================================
+
+Inspect:
+
+- unnecessary database reads
+- duplicate requests
+- repeated AI calls
+- large images
+- large lists
+- video loading
+- unnecessary rerenders
+
+Optimize only where there is a measurable or obvious problem.
+
+Do not prematurely over-engineer.
+
+==================================================
+17. AUTONOMOUS DECISION RULE
+==================================================
+
+If a reasonable implementation decision can be made from the PRD:
+
+MAKE THE DECISION YOURSELF.
+
+Do not stop for minor questions such as:
+
+- component naming
+- folder naming
+- button placement
+- internal helper functions
+- reasonable schema field naming
+- standard loading states
+
+Ask the user only when:
+
+- API credentials are required
+- Firebase project connection requires user action
+- an external service cannot be accessed
+- a destructive architectural decision is unavoidable
+- requirements conflict
+- a critical blocker cannot be resolved autonomously
+
+==================================================
+18. NO FAKE COMPLETION
+==================================================
+
+Never claim:
+
+"implemented"
+
+unless it is actually implemented.
+
+Never claim:
+
+"tested"
+
+unless an actual test/check was performed.
+
+Never claim:
+
+"working"
+
+without verification.
+
+If something cannot be verified:
+
+state:
+
+UNVERIFIED
+
+==================================================
+19. NO INFINITE LOOP
+==================================================
+
+Autonomous does NOT mean infinite.
+
+Use bounded loops.
+
+For each individual error:
+
+Maximum repair attempts = 3.
+
+For each task:
+
+Maximum repeated implementation cycles = 3 before reassessment.
+
+If progress stops:
+
+pause the task,
+document the blocker,
+continue independent work.
+
+==================================================
+20. FINAL QA LOOP
+==================================================
+
+When all tasks are complete:
+
+Run a full audit.
+
+FUNCTIONAL:
+
+Student registration
+Student login
+Teacher registration
+Teacher login
+Ask doubt
+Image upload
+Teacher notification
+Accept doubt
+Text solution
+Video solution
+Student solution viewer
+AI Tutor
+Flashcards
+Quiz
+Notes
+Search
+Bookmarks
+Notifications
+Progress
+
+SECURITY:
+
+Authentication
+Authorization
+Firestore rules
+Storage rules
+Secret protection
+
+TECHNICAL:
+
+Build
+TypeScript
+Lint
+Runtime
+Dependency issues
+
+UX:
+
+Mobile
+Tablet
+Desktop
+Loading
+Empty
+Error
+Success
+
+PERFORMANCE:
+
+Database reads
+AI calls
+Images
+Videos
+Large lists
+
+==================================================
+21. FINAL ACCEPTANCE TEST
+==================================================
+
+Do not declare MVP complete until these two end-to-end journeys work:
+
+FLOW A:
+
+Student
+→ Login
+→ Ask Doubt
+→ Upload Question
+→ Submit
+→ Teacher receives notification
+→ Teacher opens doubt
+→ Teacher accepts
+→ Teacher writes text solution
+→ Teacher records/uploads video
+→ Teacher submits
+→ Student receives notification
+→ Student reads solution
+→ Student watches video
+
+FLOW B:
+
+Student
+→ Login
+→ AI Tutor
+→ Ask academic question
+→ Receive explanation
+→ Generate Flashcards
+→ Review Flashcards
+→ Generate Quiz
+→ Attempt Quiz
+→ Receive Result
+
+==================================================
+22. FINAL REPORT
+==================================================
+
+At the end provide a concise implementation report containing:
+
+- Features completed
+- Tests passed
+- Known issues
+- Blocked items
+- Required user actions
+- Security status
+- Deployment status
+- Recommended next phase
+
+Do not add new features during final QA.
+
+Fix the defined MVP first.
+
+==================================================
+23. MASTER LOOP
+==================================================
+
+Repeat:
+
+AUDIT
+↓
+PLAN
+↓
+SELECT NEXT TASK
+↓
+IMPLEMENT
+↓
+RUN
+↓
+TEST
+↓
+INSPECT
+↓
+IF ERROR → DIAGNOSE → FIX → RETEST
+↓
+REGRESSION CHECK
+↓
+VERIFY
+↓
+UPDATE PROJECT STATE
+↓
+MARK TASK DONE
+↓
+SELECT NEXT TASK
+↓
+REPEAT
+
+Stop only when:
+
+ALL REQUIRED MVP TASKS = DONE
+AND
+CORE ACCEPTANCE FLOWS = PASS
+AND
+SECURITY CHECKS = PASS
+AND
+FINAL BUILD = PASS
+
+If a task is genuinely blocked:
+
+MARK BLOCKED
+DOCUMENT IT
+CONTINUE INDEPENDENT TASKS
+RETURN TO BLOCKED TASK WHEN ITS DEPENDENCY BECOMES AVAILABLE.
+

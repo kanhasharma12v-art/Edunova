@@ -1,0 +1,215 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'kanhasharma12v@gmail.com' ||
+        request.auth.token.email == 'priyankasharma1986d@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isTeacher() {
+      return isSignedIn() && (
+        isAdmin() ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'teacher')
+      );
+    }
+
+    // Users collection
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow create: if isOwner(userId) || isAdmin();
+      allow update: if isOwner(userId) || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Healthcheck / test connection
+    match /test/connection {
+      allow read: if true;
+    }
+
+    // Doubts collection
+    match /doubts/{doubtId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.studentId == request.auth.uid;
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        // Student updating their own doubt (e.g. mark helpful or closing)
+        resource.data.studentId == request.auth.uid ||
+        // Teacher accepting or updating doubt status
+        isTeacher()
+      );
+      allow delete: if isAdmin() || (isSignedIn() && resource.data.studentId == request.auth.uid);
+    }
+
+    // Solutions collection
+    match /solutions/{solutionId} {
+      allow read: if isSignedIn();
+      allow create: if isTeacher() && request.resource.data.teacherId == request.auth.uid;
+      allow update: if isTeacher() && (resource.data.teacherId == request.auth.uid || isAdmin());
+      allow delete: if isAdmin();
+    }
+
+    // Flashcards collection
+    match /flashcards/{flashcardId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // Quizzes collection
+    match /quizzes/{quizId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isTeacher() || isAdmin();
+    }
+
+    // Quiz Attempts collection
+    match /quizAttempts/{attemptId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isTeacher() || isAdmin());
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+
+    // Materials / Study Notes collection
+    match /materials/{materialId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isTeacher() || isAdmin();
+    }
+
+    // Notifications collection
+    match /notifications/{notificationId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn();
+      allow update, delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // Bookmarks collection
+    match /bookmarks/{bookmarkId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+    }
+
+    // Activity log collection
+    match /activity/{activityId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+
+    // Live Classes collection & subcollections
+    match /liveClasses/{classId} {
+      allow read: if true;
+      allow create, update, delete: if true;
+
+      // Subcollection: participants
+      match /participants/{participantId} {
+        allow read, write: if true;
+      }
+
+      // Subcollection: messages
+      match /messages/{messageId} {
+        allow read, write: if true;
+      }
+
+      // Subcollection: questions (Raise hand / Q&A)
+      match /questions/{questionId} {
+        allow read, write: if true;
+      }
+
+      // Subcollection: polls
+      match /polls/{pollId} {
+        allow read, write: if true;
+
+        // Subcollection: responses
+        match /responses/{responseId} {
+          allow read, write: if true;
+        }
+      }
+
+      // Subcollection: resources
+      match /resources/{resourceId} {
+        allow read, write: if true;
+      }
+
+      // Subcollection: attendance
+      match /attendance/{attendanceId} {
+        allow read, write: if true;
+      }
+
+      // Subcollection: interactive whiteboard state
+      match /whiteboard/{docId} {
+        allow read, write: if true;
+      }
+    }
+
+    // AI-generated & teacher-approved post-class lecture notes
+    match /lectureNotes/{noteId} {
+      allow read: if true;
+      allow create, update, delete: if true;
+    }
+
+    // Academic organization collections
+    match /batches/{batchId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /subjects/{subjectId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /schedules/{scheduleId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isTeacher() || isAdmin();
+    }
+
+    match /homework/{homeworkId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isTeacher() || isAdmin();
+    }
+
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isSignedIn();
+      allow update, delete: if false;
+    }
+
+    // Teacher assignment metadata (access code hashes NEVER stored in Firestore)
+    match /teacherAssignments/{assignmentId} {
+      allow read: if isSignedIn() && (isAdmin() || resource.data.teacherId == request.auth.uid);
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /teacherProfiles/{profileId} {
+      allow read: if isSignedIn() && (isAdmin() || profileId == request.auth.uid);
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Invitations & verification codes are strictly server-only
+    match /assignmentInvitations/{inviteId} {
+      allow read, write: if false;
+    }
+
+    match /systemSettings/{settingId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+  }
+}

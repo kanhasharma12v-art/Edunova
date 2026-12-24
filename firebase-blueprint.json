@@ -1,0 +1,288 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "User profile with role definition for student, teacher, or admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique auth UID" },
+        "email": { "type": "string", "description": "User email address" },
+        "displayName": { "type": "string", "description": "User display name", "maxLength": 100 },
+        "photoURL": { "type": "string", "description": "Profile avatar URL" },
+        "role": { "type": "string", "enum": ["student", "teacher", "admin"], "description": "User role in the platform" },
+        "grade": { "type": "string", "description": "Student grade or class level", "maxLength": 50 },
+        "stream": { "type": "string", "enum": ["PCM", "PCB", "PCMB"], "description": "Academic stream for senior secondary students" },
+        "onboarded": { "type": "boolean", "description": "Whether onboarding has been completed" },
+        "bio": { "type": "string", "description": "Short bio or teaching subjects", "maxLength": 500 },
+        "badges": { "type": "array", "description": "List of unlocked badge IDs" },
+        "earnedBadges": { "type": "array", "description": "List of earned badge record objects with timestamp" },
+        "createdAt": { "type": "string", "description": "Account creation ISO timestamp" }
+      },
+      "required": ["id", "email", "role"]
+    },
+    "Doubt": {
+      "title": "Doubt",
+      "description": "Academic question asked by a student awaiting teacher solution",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Doubt ID" },
+        "studentId": { "type": "string", "description": "Student user ID who asked the doubt" },
+        "studentName": { "type": "string", "description": "Student display name", "maxLength": 100 },
+        "teacherId": { "type": "string", "description": "Assigned or accepted teacher ID" },
+        "subjectId": { "type": "string", "description": "Subject identifier", "maxLength": 50 },
+        "subjectName": { "type": "string", "description": "Subject display name", "maxLength": 100 },
+        "classLevel": { "type": "string", "description": "Student class level", "maxLength": 50 },
+        "stream": { "type": "string", "description": "Academic stream (PCM/PCB/PCMB)", "maxLength": 20 },
+        "batchId": { "type": "string", "description": "Target batch identifier", "maxLength": 100 },
+        "assignmentStatus": { "type": "string", "enum": ["assigned", "unassigned_queue"], "description": "Subject routing status" },
+        "assignedTeacherIds": { "type": "array", "description": "IDs of teachers assigned to this doubt" },
+        "chapterTitle": { "type": "string", "description": "Chapter name", "maxLength": 150 },
+        "topicTitle": { "type": "string", "description": "Topic or subtopic name", "maxLength": 150 },
+        "questionText": { "type": "string", "description": "Question statement or description", "maxLength": 3000 },
+        "questionImageUrl": { "type": "string", "description": "Optional uploaded question photo URL" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "solving", "solved", "closed"], "description": "Doubt resolution status" },
+        "helpful": { "type": "boolean", "description": "Student feedback whether solution was helpful" },
+        "createdAt": { "type": "string", "description": "Created ISO timestamp" },
+        "acceptedAt": { "type": "string", "description": "Accepted by teacher timestamp" },
+        "solvedAt": { "type": "string", "description": "Solved timestamp" },
+        "studentDeleted": { "type": "boolean", "description": "Whether student removed doubt from their personal view" }
+      },
+      "required": ["id", "studentId", "subjectId", "questionText", "status", "createdAt"]
+    },
+    "Solution": {
+      "title": "Solution",
+      "description": "Teacher verified text and/or video solution for a student doubt",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Solution ID" },
+        "doubtId": { "type": "string", "description": "Associated doubt ID" },
+        "teacherId": { "type": "string", "description": "Teacher user ID" },
+        "teacherName": { "type": "string", "description": "Teacher display name", "maxLength": 100 },
+        "text": { "type": "string", "description": "Detailed text solution with steps and formulas", "maxLength": 10000 },
+        "videoUrl": { "type": "string", "description": "Recorded or uploaded video solution URL" },
+        "createdAt": { "type": "string", "description": "Solution creation ISO timestamp" }
+      },
+      "required": ["id", "doubtId", "teacherId", "text", "createdAt"]
+    },
+    "Flashcard": {
+      "title": "Flashcard",
+      "description": "Revision flashcard for active recall",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Flashcard ID" },
+        "userId": { "type": "string", "description": "Owner student user ID" },
+        "question": { "type": "string", "description": "Front prompt/question", "maxLength": 1000 },
+        "answer": { "type": "string", "description": "Back explanation/answer", "maxLength": 2000 },
+        "concept": { "type": "string", "description": "Core concept key", "maxLength": 100 },
+        "difficulty": { "type": "string", "enum": ["Easy", "Medium", "Hard"], "description": "Difficulty tag" },
+        "subject": { "type": "string", "description": "Subject name", "maxLength": 100 },
+        "chapter": { "type": "string", "description": "Chapter name", "maxLength": 100 },
+        "status": { "type": "string", "enum": ["review", "known", "bookmarked"], "description": "Study state" },
+        "createdAt": { "type": "string", "description": "Creation timestamp" }
+      },
+      "required": ["id", "userId", "question", "answer", "concept", "difficulty", "createdAt"]
+    },
+    "Quiz": {
+      "title": "Quiz",
+      "description": "MCQ Quiz for assessing concept comprehension",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Quiz ID" },
+        "title": { "type": "string", "description": "Quiz title", "maxLength": 200 },
+        "subject": { "type": "string", "description": "Subject name", "maxLength": 100 },
+        "chapter": { "type": "string", "description": "Chapter name", "maxLength": 100 },
+        "createdAt": { "type": "string", "description": "Creation timestamp" }
+      },
+      "required": ["id", "title", "subject", "chapter", "createdAt"]
+    },
+    "QuizAttempt": {
+      "title": "QuizAttempt",
+      "description": "Student attempt record for a quiz",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Attempt ID" },
+        "quizId": { "type": "string", "description": "Quiz ID" },
+        "userId": { "type": "string", "description": "Student user ID" },
+        "score": { "type": "number", "description": "Score achieved" },
+        "total": { "type": "number", "description": "Total possible score" },
+        "completedAt": { "type": "string", "description": "Completion timestamp" }
+      },
+      "required": ["id", "quizId", "userId", "score", "total", "completedAt"]
+    },
+    "Material": {
+      "title": "Material",
+      "description": "Study note, summary, formula sheet, or lecture resource",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Material ID" },
+        "title": { "type": "string", "description": "Resource title", "maxLength": 200 },
+        "subject": { "type": "string", "description": "Subject name", "maxLength": 100 },
+        "chapter": { "type": "string", "description": "Chapter name", "maxLength": 100 },
+        "topic": { "type": "string", "description": "Topic name", "maxLength": 100 },
+        "type": { "type": "string", "enum": ["note", "pdf", "formula", "diagram"], "description": "Resource type" },
+        "content": { "type": "string", "description": "Markdown or text content", "maxLength": 20000 },
+        "fileUrl": { "type": "string", "description": "Optional file URL" },
+        "createdAt": { "type": "string", "description": "Creation timestamp" }
+      },
+      "required": ["id", "title", "subject", "chapter", "type", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "User notification alert for doubts, solutions, or materials",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Notification ID" },
+        "userId": { "type": "string", "description": "Target user ID" },
+        "type": { "type": "string", "description": "Notification category", "maxLength": 50 },
+        "title": { "type": "string", "description": "Notification title", "maxLength": 150 },
+        "message": { "type": "string", "description": "Notification body", "maxLength": 500 },
+        "relatedId": { "type": "string", "description": "Associated item ID", "maxLength": 100 },
+        "read": { "type": "boolean", "description": "Read status" },
+        "createdAt": { "type": "string", "description": "Creation timestamp" }
+      },
+      "required": ["id", "userId", "type", "title", "message", "read", "createdAt"]
+    },
+    "Bookmark": {
+      "title": "Bookmark",
+      "description": "Saved item for quick reference by student",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Bookmark ID" },
+        "userId": { "type": "string", "description": "Owner user ID" },
+        "itemType": { "type": "string", "enum": ["doubt", "material", "flashcard", "quiz"], "description": "Item category" },
+        "itemId": { "type": "string", "description": "Referenced entity ID" },
+        "title": { "type": "string", "description": "Title preview", "maxLength": 200 },
+        "snippet": { "type": "string", "description": "Short excerpt", "maxLength": 300 },
+        "createdAt": { "type": "string", "description": "Saved timestamp" }
+      },
+      "required": ["id", "userId", "itemType", "itemId", "title", "createdAt"]
+    },
+    "Activity": {
+      "title": "Activity",
+      "description": "User learning event log for tracking progress",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Activity ID" },
+        "userId": { "type": "string", "description": "User ID" },
+        "action": { "type": "string", "description": "Action name", "maxLength": 100 },
+        "details": { "type": "string", "description": "Action context", "maxLength": 500 },
+        "createdAt": { "type": "string", "description": "Event timestamp" }
+      },
+      "required": ["id", "userId", "action", "createdAt"]
+    },
+    "LiveClass": {
+      "title": "LiveClass",
+      "description": "Interactive virtual classroom session with live video, chat, Q&A, and recording",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Live class session ID" },
+        "title": { "type": "string", "description": "Class title", "maxLength": 200 },
+        "description": { "type": "string", "description": "Class description", "maxLength": 2000 },
+        "teacherId": { "type": "string", "description": "Instructor user ID" },
+        "teacherName": { "type": "string", "description": "Instructor name", "maxLength": 100 },
+        "classLevel": { "type": "string", "description": "Grade or academic level", "maxLength": 50 },
+        "batchId": { "type": "string", "description": "Academic cohort or batch ID", "maxLength": 100 },
+        "subjectId": { "type": "string", "description": "Subject identifier", "maxLength": 50 },
+        "subjectName": { "type": "string", "description": "Subject name", "maxLength": 100 },
+        "scheduledStartAt": { "type": "string", "description": "ISO start timestamp" },
+        "status": { "type": "string", "enum": ["SCHEDULED", "LIVE", "ENDED", "PROCESSING", "AVAILABLE", "CANCELLED"], "description": "Class lifecycle state" },
+        "mediaRoomId": { "type": "string", "description": "Media transport room identifier", "maxLength": 150 },
+        "recordingStatus": { "type": "string", "enum": ["NOT_STARTED", "RECORDING", "STOPPED", "PROCESSING", "READY", "PUBLISHED", "FAILED"], "description": "Class recording state" },
+        "recordingUrl": { "type": "string", "description": "Published video recording URL" },
+        "createdAt": { "type": "string", "description": "Created timestamp" }
+      },
+      "required": ["id", "title", "teacherId", "subjectId", "status", "createdAt"]
+    },
+    "TeacherAssignment": {
+      "title": "TeacherAssignment",
+      "description": "Non-sensitive subject-wise teacher assignment metadata (access code hashes remain strictly server-side)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "teacherId": { "type": "string" },
+        "teacherName": { "type": "string", "maxLength": 100 },
+        "teacherEmail": { "type": "string", "maxLength": 150 },
+        "subjectId": { "type": "string", "maxLength": 50 },
+        "subjectName": { "type": "string", "maxLength": 100 },
+        "classLevel": { "type": "string", "maxLength": 50 },
+        "stream": { "type": "string", "maxLength": 20 },
+        "batchId": { "type": "string", "maxLength": 100 },
+        "status": { "type": "string", "enum": ["active", "inactive", "suspended", "revoked"] },
+        "roleType": { "type": "string", "enum": ["primary", "secondary", "substitute"] },
+        "permissions": { "type": "object" },
+        "assignedAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "teacherId", "subjectId", "classLevel", "batchId", "status"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Admin-only private audit trail without sensitive codes",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "action": { "type": "string", "maxLength": 100 },
+        "actorId": { "type": "string" },
+        "actorName": { "type": "string", "maxLength": 100 },
+        "actorRole": { "type": "string", "maxLength": 30 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "action", "actorId", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User account profiles"
+    },
+    "/doubts/{doubtId}": {
+      "schema": "Doubt",
+      "description": "Student doubts and status lifecycle"
+    },
+    "/solutions/{solutionId}": {
+      "schema": "Solution",
+      "description": "Teacher solutions containing markdown text and video URLs"
+    },
+    "/flashcards/{flashcardId}": {
+      "schema": "Flashcard",
+      "description": "Revision flashcards for students"
+    },
+    "/quizzes/{quizId}": {
+      "schema": "Quiz",
+      "description": "Practice quizzes and questions"
+    },
+    "/quizAttempts/{attemptId}": {
+      "schema": "QuizAttempt",
+      "description": "Student quiz submission and grading records"
+    },
+    "/materials/{materialId}": {
+      "schema": "Material",
+      "description": "Study notes, formulas, and resources"
+    },
+    "/notifications/{notificationId}": {
+      "schema": "Notification",
+      "description": "User alerts and notifications"
+    },
+    "/bookmarks/{bookmarkId}": {
+      "schema": "Bookmark",
+      "description": "Saved bookmarks for students"
+    },
+    "/activity/{activityId}": {
+      "schema": "Activity",
+      "description": "Learning activity log"
+    },
+    "/liveClasses/{classId}": {
+      "schema": "LiveClass",
+      "description": "Virtual classroom sessions and recordings"
+    },
+    "/teacherAssignments/{assignmentId}": {
+      "schema": "TeacherAssignment",
+      "description": "Non-sensitive subject-wise teacher assignment metadata"
+    },
+    "/auditLogs/{logId}": {
+      "schema": "AuditLog",
+      "description": "Admin-only immutable activity audit log"
+    }
+  }
+}

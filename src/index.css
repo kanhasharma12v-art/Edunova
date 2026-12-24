@@ -1,0 +1,387 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    color-scheme: light;
+    --edunova-sky: #38b6ff;
+    --edunova-blue: #4e86f7;
+    --edunova-indigo: #5b6cf9;
+    --edunova-violet: #8b5cf6;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: #f3f7ff;
+    color: #0f172a;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    transition: background-color 0.25s ease, color 0.25s ease;
+  }
+
+  html.dark body {
+    background-color: #070c18;
+    color: #f1f5f9;
+  }
+
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+}
+
+/* ============================================================================
+   EDUNOVA LUMINOUS GLASS & 3D ARTIFACT DESIGN SYSTEM
+   ============================================================================ */
+
+/* Atmospheric Pearlescent / Midnight Aurora Canvas */
+.edunova-canvas {
+  background-color: #f3f7ff;
+  background-image:
+    radial-gradient(at 8% 6%, rgba(125, 211, 252, 0.34) 0px, transparent 48%),
+    radial-gradient(at 92% 4%, rgba(167, 139, 250, 0.28) 0px, transparent 46%),
+    radial-gradient(at 52% 96%, rgba(147, 197, 253, 0.26) 0px, transparent 52%),
+    radial-gradient(at 86% 68%, rgba(196, 181, 253, 0.22) 0px, transparent 48%);
+}
+
+html.dark .edunova-canvas {
+  background-color: #070c18;
+  background-image:
+    radial-gradient(at 10% 8%, rgba(56, 189, 248, 0.14) 0px, transparent 45%),
+    radial-gradient(at 90% 6%, rgba(139, 92, 246, 0.18) 0px, transparent 48%),
+    radial-gradient(at 50% 96%, rgba(79, 70, 229, 0.14) 0px, transparent 52%);
+}
+
+/* Signature Hero Card Gradient (Sky -> Royal Blue -> Periwinkle Violet) */
+.hero-edunova {
+  background: linear-gradient(122deg, #3db9ff 0%, #4e87f7 48%, #7b66ff 100%);
+  box-shadow:
+    0 20px 46px -14px rgba(78, 135, 247, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.42),
+    inset 0 -1px 0 rgba(59, 63, 180, 0.22);
+}
+
+html.dark .hero-edunova {
+  background: linear-gradient(122deg, #1d7ed8 0%, #3b5bdb 48%, #6741d9 100%);
+  box-shadow:
+    0 24px 52px -16px rgba(59, 91, 219, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.25);
+}
+
+/* Frosted Glass Panel */
+.glass-panel {
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.88) 0%, rgba(244, 248, 255, 0.82) 100%);
+  backdrop-filter: blur(20px) saturate(145%);
+  -webkit-backdrop-filter: blur(20px) saturate(145%);
+  border: 1px solid rgba(255, 255, 255, 0.92);
+  box-shadow:
+    0 10px 30px -12px rgba(78, 118, 229, 0.14),
+    0 2px 6px -2px rgba(15, 23, 42, 0.04),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+html.dark .glass-panel {
+  background: linear-gradient(145deg, rgba(17, 25, 45, 0.84) 0%, rgba(15, 21, 39, 0.78) 100%);
+  border: 1px solid rgba(148, 163, 255, 0.14);
+  box-shadow:
+    0 16px 36px -14px rgba(2, 6, 23, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* Soft Blue-Tinted Secondary Glass Surface (Recent Learning / Progress) */
+.glass-ice {
+  background: linear-gradient(145deg, rgba(238, 245, 255, 0.92) 0%, rgba(235, 238, 255, 0.82) 100%);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  box-shadow:
+    0 10px 26px -12px rgba(78, 118, 229, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+html.dark .glass-ice {
+  background: linear-gradient(145deg, rgba(22, 33, 62, 0.82) 0%, rgba(30, 27, 75, 0.66) 100%);
+  border: 1px solid rgba(129, 140, 248, 0.18);
+  box-shadow:
+    0 14px 32px -12px rgba(2, 6, 23, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* Tactile 3D Card Lift & Press Feedback */
+.card-3d-hover {
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.28s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease;
+}
+
+.card-3d-hover:hover {
+  transform: translateY(-3px);
+  box-shadow:
+    0 18px 36px -14px rgba(78, 118, 229, 0.24),
+    0 4px 10px -2px rgba(78, 118, 229, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+html.dark .card-3d-hover:hover {
+  box-shadow:
+    0 20px 42px -14px rgba(91, 108, 249, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.card-3d-hover:active {
+  transform: translateY(-1px) scale(0.985);
+}
+
+/* Floating Glass Bottom Dock */
+.glass-dock {
+  background: rgba(255, 255, 255, 0.84);
+  backdrop-filter: blur(24px) saturate(165%);
+  -webkit-backdrop-filter: blur(24px) saturate(165%);
+  border: 1px solid rgba(255, 255, 255, 0.95);
+  box-shadow:
+    0 14px 40px -10px rgba(78, 118, 229, 0.24),
+    0 2px 10px -2px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+html.dark .glass-dock {
+  background: rgba(12, 19, 36, 0.86);
+  border: 1px solid rgba(148, 163, 255, 0.16);
+  box-shadow:
+    0 20px 48px -12px rgba(2, 6, 23, 0.82),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* Luminous Glossy Button */
+.btn-edunova {
+  background: linear-gradient(125deg, #38b6ff 0%, #4f7df8 52%, #7c5cff 100%);
+  color: #ffffff;
+  box-shadow:
+    0 10px 24px -8px rgba(79, 125, 248, 0.52),
+    inset 0 1px 0 rgba(255, 255, 255, 0.42);
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease, filter 0.2s ease;
+}
+
+.btn-edunova:hover:not(:disabled) {
+  transform: translateY(-1px);
+  filter: brightness(1.05);
+  box-shadow:
+    0 14px 30px -8px rgba(79, 125, 248, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.5);
+}
+
+.btn-edunova:active:not(:disabled) {
+  transform: translateY(0px) scale(0.98);
+}
+
+/* Gentle 3D Asset Float */
+@keyframes floatSlow {
+  0%, 100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  50% {
+    transform: translateY(-7px) rotate(1.2deg);
+  }
+}
+
+.animate-float-slow {
+  animation: floatSlow 5.5s ease-in-out infinite;
+}
+
+/* Soft Entry Slide Up */
+@keyframes slideUpSoft {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-slide-up {
+  animation: slideUpSoft 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Animated Gradient Progress Shimmer */
+@keyframes shimmerFlow {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.progress-shimmer {
+  background: linear-gradient(90deg, #38bdf8 0%, #5b7cfa 38%, #8b5cf6 68%, #38bdf8 100%);
+  background-size: 200% 100%;
+  animation: shimmerFlow 4s linear infinite;
+}
+
+/* 3D Flip Card Styles */
+.perspective-1000 {
+  perspective: 1000px;
+}
+
+.transform-style-3d {
+  transform-style: preserve-3d;
+}
+
+.backface-hidden {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.rotate-y-180 {
+  transform: rotateY(180deg);
+}
+
+/* Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 180, 0.35);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(79, 125, 248, 0.55);
+}
+html.dark ::-webkit-scrollbar-thumb {
+  background: rgba(129, 140, 248, 0.28);
+}
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(129, 140, 248, 0.5);
+}
+
+/* Shimmer Animation for Skeletons */
+@keyframes shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.shimmer-effect {
+  position: relative;
+  overflow: hidden;
+}
+
+.shimmer-effect::after {
+  position: absolute;
+  top: 0; right: 0; bottom: 0; left: 0;
+  transform: translateX(-100%);
+  background-image: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0,
+    rgba(255, 255, 255, 0.45) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  animation: shimmer 1.8s infinite;
+  content: '';
+}
+
+/* Safe Area Insets for Mobile */
+.pb-safe {
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), 0.75rem);
+}
+
+.pt-safe {
+  padding-top: max(env(safe-area-inset-top, 0px), 0.5rem);
+}
+
+.px-safe {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+.scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes floatReactionUp {
+  0% {
+    opacity: 0;
+    transform: translateY(16px) scale(0.75);
+  }
+  15% {
+    opacity: 1;
+    transform: translateY(0px) scale(1.1);
+  }
+  80% {
+    opacity: 1;
+    transform: translateY(-76px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-108px) scale(0.9);
+  }
+}
+
+.animate-float-reaction {
+  animation: floatReactionUp 3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Interactive AI Tutor Thinking Equalizer Bars */
+@keyframes aiWaveBar {
+  0%, 100% {
+    transform: scaleY(0.35);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.ai-wave-bar {
+  animation: aiWaveBar 1.05s ease-in-out infinite;
+  transform-origin: center;
+}
+
+@keyframes aiOrbGlow {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(79, 125, 248, 0.38);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(79, 125, 248, 0);
+  }
+}
+
+.ai-orb-glow {
+  animation: aiOrbGlow 1.8s ease-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-float-reaction,
+  .animate-float-slow,
+  .animate-slide-up,
+  .progress-shimmer,
+  .ai-wave-bar,
+  .ai-orb-glow {
+    animation: none;
+  }
+  .card-3d-hover:hover,
+  .btn-edunova:hover:not(:disabled) {
+    transform: none;
+  }
+}

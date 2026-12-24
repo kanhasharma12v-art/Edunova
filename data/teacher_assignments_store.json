@@ -1,0 +1,208 @@
+{
+  "teachers": [
+    {
+      "id": "teacher_amit_sir_f784",
+      "displayName": "Amit sir",
+      "email": "amit_sir@edunova.edu",
+      "createdAt": "2026-12-21T10:19:34.008Z",
+      "lastActiveAt": "2026-12-21T10:37:22.513Z"
+    }
+  ],
+  "assignments": [
+    {
+      "id": "asgn_1797848374058_8d028cf3",
+      "teacherId": "teacher_amit_sir_f784",
+      "teacherName": "Amit sir",
+      "teacherEmail": "amit_sir@edunova.edu",
+      "subjectId": "mathematics",
+      "subjectName": "Mathematics",
+      "classLevel": "Class 11",
+      "stream": "PCM",
+      "batchId": "2027",
+      "status": "active",
+      "roleType": "primary",
+      "permissions": {
+        "canManageDoubts": true,
+        "canScheduleClasses": true,
+        "canStartLive": true,
+        "canManageMaterials": true,
+        "canViewAttendance": true,
+        "canViewProgress": true,
+        "canManageRecordings": true
+      },
+      "singleUse": false,
+      "isUsed": true,
+      "usedAt": "2026-12-21T10:21:46.470Z",
+      "usedByTeacherId": "teacher_amit_sir_f784",
+      "expiresAt": null,
+      "lastActiveAt": "2026-12-21T10:37:22.513Z",
+      "assignedAt": "2026-12-21T10:19:34.058Z",
+      "updatedAt": "2026-12-21T10:37:22.513Z",
+      "createdBy": "admin@edunova.edu",
+      "codeSalt": "aaa069e90ccbbad92f12dbf4925f8d01",
+      "codeHash": "c1ea97075cb631b37246806a84d98f46f41ac8fa26a7843022dd74c5f104e71d9c891e0e7fceeb094f2acb0618b053c964a81d8eddcbba122a171fc652c139e4",
+      "codeMasked": "••••-BRW4",
+      "version": 1,
+      "notes": ""
+    }
+  ],
+  "doubts": [
+    {
+      "id": "doubt-1797849221622",
+      "studentId": "Wezpj5XPY5fEUNX9xOlAoI6bOEv2",
+      "studentName": "Kanha",
+      "subjectId": "mathematics",
+      "subjectName": "Mathematics",
+      "classLevel": "Class 11",
+      "stream": "PCM",
+      "batchId": "JEE 2027",
+      "chapterTitle": "Limits ",
+      "topicTitle": "General Problem",
+      "questionText": "How to find limits",
+      "questionImageUrl": "/uploads/materials/1797849221579_6ed7bad0a894.png",
+      "status": "pending",
+      "createdAt": "2026-12-21T10:33:41.623Z",
+      "assignmentStatus": "unassigned_queue",
+      "assignedTeacherIds": []
+    }
+  ],
+  "notifications": [
+    {
+      "id": "notif_1797849221760_289fd1",
+      "userId": "edunova-admin-master",
+      "type": "unassigned_doubt",
+      "title": "Unassigned Mathematics Doubt",
+      "message": "No active teacher assigned for Mathematics (Class 11 • JEE 2027). Doubt placed in unassigned queue.",
+      "relatedId": "doubt-1797849221622",
+      "subjectId": "mathematics",
+      "classLevel": "Class 11",
+      "batchId": "JEE 2027",
+      "read": false,
+      "createdAt": "2026-12-21T10:33:41.760Z"
+    },
+    {
+      "id": "notif_1797848374059_2d1366",
+      "userId": "teacher_amit_sir_f784",
+      "type": "assignment_created",
+      "title": "Assigned to Mathematics",
+      "message": "Admin assigned you to Mathematics (Class 11 PCM • 2027). Verify your assignment code to access your dashboard.",
+      "relatedId": "asgn_1797848374058_8d028cf3",
+      "subjectId": "mathematics",
+      "classLevel": "Class 11",
+      "batchId": "2027",
+      "read": false,
+      "createdAt": "2026-12-21T10:19:34.059Z"
+    }
+  ],
+  "auditLogs": [
+    {
+      "id": "aud_1797849442514_b6b5d3",
+      "action": "code_verified",
+      "actorId": "teacher_amit_sir_f784",
+      "actorName": "Amit sir",
+      "actorRole": "teacher",
+      "teacherId": "teacher_amit_sir_f784",
+      "teacherName": "Amit sir",
+      "assignmentId": "asgn_1797848374058_8d028cf3",
+      "subjectName": "Mathematics",
+      "classLevel": "Class 11",
+      "batchId": "2027",
+      "details": "Verified assignment code successfully for Amit sir (Mathematics, Class 11, 2027).",
+      "createdAt": "2026-12-21T10:37:22.514Z"
+    },
+    {
+      "id": "aud_1797849326712_6872e5",
+      "action": "access_denied",
+      "actorId": "teacher_amit_sir_f784",
+      "actorName": "Amit sir",
+      "actorRole": "teacher",
+      "assignmentId": "asgn_1797848374058_8d028cf3",
+      "details": "Blocked cross-subject doubt action on Mathematics doubt (doubt-1797849221622).",
+      "createdAt": "2026-12-21T10:35:26.713Z"
+    },
+    {
+      "id": "aud_1797849245180_e28c9e",
+      "action": "access_denied",
+      "actorId": "teacher_amit_sir_f784",
+      "actorName": "Amit sir",
+      "actorRole": "teacher",
+      "assignmentId": "asgn_1797848374058_8d028cf3",
+      "details": "Blocked cross-subject doubt action on Mathematics doubt (doubt-1797849221622).",
+      "createdAt": "2026-12-21T10:34:05.181Z"
+    },
+    {
+      "id": "aud_1797849234328_08a39f",
+      "action": "code_verified",
+      "actorId": "teacher_amit_sir_f784",
+      "actorName": "Amit sir",
+      "actorRole": "teacher",
+      "teacherId": "teacher_amit_sir_f784",
+      "teacherName": "Amit sir",
+      "assignmentId": "asgn_1797848374058_8d028cf3",
+      "subjectName": "Mathematics",
+      "classLevel": "Class 11",
+      "batchId": "2027",
+      "details": "Verified assignment code successfully for Amit sir (Mathematics, Class 11, 2027).",
+      "createdAt": "2026-12-21T10:33:54.328Z"
+    },
+    {
+      "id": "aud_1797849221760_0f346b",
+      "action": "unassigned_doubt_queued",
+      "actorId": "Wezpj5XPY5fEUNX9xOlAoI6bOEv2",
+      "actorName": "Kanha",
+      "actorRole": "student",
+      "subjectName": "Mathematics",
+      "classLevel": "Class 11",
+      "batchId": "JEE 2027",
+      "details": "No matching active teacher found for Mathematics (Class 11, JEE 2027). Added doubt doubt-1797849221622 to Admin unassigned queue.",
+      "createdAt": "2026-12-21T10:33:41.760Z"
+    },
+    {
+      "id": "aud_1797849042834_9199ab",
+      "action": "code_verified",
+      "actorId": "teacher_amit_sir_f784",
+      "actorName": "Amit sir",
+      "actorRole": "teacher",
+      "teacherId": "teacher_amit_sir_f784",
+      "teacherName": "Amit sir",
+      "assignmentId": "asgn_1797848374058_8d028cf3",
+      "subjectName": "Mathematics",
+      "classLevel": "Class 11",
+      "batchId": "2027",
+      "details": "Verified assignment code successfully for Amit sir (Mathematics, Class 11, 2027).",
+      "createdAt": "2026-12-21T10:30:42.834Z"
+    },
+    {
+      "id": "aud_1797848506471_df24e1",
+      "action": "code_verified",
+      "actorId": "teacher_amit_sir_f784",
+      "actorName": "Amit sir",
+      "actorRole": "teacher",
+      "teacherId": "teacher_amit_sir_f784",
+      "teacherName": "Amit sir",
+      "assignmentId": "asgn_1797848374058_8d028cf3",
+      "subjectName": "Mathematics",
+      "classLevel": "Class 11",
+      "batchId": "2027",
+      "details": "Verified assignment code successfully for Amit sir (Mathematics, Class 11, 2027).",
+      "createdAt": "2026-12-21T10:21:46.471Z"
+    },
+    {
+      "id": "aud_1797848374059_bb0b4d",
+      "action": "assignment_created",
+      "actorId": "edunova-admin-master",
+      "actorName": "EduNova Administrator",
+      "actorRole": "admin",
+      "teacherId": "teacher_amit_sir_f784",
+      "teacherName": "Amit sir",
+      "assignmentId": "asgn_1797848374058_8d028cf3",
+      "subjectName": "Mathematics",
+      "classLevel": "Class 11",
+      "batchId": "2027",
+      "details": "Created primary assignment for Amit sir → Mathematics, Class 11 PCM, 2027 (active). Code stored securely as salted hash.",
+      "createdAt": "2026-12-21T10:19:34.059Z"
+    }
+  ],
+  "permissionVersion": 2,
+  "updatedAt": "2026-12-21T10:37:22.514Z"
+}

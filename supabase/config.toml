@@ -1,0 +1,58 @@
+# Supabase CLI configuration for project caihouvphplxxnopgysv
+project_id = "caihouvphplxxnopgysv"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public", "storage", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[auth]
+enabled = true
+site_url = "http://localhost:3000"
+additional_redirect_urls = [
+  "http://localhost:3000/**",
+  "https://*.run.app/**",
+  "https://*.onrender.com/**"
+]
+jwt_expiry = 3600
+enable_refresh_token_rotation = true
+enable_signup = true
+
+[storage]
+enabled = true
+file_size_limit = "50MiB"
+
+[storage.buckets.images]
+public = true
+file_size_limit = "10MiB"
+allowed_mime_types = ["image/png", "image/jpeg", "image/webp"]
+
+[storage.buckets.whiteboard_images]
+public = true
+file_size_limit = "10MiB"
+allowed_mime_types = ["image/png", "image/jpeg", "image/webp"]
+
+[storage.buckets.videos]
+public = true
+file_size_limit = "50MiB"
+allowed_mime_types = ["video/webm", "video/mp4"]
+
+[storage.buckets.live_recordings]
+public = true
+file_size_limit = "50MiB"
+allowed_mime_types = ["video/webm", "video/mp4"]
+
+[storage.buckets.materials]
+public = true
+file_size_limit = "25MiB"
+allowed_mime_types = ["application/pdf", "image/png", "image/jpeg", "image/webp"]
+
+[storage.buckets.audio]
+public = true
+file_size_limit = "20MiB"
+allowed_mime_types = ["audio/webm", "audio/mp4", "audio/mpeg", "audio/wav"]
+
+[realtime]
+enabled = true

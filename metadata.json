@@ -1,0 +1,12 @@
+{
+  "name": "StudyFlow",
+  "description": "Mobile-first AI-powered Student–Teacher Study Platform with real-time doubt solving, video solutions, 3D interactive knowledge universe, AI Tutor, and active-recall assessments.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "display-capture"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

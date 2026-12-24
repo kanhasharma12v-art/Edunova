@@ -1,0 +1,5464 @@
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import {
+  ChevronLeft,
+  Mic,
+  MicOff,
+  Video,
+  VideoOff,
+  Monitor,
+  MonitorOff,
+  Hand,
+  MessageSquare,
+  HelpCircle,
+  BarChart2,
+  FolderDown,
+  BookOpen,
+  Users,
+  MoreHorizontal,
+  Send,
+  Pin,
+  Trash2,
+  ExternalLink,
+  Plus,
+  Loader2,
+  AlertTriangle,
+  CheckCircle2,
+  XCircle,
+  X,
+  Volume2,
+  VolumeX,
+  Wifi,
+  WifiOff,
+  RefreshCw,
+  LogOut,
+  PhoneOff,
+  ArrowDown,
+  UserX,
+  Captions,
+  Circle,
+  Square,
+  SwitchCamera,
+  SlidersHorizontal,
+  SmilePlus,
+  PenTool,
+  Headphones,
+  Download,
+  Minimize2,
+  Maximize2,
+  RotateCw,
+  Search,
+  Clock,
+  Pause,
+  Play,
+  Lock,
+  Unlock,
+  Minus,
+  LayoutGrid,
+  Upload,
+  ImagePlus,
+  Copy,
+} from 'lucide-react';
+import {
+  collection,
+  doc,
+  onSnapshot,
+  setDoc,
+  updateDoc,
+  addDoc,
+  deleteDoc,
+  getDocs,
+  query,
+  limit,
+} from 'firebase/firestore';
+import { db } from '../lib/firebase';
+import {
+  LiveClass,
+  LiveMessage,
+  LiveQuestion,
+  LivePoll,
+  LiveResource,
+  LiveParticipant,
+  LiveReactionEvent,
+  StudyMaterial,
+  TeachingMode,
+  VideoQualityPreset,
+} from '../types';
+import { useAuth } from '../context/AuthContext';
+import {
+  ClassroomRecorder,
+  VIDEO_QUALITY_PRESETS,
+  applyAudioOutputDevice,
+  playSpeakerTestTone,
+  type IncomingSignal,
+} from '../lib/webrtc';
+import { useLiveMedia } from '../hooks/useLiveMedia';
+import { LiveControlSheet } from './LiveControlSheet';
+import { LiveWhiteboard } from './LiveWhiteboard';
+import { LiveDoubtManager, PresentedQuestionOverlay } from './LiveDoubtManager';
+
+interface LiveClassroomModalProps {
+  isOpen: boolean;
+  liveClass: LiveClass;
+  initialAudioEnabled?: boolean;
+  initialVideoEnabled?: boolean;
+  onClose: () => void;
+  onClassEnded?: () => void;
+}
+
+type DrawerTab = 'chat' | 'participants' | 'qa' | 'polls' | 'resources' | 'materials';
+
+const REACTION_OPTIONS = [
+  { emoji: '👍', label: 'Like' },
+  { emoji: '❤️', label: 'Love' },
+  { emoji: '👏', label: 'Clap' },
+  { emoji: '🔥', label: 'Excellent' },
+  { emoji: '💡', label: 'Understood' },
+  { emoji: '❓', label: 'Confused' },
+  { emoji: '🎉', label: 'Celebrate' },
+];
+
+const QUALITY_ORDER: VideoQualityPreset[] = ['auto', 'audio-board', '720p', '480p', '360p', '240p'];
+
+function isSafeHttpUrl(raw?: string | null): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw, window.location.origin);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function formatDuration(sec: number): string {
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const rem = sec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(rem)}` : `${pad(mins)}:${pad(rem)}`;
+}
+
+// Reusable <video> wrapper that ALWAYS re-binds srcObject whenever mounted/remounted
+interface MediaVideoProps {
+  stream: MediaStream | null;
+  muted?: boolean;
+  mirrored?: boolean;
+  audioOutputDevice?: string;
+  objectFit?: 'cover' | 'contain';
+  className?: string;
+}
+
+const MediaVideo: React.FC<MediaVideoProps> = ({
+  stream,
+  muted = false,
+  mirrored = false,
+  audioOutputDevice,
+  objectFit = 'cover',
+  className = '',
+}) => {
+  const ref = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    if (stream) {
+      el.play().catch(() => {
+        // Autoplay may be deferred until user gesture on some mobile browsers
+      });
+    }
+  }, [stream]);
+
+  useEffect(() => {
+    if (!muted && ref.current && audioOutputDevice && audioOutputDevice !== 'default') {
+      applyAudioOutputDevice(ref.current, audioOutputDevice);
+    }
+  }, [audioOutputDevice, muted, stream]);
+
+  return (
+    <video
+      ref={ref}
+      autoPlay
+      playsInline
+      muted={muted}
+      className={`${objectFit === 'contain' ? 'object-contain' : 'object-cover'} ${
+        mirrored ? '-scale-x-100' : ''
+      } ${className}`}
+    />
+  );
+};
+
+// Camera-off avatar placeholder
+const AvatarStage: React.FC<{
+  name: string;
+  photoURL?: string | null;
+  roleLabel?: string;
+  subtitle?: string;
+  speaking?: boolean;
+  compact?: boolean;
+}> = ({ name, photoURL, roleLabel, subtitle, speaking, compact }) => {
+  const initial = (name || 'U').trim().charAt(0).toUpperCase();
+  return (
+    <div className="w-full h-full flex flex-col items-center justify-center bg-[radial-gradient(circle_at_50%_35%,#162440_0%,#0a101d_70%)] px-4 text-center">
+      <div
+        className={`relative rounded-full flex items-center justify-center font-bold text-white shadow-xl border transition-transform duration-200 ${
+          compact ? 'w-12 h-12 text-lg' : 'w-24 h-24 sm:w-28 sm:h-28 text-3xl sm:text-4xl'
+        } ${
+          speaking
+            ? 'border-emerald-400 ring-4 ring-emerald-400/35 scale-[1.03]'
+            : 'border-white/15'
+        } bg-gradient-to-br from-blue-600 to-indigo-700 overflow-hidden`}
+      >
+        {photoURL && isSafeHttpUrl(photoURL) ? (
+          <img src={photoURL} alt={name} className="w-full h-full object-cover" />
+        ) : (
+          initial
+        )}
+      </div>
+      {!compact ? (
+        <>
+          <p className="mt-4 text-base sm:text-lg font-semibold text-white max-w-xs truncate">
+            {name}
+          </p>
+          {roleLabel ? (
+            <span className="mt-1 text-[11px] uppercase tracking-[0.08em] font-semibold text-blue-300">
+              {roleLabel}
+            </span>
+          ) : null}
+          {subtitle ? (
+            <p className="mt-2 text-xs text-slate-400 max-w-sm">{subtitle}</p>
+          ) : null}
+        </>
+      ) : null}
+    </div>
+  );
+};
+
+export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
+  isOpen,
+  liveClass,
+  initialAudioEnabled = true,
+  initialVideoEnabled = true,
+  onClose,
+  onClassEnded,
+}) => {
+  const { userProfile, currentUser, role } = useAuth();
+  // STRICT role check: students can NEVER get teacher tools even if teacherId matched a legacy doc
+  const isTeacher = role === 'teacher' || role === 'admin';
+  const currentUid = currentUser?.uid || userProfile?.id || `guest-${liveClass.id.slice(0, 6)}`;
+  const currentDisplayName = userProfile?.displayName || (isTeacher ? 'Instructor' : 'Student');
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // Classroom Firestore state
+  const [classroomData, setClassroomData] = useState<LiveClass>(liveClass);
+  const [messages, setMessages] = useState<LiveMessage[]>([]);
+  const [questions, setQuestions] = useState<LiveQuestion[]>([]);
+  const [polls, setPolls] = useState<LivePoll[]>([]);
+  const [resources, setResources] = useState<LiveResource[]>([]);
+  const [participants, setParticipants] = useState<LiveParticipant[]>([]);
+  const [classMaterials, setClassMaterials] = useState<StudyMaterial[]>([]);
+  const [materialsLoading, setMaterialsLoading] = useState(false);
+
+  // UI & Panel states
+  const [isControlSheetOpen, setIsControlSheetOpen] = useState(false);
+  const [dockGroupOpen, setDockGroupOpen] = useState<'classroom' | 'teach' | null>(null);
+  const [activeDrawer, setActiveDrawer] = useState<DrawerTab | null>(null);
+  const [isReactionsOpen, setIsReactionsOpen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isConnectionInfoOpen, setIsConnectionInfoOpen] = useState(false);
+  const [isEndConfirmOpen, setIsEndConfirmOpen] = useState(false);
+  const [viewingSharedScreen, setViewingSharedScreen] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [uploadingLiveFile, setUploadingLiveFile] = useState(false);
+  const liveFileInputRef = useRef<HTMLInputElement | null>(null);
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
+  const [mobileSheetMaxH, setMobileSheetMaxH] = useState<string>('68dvh');
+  const [teachingMode, setTeachingMode] = useState<TeachingMode>(
+    ((liveClass as any).teachingMode as TeachingMode) || 'camera'
+  );
+  const boardSummaryRef = useRef<string>('');
+  const [generatingNotes, setGeneratingNotes] = useState(false);
+
+  // Full-class recording compositor refs (Whiteboard + Screen + Camera + continuous Mic audio)
+  const whiteboardCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const whiteboardBgRef = useRef<string>('grid');
+  const compositorCleanupRef = useRef<(() => void) | null>(null);
+  const liveModeRef = useRef<TeachingMode>('camera');
+  const liveLocalStreamRef = useRef<MediaStream | null>(null);
+  const liveScreenStreamRef = useRef<MediaStream | null>(null);
+  const liveCamEnabledRef = useRef<boolean>(false);
+  const liveScreenEnabledRef = useRef<boolean>(false);
+  const liveMicEnabledRef = useRef<boolean>(false);
+  const transcriptLinesRef = useRef<string[]>([]);
+  const lastTranscriptLineRef = useRef<string>('');
+  const lastSavedBoardUrlRef = useRef<string>('');
+
+  // Built-in zero-config Live Broadcast Relay (NAT-safe fallback, no TURN/SFU required)
+  const [relayForced, setRelayForced] = useState(false);
+  const [relayFrameUrl, setRelayFrameUrl] = useState<string | null>(null);
+  const [relayFrameMode, setRelayFrameMode] = useState<'camera' | 'screen'>('camera');
+  const [relayActive, setRelayActive] = useState(false);
+  const [relayPublishing, setRelayPublishing] = useState(false);
+  const relayLastTsRef = useRef<number>(0);
+  const relayObjectUrlRef = useRef<string | null>(null);
+  const relayLastFrameReceivedAtRef = useRef<number>(0);
+  const relayAudioSeqRef = useRef<number>(0);
+  const relayAudioPlayingRef = useRef<boolean>(false);
+  const relayAudioQueueRef = useRef<{ url: string; seq: number }[]>([]);
+  const relayMissingP2PSinceRef = useRef<number>(0);
+
+  // Exit notices (replaces window.alert)
+  const [exitNotice, setExitNotice] = useState<{ title: string; body: string } | null>(null);
+
+  // Toast / inline banners
+  const [toast, setToast] = useState<{ id: number; text: string; tone?: 'info' | 'warn' | 'success' | 'error' } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showToast = useCallback(
+    (text: string, tone: 'info' | 'warn' | 'success' | 'error' = 'info', duration = 3800) => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      setToast({ id: Date.now(), text, tone });
+      toastTimerRef.current = setTimeout(() => setToast(null), duration);
+    },
+    []
+  );
+
+  // Reactions state (rate-limited 1.2s, grouped + deduplicated dual-channel)
+  const [floatingReactions, setFloatingReactions] = useState<LiveReactionEvent[]>([]);
+  const lastReactionSentRef = useRef<number>(0);
+  const seenReactionIdsRef = useRef<Set<string>>(new Set());
+  const [reactionCountsSession, setReactionCountsSession] = useState<Record<string, number>>({});
+
+  // Auto-hide controls state (default visible briefly, then hides after 4s of inactivity)
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const autoHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [showRotateHint, setShowRotateHint] = useState(false);
+
+  // Hand raise state
+  const [isHandRaised, setIsHandRaised] = useState(false);
+  const handLockRef = useRef(false);
+
+  // Chat state (reliable dual-channel + failed retry + minimize + pagination)
+  const [chatInput, setChatInput] = useState('');
+  const [chatAsAnnouncement, setChatAsAnnouncement] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [chatMinimized, setChatMinimized] = useState(false);
+  const [visibleChatLimit, setVisibleChatLimit] = useState(40);
+  const [serverMessages, setServerMessages] = useState<LiveMessage[]>([]);
+  const [pendingMessages, setPendingMessages] = useState<LiveMessage[]>([]);
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [participantSearch, setParticipantSearch] = useState('');
+  const [pollDurationSec, setPollDurationSec] = useState<number>(30);
+  const [pollType, setPollType] = useState<'single' | 'multiple' | 'boolean' | 'understanding' | 'numerical'>('single');
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const lastSeenMsgCountRef = useRef(0);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const activeDrawerRef = useRef<DrawerTab | null>(null);
+  const chatMinimizedRef = useRef<boolean>(false);
+
+  // Merged deduplicated chat messages (Firestore + Server real-time mirror + local sending/failed)
+  const mergedMessages = useMemo(() => {
+    const byId = new Map<string, LiveMessage>();
+    for (const m of serverMessages) byId.set(m.id, m);
+    for (const m of messages) byId.set(m.id, m);
+    for (const m of pendingMessages) {
+      if (!byId.has(m.id)) byId.set(m.id, m);
+    }
+    return Array.from(byId.values())
+      .filter((m) => !m.isDeleted)
+      .sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
+  }, [serverMessages, messages, pendingMessages]);
+
+  useEffect(() => {
+    activeDrawerRef.current = activeDrawer;
+    chatMinimizedRef.current = chatMinimized;
+    if (activeDrawer === 'chat' && !chatMinimized) {
+      setUnreadChatCount(0);
+      lastSeenMsgCountRef.current = mergedMessages.length;
+    }
+  }, [activeDrawer, chatMinimized, mergedMessages.length]);
+
+  // Reactive layout detection so landscape chat drawer always renders reliably on mobile
+  const [isSideDrawerLayout, setIsSideDrawerLayout] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.innerWidth > window.innerHeight || window.innerWidth >= 768;
+  });
+  useEffect(() => {
+    const updateLayout = () => {
+      setIsSideDrawerLayout(window.innerWidth > window.innerHeight || window.innerWidth >= 768);
+    };
+    updateLayout();
+    window.addEventListener('resize', updateLayout);
+    window.addEventListener('orientationchange', updateLayout);
+    return () => {
+      window.removeEventListener('resize', updateLayout);
+      window.removeEventListener('orientationchange', updateLayout);
+    };
+  }, []);
+
+  // Q&A / Poll / Resource form states
+  const [questionInput, setQuestionInput] = useState('');
+  const [isCreatingPoll, setIsCreatingPoll] = useState(false);
+  const [newPollQuestion, setNewPollQuestion] = useState('');
+  const [newPollOptions, setNewPollOptions] = useState<string[]>(['Option A', 'Option B']);
+  const [newPollCorrectIdx, setNewPollCorrectIdx] = useState<number | null>(null);
+  const [endingPollId, setEndingPollId] = useState<string | null>(null);
+  const [endingPollCorrectId, setEndingPollCorrectId] = useState<string | null>(null);
+  const [dismissedPollKeys, setDismissedPollKeys] = useState<Record<string, boolean>>({});
+  const [isAddingResource, setIsAddingResource] = useState(false);
+  const [newResName, setNewResName] = useState('');
+  const [newResUrl, setNewResUrl] = useState('');
+
+  // Recording state (teacher only, raw binary upload — never Base64)
+  const recorderRef = useRef<ClassroomRecorder | null>(null);
+  const [recordingStatus, setRecordingStatus] = useState<'IDLE' | 'RECORDING' | 'PROCESSING' | 'READY' | 'FAILED'>('IDLE');
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // Elapsed session timer
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const joinedAtRef = useRef<number>(Date.now());
+  const sessionStartRef = useRef<number>(
+    liveClass.actualStartedAt ? new Date(liveClass.actualStartedAt).getTime() : Date.now()
+  );
+
+  // Swipe-up gesture tracking on bottom control bar
+  const barSwipeStartYRef = useRef<number | null>(null);
+
+  // Append floating reaction helper (groups repeated emojis + deduplicates across channels)
+  const pushReaction = useCallback((ev: LiveReactionEvent) => {
+    if (seenReactionIdsRef.current.has(ev.id)) return;
+    seenReactionIdsRef.current.add(ev.id);
+    if (seenReactionIdsRef.current.size > 200) {
+      const first = seenReactionIdsRef.current.values().next().value;
+      if (first) seenReactionIdsRef.current.delete(first);
+    }
+
+    setReactionCountsSession((prev) => ({
+      ...prev,
+      [ev.label]: (prev[ev.label] || 0) + 1,
+    }));
+
+    setFloatingReactions((prev) => {
+      const existingIdx = prev.findIndex((item) => item.emoji === ev.emoji);
+      if (existingIdx >= 0) {
+        const next = [...prev];
+        const prevItem = next[existingIdx];
+        next[existingIdx] = {
+          ...prevItem,
+          id: ev.id,
+          userName: ev.userName,
+          count: (prevItem.count || 1) + 1,
+          timestamp: ev.timestamp,
+        };
+        return next;
+      }
+      return [...prev.slice(-6), { ...ev, count: 1 }];
+    });
+
+    const targetId = ev.id;
+    setTimeout(() => {
+      setFloatingReactions((prev) => prev.filter((item) => item.id !== targetId));
+    }, 3200);
+  }, []);
+
+  // Forward signaling events (reactions, chat_message, question_presented, mute_request, mute_all, remove_participant, hand_response)
+  const mediaForceMuteRef = useRef<() => void>(() => {});
+  const handleSignalEvent = useCallback(
+    (signal: IncomingSignal) => {
+      if (signal.type === 'reaction') {
+        const emoji = signal.payload?.emoji || '👍';
+        const label = signal.payload?.label || 'Like';
+        pushReaction({
+          id: signal.payload?.reactionId || signal.id || `${signal.fromUserId}-${signal.timestamp}`,
+          userId: signal.fromUserId,
+          userName: signal.fromUserName || 'Participant',
+          emoji,
+          label,
+          timestamp: signal.timestamp || Date.now(),
+        });
+      } else if (signal.type === 'reactions_cleared') {
+        setFloatingReactions([]);
+      } else if (signal.type === 'chat_message' && signal.payload?.id) {
+        const incoming = signal.payload as LiveMessage;
+        setServerMessages((prev) => {
+          if (prev.some((m) => m.id === incoming.id)) return prev;
+          return [...prev.slice(-299), incoming];
+        });
+        if (activeDrawerRef.current !== 'chat' || chatMinimizedRef.current) {
+          setUnreadChatCount((c) => c + 1);
+        }
+      } else if (signal.type === 'question_presented') {
+        const q = signal.payload?.question || null;
+        setClassroomData((prev) => ({ ...prev, presentedQuestion: q }));
+        if (q && q.studentId === currentUid) {
+          showToast('Your question is now being displayed to the class!', 'success', 4500);
+        }
+      } else if (signal.type === 'question_updated' && signal.payload?.studentId === currentUid) {
+        const st = signal.payload?.status;
+        if (st === 'ANSWERED' || st === 'RESOLVED') {
+          showToast('Your doubt was marked as answered!', 'success', 4000);
+        } else if (st === 'REJECTED') {
+          showToast(
+            `Your doubt was skipped: ${signal.payload?.rejectionReason || 'See doubts panel'}`,
+            'warn',
+            5000
+          );
+        }
+      } else if (signal.type === 'class_state_changed' && signal.payload) {
+        setClassroomData((prev) => ({ ...prev, ...signal.payload }));
+      } else if (signal.type === 'mute_request' && signal.targetUserId === currentUid) {
+        mediaForceMuteRef.current();
+        showToast('Instructor muted your microphone.', 'warn', 4500);
+      } else if (signal.type === 'mute_all' && !isTeacher) {
+        mediaForceMuteRef.current();
+        showToast('Instructor muted all students.', 'warn', 4500);
+      } else if (signal.type === 'remove_participant' && signal.targetUserId === currentUid && !isTeacher) {
+        setExitNotice({
+          title: 'Removed from Classroom',
+          body: 'The instructor removed you from this live session.',
+        });
+      } else if (signal.type === 'hand_response' && signal.targetUserId === currentUid) {
+        const status = signal.payload?.status;
+        if (status === 'ACCEPTED') {
+          setIsHandRaised(false);
+          showToast('Instructor accepted your raised hand! You can unmute and speak.', 'success', 6000);
+        } else if (status === 'DISMISSED') {
+          setIsHandRaised(false);
+          showToast('Your raised hand request was dismissed.', 'info', 4000);
+        } else if (status === 'ANSWERED') {
+          setIsHandRaised(false);
+          showToast('Your question was marked as answered.', 'success', 4000);
+        }
+      }
+    },
+    [currentUid, isTeacher, pushReaction, showToast]
+  );
+
+  // Sync local media state to Firestore participant doc
+  const syncParticipantMedia = useCallback(
+    (state: {
+      isMuted: boolean;
+      hasVideo: boolean;
+      isScreenSharing: boolean;
+      facingMode: 'user' | 'environment';
+      connectionState: string;
+    }) => {
+      const partRef = doc(db, 'liveClasses', liveClass.id, 'participants', currentUid);
+      updateDoc(partRef, {
+        isMuted: state.isMuted,
+        hasVideo: state.hasVideo,
+        isScreenSharing: state.isScreenSharing,
+        facingMode: state.facingMode,
+        connectionState: state.connectionState,
+        isOnline: true,
+      }).catch(() => {
+        // doc may not be created yet during first mount tick
+      });
+    },
+    [currentUid, liveClass.id]
+  );
+
+  const media = useLiveMedia({
+    isOpen: isOpen && !exitNotice,
+    roomId: liveClass.mediaRoomId || liveClass.id,
+    userId: currentUid,
+    userName: currentDisplayName,
+    role: isTeacher ? 'teacher' : 'student',
+    initialAudioEnabled,
+    initialVideoEnabled,
+    onSignalEvent: handleSignalEvent,
+    onMediaStateChange: syncParticipantMedia,
+  });
+
+  useEffect(() => {
+    mediaForceMuteRef.current = media.forceMute;
+  }, [media.forceMute]);
+
+  // Keep live media refs fresh for the full-class recording compositor
+  useEffect(() => {
+    liveModeRef.current = ((classroomData as any).teachingMode as TeachingMode) || teachingMode;
+  }, [classroomData, teachingMode]);
+  useEffect(() => {
+    liveLocalStreamRef.current = media.localStream;
+    liveScreenStreamRef.current = media.screenStream;
+    liveCamEnabledRef.current = media.cameraEnabled;
+    liveScreenEnabledRef.current = media.screenShareEnabled;
+    liveMicEnabledRef.current = media.microphoneEnabled;
+  }, [
+    media.localStream,
+    media.screenStream,
+    media.cameraEnabled,
+    media.screenShareEnabled,
+    media.microphoneEnabled,
+  ]);
+
+  // Capture live spoken captions into rolling transcript buffer for full-class AI understanding
+  useEffect(() => {
+    if (!media.captionsEnabled || !media.captionsText) return;
+    const clean = media.captionsText.trim();
+    if (clean.length < 8 || clean === lastTranscriptLineRef.current) return;
+    lastTranscriptLineRef.current = clean;
+    transcriptLinesRef.current.push(clean);
+    if (transcriptLinesRef.current.length > 160) {
+      transcriptLinesRef.current.splice(0, transcriptLinesRef.current.length - 160);
+    }
+  }, [media.captionsEnabled, media.captionsText]);
+
+  // Cleanup compositor on unmount
+  useEffect(() => {
+    return () => {
+      compositorCleanupRef.current?.();
+      compositorCleanupRef.current = null;
+    };
+  }, []);
+
+  // Register participant in Firestore on join & update leave timestamp on exit
+  useEffect(() => {
+    if (!isOpen) return;
+    joinedAtRef.current = Date.now();
+    const partRef = doc(db, 'liveClasses', liveClass.id, 'participants', currentUid);
+    const nowIso = new Date().toISOString();
+
+    setDoc(
+      partRef,
+      {
+        id: currentUid,
+        classId: liveClass.id,
+        userId: currentUid,
+        displayName: currentDisplayName,
+        role: isTeacher ? 'teacher' : 'student',
+        photoURL: userProfile?.photoURL || null,
+        joinedAt: nowIso,
+        totalConnectedSeconds: 0,
+        rejoinCount: 0,
+        attendanceStatus: 'present',
+        isHandRaised: false,
+        handRaisedAt: null,
+        isMuted: !initialAudioEnabled,
+        hasVideo: initialVideoEnabled,
+        isScreenSharing: false,
+        facingMode: 'user',
+        connectionState: 'GOOD',
+        isOnline: true,
+        removed: false,
+      },
+      { merge: true }
+    ).catch((err) => console.warn('Participant registration notice:', err));
+
+    // Record student attendance
+    if (!isTeacher) {
+      const attRef = doc(db, 'liveClasses', liveClass.id, 'attendance', currentUid);
+      setDoc(
+        attRef,
+        {
+          id: currentUid,
+          classId: liveClass.id,
+          studentId: currentUid,
+          studentName: currentDisplayName,
+          classLevel: userProfile?.grade || liveClass.classLevel,
+          stream: userProfile?.stream || null,
+          firstJoinAt: nowIso,
+          status: 'present',
+          totalConnectedSeconds: 0,
+          rejoinCount: 0,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      ).catch(() => {});
+    }
+
+    return () => {
+      const connectedSec = Math.max(0, Math.round((Date.now() - joinedAtRef.current) / 1000));
+      const leaveIso = new Date().toISOString();
+      updateDoc(partRef, {
+        isOnline: false,
+        lastLeftAt: leaveIso,
+        totalConnectedSeconds: connectedSec,
+        isScreenSharing: false,
+      }).catch(() => {});
+      if (!isTeacher) {
+        updateDoc(doc(db, 'liveClasses', liveClass.id, 'attendance', currentUid), {
+          lastLeaveAt: leaveIso,
+          totalConnectedSeconds: connectedSec,
+          updatedAt: leaveIso,
+        }).catch(() => {});
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, liveClass.id, currentUid]);
+
+  // Firestore real-time subscriptions
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const unsubClass = onSnapshot(doc(db, 'liveClasses', liveClass.id), (snap) => {
+      if (snap.exists()) {
+        const data = { id: snap.id, ...snap.data() } as LiveClass;
+        setClassroomData(data);
+        if (data.status === 'ENDED' && !isTeacher) {
+          setExitNotice({
+            title: 'Class Has Ended',
+            body: 'The instructor ended this live classroom session. Recordings and notes will appear in the post-class hub.',
+          });
+        }
+      }
+    });
+
+    const unsubMsgs = onSnapshot(
+      collection(db, 'liveClasses', liveClass.id, 'messages'),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() } as LiveMessage))
+          .filter((m) => !m.isDeleted)
+          .sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
+        setMessages(list);
+        if (
+          (activeDrawerRef.current !== 'chat' || chatMinimizedRef.current) &&
+          list.length > lastSeenMsgCountRef.current
+        ) {
+          setUnreadChatCount(list.length - lastSeenMsgCountRef.current);
+        } else {
+          lastSeenMsgCountRef.current = list.length;
+        }
+      }
+    );
+
+    // Hydrate chat history from server mirror on join / reconnect
+    fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/chat`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.messages && Array.isArray(data.messages)) {
+          setServerMessages(data.messages);
+        }
+      })
+      .catch(() => {});
+
+    const unsubQs = onSnapshot(
+      collection(db, 'liveClasses', liveClass.id, 'questions'),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() } as LiveQuestion))
+          .sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
+        setQuestions(list);
+      }
+    );
+
+    const unsubPolls = onSnapshot(
+      collection(db, 'liveClasses', liveClass.id, 'polls'),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() } as LivePoll))
+          .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        setPolls(list);
+      }
+    );
+
+    const unsubRes = onSnapshot(
+      collection(db, 'liveClasses', liveClass.id, 'resources'),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() } as LiveResource))
+          .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        setResources(list);
+      }
+    );
+
+    const unsubParts = onSnapshot(
+      collection(db, 'liveClasses', liveClass.id, 'participants'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as LiveParticipant));
+        setParticipants(list);
+
+        // Dual-channel reaction sync: ensure reactions stored on participant docs render even if polling lags
+        const nowMs = Date.now();
+        for (const p of list) {
+          const rx = p.lastReaction;
+          if (rx && rx.id && nowMs - (rx.timestamp || 0) < 6000) {
+            pushReaction({
+              id: rx.id,
+              userId: p.userId,
+              userName: p.displayName || 'Student',
+              emoji: rx.emoji,
+              label: rx.label,
+              timestamp: rx.timestamp,
+            });
+          }
+        }
+
+        const me = list.find((p) => p.userId === currentUid);
+        if (me) {
+          if (me.removed && !isTeacher) {
+            setExitNotice({
+              title: 'Removed from Classroom',
+              body: 'The instructor removed you from this live session.',
+            });
+          }
+          setIsHandRaised(Boolean(me.isHandRaised));
+        }
+      }
+    );
+
+    return () => {
+      unsubClass();
+      unsubMsgs();
+      unsubQs();
+      unsubPolls();
+      unsubRes();
+      unsubParts();
+    };
+  }, [isOpen, liveClass.id, currentUid, isTeacher, pushReaction]);
+
+  // Session duration & live poll countdown timer
+  useEffect(() => {
+    if (!isOpen) return;
+    const tick = () => {
+      const now = Date.now();
+      const diff = Math.max(0, Math.floor((now - sessionStartRef.current) / 1000));
+      setElapsedSeconds(diff);
+      setNowTick(now);
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [isOpen]);
+
+  // Auto-request landscape orientation when entering live class + show rotate hint if unsupported on portrait mobile
+  useEffect(() => {
+    if (!isOpen) return;
+    const tryLockLandscape = async () => {
+      try {
+        const ori = (screen as any).orientation;
+        if (ori && typeof ori.lock === 'function') {
+          await ori.lock('landscape');
+        }
+      } catch {
+        // Orientation lock often requires fullscreen or mobile Chrome; surface subtle rotate hint
+      }
+      if (window.innerWidth < window.innerHeight && window.innerWidth < 768) {
+        setShowRotateHint(true);
+        setTimeout(() => setShowRotateHint(false), 6000);
+      }
+    };
+    void tryLockLandscape();
+    return () => {
+      try {
+        const ori = (screen as any).orientation;
+        if (ori && typeof ori.unlock === 'function') ori.unlock();
+      } catch {
+        // ignore
+      }
+    };
+  }, [isOpen]);
+
+  // Hardware / browser back button closes active overlay/sheet BEFORE leaving the class
+  useEffect(() => {
+    if (!isOpen) return;
+    const hasOverlay =
+      isControlSheetOpen ||
+      Boolean(activeDrawer && !chatMinimized) ||
+      isReactionsOpen ||
+      isSettingsOpen ||
+      isConnectionInfoOpen;
+    if (!hasOverlay) return;
+
+    window.history.pushState({ edunovaOverlay: true }, '');
+    const onPop = () => {
+      if (isReactionsOpen) setIsReactionsOpen(false);
+      else if (isSettingsOpen) setIsSettingsOpen(false);
+      else if (isConnectionInfoOpen) setIsConnectionInfoOpen(false);
+      else if (isControlSheetOpen) setIsControlSheetOpen(false);
+      else if (activeDrawer) setActiveDrawer(null);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+    };
+  }, [isOpen, isControlSheetOpen, activeDrawer, chatMinimized, isReactionsOpen, isSettingsOpen, isConnectionInfoOpen]);
+
+  // Auto-hide controls after 4s of inactivity (never hides while typing or interacting with panels)
+  const scheduleAutoHide = useCallback(() => {
+    if (autoHideTimerRef.current) clearTimeout(autoHideTimerRef.current);
+    autoHideTimerRef.current = setTimeout(() => {
+      const overlayOpen =
+        Boolean(activeDrawerRef.current && !chatMinimizedRef.current) ||
+        isControlSheetOpen ||
+        isReactionsOpen ||
+        isSettingsOpen ||
+        isConnectionInfoOpen ||
+        isEndConfirmOpen;
+      const isTyping =
+        document.activeElement?.tagName === 'INPUT' ||
+        document.activeElement?.tagName === 'TEXTAREA' ||
+        document.activeElement?.tagName === 'SELECT';
+      if (!overlayOpen && !isTyping) {
+        setControlsVisible(false);
+      }
+    }, 4200);
+  }, [isControlSheetOpen, isReactionsOpen, isSettingsOpen, isConnectionInfoOpen, isEndConfirmOpen]);
+
+  const revealControls = useCallback(() => {
+    setControlsVisible(true);
+    scheduleAutoHide();
+  }, [scheduleAutoHide]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    revealControls();
+    return () => {
+      if (autoHideTimerRef.current) clearTimeout(autoHideTimerRef.current);
+    };
+  }, [isOpen, revealControls]);
+
+  // Fullscreen state listener + auto-adjust portrait sheet to mobile keyboard without stage flicker
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    const onVvResize = () => {
+      if (!vv) return;
+      const available = Math.max(260, Math.min(Math.round(vv.height * 0.72), Math.round(vv.height - 84)));
+      setMobileSheetMaxH(`${available}px`);
+    };
+    if (vv) {
+      onVvResize();
+      vv.addEventListener('resize', onVvResize);
+    }
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      vv?.removeEventListener('resize', onVvResize);
+    };
+  }, []);
+
+  // Load EduNova Class Materials lazily when Materials drawer opens
+  useEffect(() => {
+    if (activeDrawer !== 'materials' || classMaterials.length > 0) return;
+    let cancelled = false;
+    setMaterialsLoading(true);
+    getDocs(query(collection(db, 'materials'), limit(30)))
+      .then((snap) => {
+        if (cancelled) return;
+        const all = snap.docs.map((d) => ({ id: d.id, ...d.data() } as StudyMaterial));
+        const subj = (classroomData.subjectName || '').toLowerCase();
+        const sorted = all.sort((a, b) => {
+          const aMatch = (a.subject || '').toLowerCase().includes(subj) ? 0 : 1;
+          const bMatch = (b.subject || '').toLowerCase().includes(subj) ? 0 : 1;
+          return aMatch - bMatch;
+        });
+        setClassMaterials(sorted);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setMaterialsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDrawer, classMaterials.length, classroomData.subjectName]);
+
+  // Auto-scroll chat when already near bottom
+  useEffect(() => {
+    if (activeDrawer === 'chat' && chatScrollRef.current && !showScrollBottom) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+  }, [messages.length, activeDrawer, showScrollBottom]);
+
+  // Recording cleanup on unmount
+  useEffect(() => {
+    return () => {
+      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Derived active lists & main stage selection
+  const onlineParticipants = useMemo(
+    () => participants.filter((p) => !p.removed && p.isOnline !== false),
+    [participants]
+  );
+  const participantCount = Math.max(1, onlineParticipants.length, media.remotePeers.length + 1);
+  const pendingQuestions = useMemo(
+    () => questions.filter((q) => q.status === 'PENDING'),
+    [questions]
+  );
+  const raisedHandParticipants = useMemo(
+    () =>
+      onlineParticipants
+        .filter((p) => p.isHandRaised)
+        .sort(
+          (a, b) =>
+            new Date(a.handRaisedAt || 0).getTime() - new Date(b.handRaisedAt || 0).getTime()
+        ),
+    [onlineParticipants]
+  );
+  const pinnedMessages = useMemo(
+    () => messages.filter((m) => m.isPinned),
+    [messages]
+  );
+
+  // Remote screen sharer
+  const remoteScreenPeer = useMemo(
+    () => media.remotePeers.find((p) => p.isScreenSharing && p.stream),
+    [media.remotePeers]
+  );
+  const hasAnyScreenShare = media.screenShareEnabled || Boolean(remoteScreenPeer);
+
+  // Primary teacher remote stream (for students)
+  const remoteTeacherPeer = useMemo(
+    () =>
+      media.remotePeers.find((p) => p.role === 'teacher') ||
+      media.remotePeers.find((p) => p.userId === classroomData.teacherId) ||
+      null,
+    [media.remotePeers, classroomData.teacherId]
+  );
+
+  const relayRoomId = liveClass.mediaRoomId || liveClass.id;
+  const activeSyncedMode: TeachingMode =
+    ((classroomData as any).teachingMode as TeachingMode) || teachingMode;
+  const hasDirectTeacherVideo = Boolean(
+    (remoteTeacherPeer?.stream &&
+      remoteTeacherPeer.hasVideo &&
+      remoteTeacherPeer.connectionState !== 'failed') ||
+      (remoteScreenPeer?.stream && remoteScreenPeer.connectionState !== 'failed')
+  );
+  const hasDirectTeacherAudio = Boolean(
+    remoteTeacherPeer?.stream
+      ?.getAudioTracks()
+      .some((t) => t.readyState === 'live' && t.enabled) &&
+      remoteTeacherPeer.connectionState === 'connected'
+  );
+
+  // Teacher: broadcast compact JPEG frame snapshots to built-in relay when camera/screen is active
+  useEffect(() => {
+    if (!isOpen || exitNotice || !isTeacher || media.transportMode === 'livekit') {
+      setRelayPublishing(false);
+      return;
+    }
+    const useScreen = Boolean(media.screenShareEnabled && media.screenStream);
+    const useCamera = Boolean(
+      !useScreen &&
+        media.cameraEnabled &&
+        media.localStream &&
+        activeSyncedMode !== 'audio-only' &&
+        activeSyncedMode !== 'whiteboard'
+    );
+    const sourceStream = useScreen ? media.screenStream : useCamera ? media.localStream : null;
+    if (!sourceStream) {
+      setRelayPublishing(false);
+      return;
+    }
+    const videoTracks = sourceStream.getVideoTracks().filter((t) => t.readyState === 'live');
+    if (videoTracks.length === 0) {
+      setRelayPublishing(false);
+      return;
+    }
+
+    let cancelled = false;
+    let inFlight = false;
+    const mode: 'camera' | 'screen' = useScreen ? 'screen' : 'camera';
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = new MediaStream(videoTracks);
+    video.play().catch(() => {});
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    const token = localStorage.getItem('edunova_session_token') || '';
+    setRelayPublishing(true);
+
+    const publishFrame = () => {
+      if (cancelled || inFlight || !ctx || video.readyState < 2 || video.videoWidth === 0) return;
+      const targetW = mode === 'screen' ? 640 : 480;
+      const scale = Math.min(1, targetW / video.videoWidth);
+      const w = Math.max(160, Math.round(video.videoWidth * scale));
+      const h = Math.max(90, Math.round(video.videoHeight * scale));
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== h) canvas.height = h;
+      try {
+        ctx.drawImage(video, 0, 0, w, h);
+      } catch {
+        return;
+      }
+      inFlight = true;
+      canvas.toBlob(
+        async (blob) => {
+          try {
+            if (!blob || cancelled) return;
+            await fetch(
+              `/api/live/relay/frame?roomId=${encodeURIComponent(relayRoomId)}&mode=${mode}`,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'image/jpeg',
+                  'x-edunova-role': 'teacher',
+                  'x-edunova-uid': currentUid,
+                  'x-edunova-name': currentDisplayName,
+                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                },
+                body: blob,
+              }
+            );
+          } catch {
+            // transient network error ignored; next frame retries
+          } finally {
+            inFlight = false;
+          }
+        },
+        'image/jpeg',
+        mode === 'screen' ? 0.62 : 0.56
+      );
+    };
+
+    const interval = setInterval(publishFrame, mode === 'screen' ? 550 : 480);
+    const warmup = setTimeout(publishFrame, 250);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      clearTimeout(warmup);
+      setRelayPublishing(false);
+      try {
+        video.srcObject = null;
+      } catch {
+        // ignore
+      }
+    };
+  }, [
+    isOpen,
+    exitNotice,
+    isTeacher,
+    media.screenShareEnabled,
+    media.screenStream,
+    media.cameraEnabled,
+    media.localStream,
+    activeSyncedMode,
+    relayRoomId,
+    media.transportMode,
+    currentUid,
+    currentDisplayName,
+  ]);
+
+  // Teacher: broadcast short self-contained audio fallback chunks while mic is unmuted
+  useEffect(() => {
+    if (!isOpen || exitNotice || !isTeacher || !media.microphoneEnabled || !media.localStream || media.transportMode === 'livekit') return;
+    if (typeof MediaRecorder === 'undefined') return;
+    const liveAudioTracks = media.localStream.getAudioTracks().filter((t) => t.readyState === 'live');
+    if (liveAudioTracks.length === 0) return;
+
+    let cancelled = false;
+    let activeRecorder: MediaRecorder | null = null;
+    let cycleTimer: ReturnType<typeof setTimeout> | null = null;
+    const token = localStorage.getItem('edunova_session_token') || '';
+    const audioStream = new MediaStream(liveAudioTracks);
+    const mimeCandidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+    const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported?.(m)) || '';
+
+    const runSegment = () => {
+      if (cancelled) return;
+      const chunks: Blob[] = [];
+      let rec: MediaRecorder;
+      try {
+        rec = mimeType
+          ? new MediaRecorder(audioStream, { mimeType, audioBitsPerSecond: 24000 })
+          : new MediaRecorder(audioStream);
+      } catch {
+        return;
+      }
+      activeRecorder = rec;
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      rec.onstop = () => {
+        if (!cancelled && chunks.length > 0) {
+          const blob = new Blob(chunks, { type: rec.mimeType || mimeType || 'audio/webm' });
+          if (blob.size > 400 && blob.size < 700_000) {
+            fetch(`/api/live/relay/audio?roomId=${encodeURIComponent(relayRoomId)}`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': blob.type.split(';')[0] || 'audio/webm',
+                'x-edunova-role': 'teacher',
+                'x-edunova-uid': currentUid,
+                'x-edunova-name': currentDisplayName,
+                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+              },
+              body: blob,
+            }).catch(() => {});
+          }
+        }
+        if (!cancelled) {
+          cycleTimer = setTimeout(runSegment, 40);
+        }
+      };
+      try {
+        rec.start();
+        cycleTimer = setTimeout(() => {
+          if (rec.state === 'recording') {
+            try {
+              rec.stop();
+            } catch {
+              // ignore
+            }
+          }
+        }, 1800);
+      } catch {
+        // ignore unsupported browser error
+      }
+    };
+
+    runSegment();
+
+    return () => {
+      cancelled = true;
+      if (cycleTimer) clearTimeout(cycleTimer);
+      if (activeRecorder && activeRecorder.state === 'recording') {
+        try {
+          activeRecorder.stop();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [
+    isOpen,
+    exitNotice,
+    isTeacher,
+    media.microphoneEnabled,
+    media.localStream,
+    relayRoomId,
+    media.transportMode,
+    currentUid,
+    currentDisplayName,
+  ]);
+
+  // Student: auto-fallback to built-in relay video when direct WebRTC P2P video isn't arriving
+  useEffect(() => {
+    if (!isOpen || exitNotice || isTeacher || media.transportMode === 'livekit') {
+      setRelayActive(false);
+      return;
+    }
+
+    if (hasDirectTeacherVideo && !relayForced) {
+      relayMissingP2PSinceRef.current = 0;
+      setRelayActive(false);
+      if (relayObjectUrlRef.current) {
+        URL.revokeObjectURL(relayObjectUrlRef.current);
+        relayObjectUrlRef.current = null;
+      }
+      setRelayFrameUrl(null);
+      return;
+    }
+
+    if (relayMissingP2PSinceRef.current === 0) {
+      relayMissingP2PSinceRef.current = Date.now();
+    }
+
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollRelayFrame = async () => {
+      if (cancelled || inFlight) return;
+      const waitedMs = Date.now() - relayMissingP2PSinceRef.current;
+      if (!relayForced && waitedMs < 3200) return;
+
+      inFlight = true;
+      try {
+        const res = await fetch(
+          `/api/live/relay/frame?roomId=${encodeURIComponent(relayRoomId)}&since=${relayLastTsRef.current}`,
+          { cache: 'no-store' }
+        );
+        if (cancelled) return;
+        if (res.status === 200) {
+          const ts = Number(res.headers.get('X-Relay-Timestamp') || Date.now());
+          const modeHeader = res.headers.get('X-Relay-Mode') === 'screen' ? 'screen' : 'camera';
+          const blob = await res.blob();
+          if (cancelled || blob.size === 0) return;
+          const nextUrl = URL.createObjectURL(blob);
+          const prevUrl = relayObjectUrlRef.current;
+          relayObjectUrlRef.current = nextUrl;
+          relayLastTsRef.current = ts;
+          relayLastFrameReceivedAtRef.current = Date.now();
+          setRelayFrameUrl(nextUrl);
+          setRelayFrameMode(modeHeader);
+          setRelayActive(true);
+          if (prevUrl) {
+            setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
+          }
+        } else if (
+          res.status === 204 &&
+          relayLastFrameReceivedAtRef.current > 0 &&
+          Date.now() - relayLastFrameReceivedAtRef.current > 8000
+        ) {
+          setRelayActive(false);
+        }
+      } catch {
+        // ignore transient errors
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const interval = setInterval(pollRelayFrame, 520);
+    pollRelayFrame();
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [isOpen, exitNotice, isTeacher, hasDirectTeacherVideo, relayForced, relayRoomId, media.transportMode]);
+
+  // Student: play fallback relay audio chunks only when direct P2P teacher audio isn't active
+  useEffect(() => {
+    if (!isOpen || exitNotice || isTeacher || media.transportMode === 'livekit') return;
+    if (hasDirectTeacherAudio && !relayForced) return;
+
+    let cancelled = false;
+    const playNext = () => {
+      if (cancelled || relayAudioPlayingRef.current) return;
+      const item = relayAudioQueueRef.current.shift();
+      if (!item) return;
+      relayAudioPlayingRef.current = true;
+      const audio = new Audio(item.url);
+      if (media.audioOutputDevice && typeof (audio as any).setSinkId === 'function') {
+        (audio as any).setSinkId(media.audioOutputDevice).catch(() => {});
+      }
+      const finish = () => {
+        relayAudioPlayingRef.current = false;
+        URL.revokeObjectURL(item.url);
+        if (!cancelled) playNext();
+      };
+      audio.onended = finish;
+      audio.onerror = finish;
+      audio.play().catch(finish);
+    };
+
+    const interval = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch(
+          `/api/live/relay/audio/latest?roomId=${encodeURIComponent(relayRoomId)}&since=${relayAudioSeqRef.current}`,
+          { cache: 'no-store' }
+        );
+        if (res.status !== 200 || cancelled) return;
+        const data = await res.json();
+        if (!data?.base64 || !data?.seq) return;
+        relayAudioSeqRef.current = data.seq;
+        const binary = atob(data.base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        const blob = new Blob([bytes], { type: data.mimeType || 'audio/webm' });
+        const url = URL.createObjectURL(blob);
+        relayAudioQueueRef.current.push({ url, seq: data.seq });
+        if (relayAudioQueueRef.current.length > 3) {
+          const dropped = relayAudioQueueRef.current.shift();
+          if (dropped) URL.revokeObjectURL(dropped.url);
+        }
+        playNext();
+      } catch {
+        // ignore transient error
+      }
+    }, 950);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      relayAudioQueueRef.current.forEach((item) => URL.revokeObjectURL(item.url));
+      relayAudioQueueRef.current = [];
+    };
+  }, [
+    isOpen,
+    exitNotice,
+    isTeacher,
+    hasDirectTeacherAudio,
+    relayForced,
+    relayRoomId,
+    media.transportMode,
+    media.audioOutputDevice,
+  ]);
+
+  // Revoke any remaining object URL on unmount
+  useEffect(() => {
+    return () => {
+      if (relayObjectUrlRef.current) {
+        URL.revokeObjectURL(relayObjectUrlRef.current);
+        relayObjectUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  // Actions
+  const handleToggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await (containerRef.current || document.documentElement).requestFullscreen?.();
+      } else {
+        await document.exitFullscreen?.();
+      }
+    } catch {
+      showToast('Fullscreen is not available in this view.', 'info');
+    }
+  };
+
+  const handleCycleVideoQuality = async () => {
+    const idx = QUALITY_ORDER.indexOf(media.videoQuality);
+    const next = QUALITY_ORDER[(idx + 1) % QUALITY_ORDER.length];
+    await media.setVideoQualityPreset(next);
+    showToast(`Video quality set to ${VIDEO_QUALITY_PRESETS[next].label}`, 'info', 2200);
+  };
+
+  // Raise / Lower Hand (prevents duplicates, updates Firestore + Q&A queue)
+  const handleToggleHand = async () => {
+    if (handLockRef.current) return;
+    handLockRef.current = true;
+    const nextState = !isHandRaised;
+    try {
+      setIsHandRaised(nextState);
+      const partRef = doc(db, 'liveClasses', liveClass.id, 'participants', currentUid);
+      await setDoc(
+        partRef,
+        {
+          isHandRaised: nextState,
+          handRaisedAt: nextState ? new Date().toISOString() : null,
+        },
+        { merge: true }
+      );
+
+      if (nextState) {
+        await media.sendSignal('hand_raise', { raised: true });
+        showToast('Hand raised — instructor has been notified.', 'success', 2800);
+      } else {
+        await media.sendSignal('hand_raise', { raised: false });
+        showToast('Hand lowered.', 'info', 2000);
+      }
+    } catch {
+      setIsHandRaised(!nextState);
+      showToast('Could not update raised hand status. Please retry.', 'error');
+    } finally {
+      handLockRef.current = false;
+    }
+  };
+
+  // Teacher responds to raised hand / Q&A item
+  const handleRespondToQuestion = async (
+    q: LiveQuestion,
+    status: 'ACCEPTED' | 'ANSWERED' | 'DISMISSED'
+  ) => {
+    if (!isTeacher) return;
+    try {
+      await updateDoc(doc(db, 'liveClasses', liveClass.id, 'questions', q.id), {
+        status,
+        answeredAt: new Date().toISOString(),
+      });
+      await updateDoc(doc(db, 'liveClasses', liveClass.id, 'participants', q.studentId), {
+        isHandRaised: false,
+        handRaisedAt: null,
+        handAcceptedAt: status === 'ACCEPTED' ? new Date().toISOString() : null,
+      }).catch(() => {});
+      await media.sendSignal('hand_response', { status }, q.studentId);
+      showToast(
+        status === 'ACCEPTED'
+          ? `Accepted ${q.studentName}'s raised hand.`
+          : status === 'ANSWERED'
+          ? 'Marked as answered.'
+          : 'Dismissed request.',
+        'success',
+        2500
+      );
+    } catch {
+      showToast('Could not update request.', 'error');
+    }
+  };
+
+  // Teacher quick accept from participant list
+  const handleAcceptParticipantHand = async (p: LiveParticipant) => {
+    if (!isTeacher) return;
+    const matchingQ = pendingQuestions.find((q) => q.studentId === p.userId);
+    if (matchingQ) {
+      await handleRespondToQuestion(matchingQ, 'ACCEPTED');
+      return;
+    }
+    try {
+      await updateDoc(doc(db, 'liveClasses', liveClass.id, 'participants', p.userId), {
+        isHandRaised: false,
+        handRaisedAt: null,
+        handAcceptedAt: new Date().toISOString(),
+      });
+      await media.sendSignal('hand_response', { status: 'ACCEPTED' }, p.userId);
+      showToast(`Accepted ${p.displayName}'s raised hand.`, 'success', 2500);
+    } catch {
+      showToast('Could not accept hand.', 'error');
+    }
+  };
+
+  // Update shared classroom setting (Teacher only)
+  const updateClassSetting = async (patch: Partial<LiveClass>, toastMsg?: string) => {
+    if (!isTeacher) return;
+    setClassroomData((prev) => ({ ...prev, ...patch }));
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id),
+      { ...patch, updatedAt: new Date().toISOString() },
+      { merge: true }
+    ).catch(() => {});
+    await media.sendSignal('class_state_changed', patch).catch(() => {});
+    if (toastMsg) showToast(toastMsg, 'info', 2400);
+  };
+
+  const handleToggleReactionsEnabled = () =>
+    updateClassSetting(
+      { reactionsEnabled: classroomData.reactionsEnabled === false ? true : false },
+      classroomData.reactionsEnabled === false ? 'Reactions enabled.' : 'Reactions paused.'
+    );
+
+  const handleClearReactions = async () => {
+    if (!isTeacher) return;
+    setFloatingReactions([]);
+    await media.sendSignal('reactions_cleared', {});
+    showToast('Visible reactions cleared.', 'info', 2000);
+  };
+
+  const handleToggleQuestionsEnabled = () =>
+    updateClassSetting(
+      { questionsEnabled: classroomData.questionsEnabled === false ? true : false },
+      classroomData.questionsEnabled === false ? 'Student doubts enabled.' : 'Student doubts paused.'
+    );
+
+  const handleToggleHideStudentName = () =>
+    updateClassSetting(
+      { hideStudentNameInQuestion: !classroomData.hideStudentNameInQuestion },
+      !classroomData.hideStudentNameInQuestion
+        ? 'Student names hidden on board.'
+        : 'Student names visible on board.'
+    );
+
+  const handleTogglePauseClass = () =>
+    updateClassSetting(
+      { isPaused: !classroomData.isPaused },
+      !classroomData.isPaused ? 'Class paused.' : 'Class resumed.'
+    );
+
+  const handleToggleEntryLock = () =>
+    updateClassSetting(
+      { entryLocked: !classroomData.entryLocked },
+      !classroomData.entryLocked ? 'Classroom entry locked.' : 'Classroom entry unlocked.'
+    );
+
+  const handleCycleSlowMode = () => {
+    const order = [0, 5, 10, 30];
+    const curr = classroomData.slowModeSeconds || 0;
+    const next = order[(order.indexOf(curr) + 1) % order.length];
+    void updateClassSetting(
+      { slowModeSeconds: next },
+      next === 0 ? 'Slow mode turned off.' : `Slow mode set to ${next}s.`
+    );
+  };
+
+  const handleToggleChatMuteUser = async (targetUserId: string, targetName: string) => {
+    if (!isTeacher) return;
+    const currentList = classroomData.chatMutedUserIds || [];
+    const isMuted = currentList.includes(targetUserId);
+    const nextList = isMuted
+      ? currentList.filter((id) => id !== targetUserId)
+      : [...currentList, targetUserId];
+    await updateClassSetting(
+      { chatMutedUserIds: nextList },
+      isMuted ? `${targetName} can chat again.` : `${targetName} muted from chat.`
+    );
+  };
+
+  // Send rate-limited reaction (1.2s cooldown, dual-channel sync via signal + participant doc)
+  const handleSendReaction = async (emoji: string, label: string) => {
+    if (classroomData.reactionsEnabled === false && !isTeacher) {
+      showToast('Reactions are temporarily paused by the instructor.', 'warn', 2200);
+      return;
+    }
+    const now = Date.now();
+    if (now - lastReactionSentRef.current < 1200) {
+      showToast('Please wait a moment before reacting again.', 'info', 1500);
+      return;
+    }
+    lastReactionSentRef.current = now;
+    setIsReactionsOpen(false);
+
+    const reactionId = `rx_${currentUid}_${now}`;
+    const ev: LiveReactionEvent = {
+      id: reactionId,
+      userId: currentUid,
+      userName: currentDisplayName,
+      emoji,
+      label,
+      timestamp: now,
+    };
+    pushReaction(ev);
+
+    const res = await media.sendSignal('reaction', { reactionId, emoji, label });
+    if (!res.ok && res.status === 429) {
+      showToast('Sending reactions too quickly. Slow down a bit.', 'warn', 2000);
+    }
+    setDoc(
+      doc(db, 'liveClasses', liveClass.id, 'participants', currentUid),
+      { lastReaction: { id: reactionId, emoji, label, timestamp: now } },
+      { merge: true }
+    ).catch(() => {});
+  };
+
+  // Reliable Dual-Channel Chat (Server moderation + Firestore persistence + Retry)
+  const dispatchChatMessage = async (text: string, tempId: string, asAnnouncement: boolean) => {
+    setChatError(null);
+    const isMutedUser = Boolean((classroomData.chatMutedUserIds || []).includes(currentUid));
+    const token = localStorage.getItem('edunova_session_token') || '';
+    try {
+      const res = await fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-edunova-role': isTeacher ? 'teacher' : 'student',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          id: tempId,
+          roomId: relayRoomId,
+          senderId: currentUid,
+          senderName: currentDisplayName,
+          senderRole: isTeacher ? 'teacher' : 'student',
+          message: text,
+          messageType: isTeacher && asAnnouncement ? 'announcement' : 'text',
+          slowModeSeconds: classroomData.slowModeSeconds || 0,
+          chatDisabled: Boolean(classroomData.chatDisabled),
+          isMutedUser,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const reason = data?.error || 'Message rejected. Please retry.';
+        setChatError(reason);
+        setPendingMessages((prev) =>
+          prev.map((m) => (m.id === tempId ? { ...m, status: 'failed', error: reason } : m))
+        );
+        return;
+      }
+
+      const confirmed: LiveMessage = data.message;
+      setServerMessages((prev) =>
+        prev.some((m) => m.id === confirmed.id) ? prev : [...prev, confirmed]
+      );
+      setPendingMessages((prev) => prev.filter((m) => m.id !== tempId));
+
+      // Mirror into Firestore under the EXACT validated server message ID
+      await setDoc(doc(db, 'liveClasses', liveClass.id, 'messages', confirmed.id), confirmed, {
+        merge: true,
+      }).catch(() => {});
+    } catch {
+      const reason = 'Network error. Tap Retry to resend.';
+      setChatError(reason);
+      setPendingMessages((prev) =>
+        prev.map((m) => (m.id === tempId ? { ...m, status: 'failed', error: reason } : m))
+      );
+    }
+  };
+
+  const handleSendChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = chatInput.trim();
+    if (!text) return;
+    if (classroomData.chatDisabled && !isTeacher) {
+      setChatError('Chat is currently paused by the instructor.');
+      return;
+    }
+    const tempId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const optimistic: LiveMessage = {
+      id: tempId,
+      classId: liveClass.id,
+      senderId: currentUid,
+      senderName: currentDisplayName,
+      senderRole: isTeacher ? 'teacher' : 'student',
+      message: text,
+      messageType: isTeacher && chatAsAnnouncement ? 'announcement' : 'text',
+      isPinned: false,
+      isDeleted: false,
+      status: 'sending',
+      createdAt: new Date().toISOString(),
+    };
+    const asAnn = chatAsAnnouncement;
+    setChatInput('');
+    setChatAsAnnouncement(false);
+    setPendingMessages((prev) => [...prev, optimistic]);
+    // Keep mobile keyboard open & focused so sending never blurs/flickers the classroom!
+    requestAnimationFrame(() => chatInputRef.current?.focus({ preventScroll: true }));
+    await dispatchChatMessage(text, tempId, asAnn);
+  };
+
+  const handleRetryChatMessage = async (failedMsg: LiveMessage) => {
+    setPendingMessages((prev) =>
+      prev.map((m) => (m.id === failedMsg.id ? { ...m, status: 'sending', error: undefined } : m))
+    );
+    await dispatchChatMessage(
+      failedMsg.message,
+      failedMsg.id,
+      failedMsg.messageType === 'announcement'
+    );
+  };
+
+  const handleTogglePinMessage = async (msg: LiveMessage) => {
+    if (!isTeacher) return;
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id, 'messages', msg.id),
+      { isPinned: !msg.isPinned },
+      { merge: true }
+    ).catch(() => {});
+  };
+
+  const handleDeleteMessage = async (msg: LiveMessage) => {
+    if (!isTeacher) return;
+    setServerMessages((prev) => prev.filter((m) => m.id !== msg.id));
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id, 'messages', msg.id),
+      { isDeleted: true },
+      { merge: true }
+    ).catch(() => {});
+  };
+
+  const handleToggleChatEnabled = async () => {
+    if (!isTeacher) return;
+    const nextDisabled = !classroomData.chatDisabled;
+    await updateClassSetting(
+      { chatDisabled: nextDisabled },
+      nextDisabled ? 'Student chat paused.' : 'Student chat enabled.'
+    );
+  };
+
+  // Participant moderation (teacher only — LiveKit SFU server-side + signaling)
+  const callLiveKitModeration = async (action: 'mute' | 'mute_all' | 'remove', targetUserId?: string) => {
+    if (media.transportMode !== 'livekit') return;
+    try {
+      const token = localStorage.getItem('edunova_session_token') || '';
+      await fetch(`/api/live/rooms/${encodeURIComponent(relayRoomId)}/moderate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-edunova-role': 'teacher',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          action,
+          targetUserId,
+          actorId: currentUid,
+          role: 'teacher',
+        }),
+      });
+    } catch {
+      // ignore fallback — signaling still delivers action
+    }
+  };
+
+  const handleMuteParticipant = async (target: LiveParticipant) => {
+    if (!isTeacher) return;
+    const [res] = await Promise.all([
+      media.sendSignal('mute_request', {}, target.userId),
+      callLiveKitModeration('mute', target.userId),
+    ]);
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id, 'participants', target.userId),
+      {
+        isMuted: true,
+        muteRequestedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    ).catch(() => {});
+    if (res.ok || media.transportMode === 'livekit') {
+      showToast(`Muted ${target.displayName}.`, 'info', 2500);
+    } else {
+      showToast(res.error || 'Could not mute participant.', 'error');
+    }
+  };
+
+  const handleMuteAll = async () => {
+    if (!isTeacher) return;
+    const [res] = await Promise.all([
+      media.sendSignal('mute_all', {}),
+      callLiveKitModeration('mute_all'),
+    ]);
+    if (res.ok || media.transportMode === 'livekit') {
+      showToast('Muted all students in the classroom.', 'success', 2800);
+    } else {
+      showToast(res.error || 'Could not mute all students.', 'error');
+    }
+  };
+
+  const handleRemoveParticipant = async (target: LiveParticipant) => {
+    if (!isTeacher) return;
+    await Promise.all([
+      media.sendSignal('remove_participant', {}, target.userId),
+      callLiveKitModeration('remove', target.userId),
+    ]);
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id, 'participants', target.userId),
+      {
+        removed: true,
+        isOnline: false,
+        lastLeftAt: new Date().toISOString(),
+      },
+      { merge: true }
+    ).catch(() => {});
+    showToast(`Removed ${target.displayName} from the classroom.`, 'info', 3000);
+  };
+
+  // Smart Live Doubt Manager Handlers
+  const handleSubmitSmartQuestion = async (
+    text: string,
+    chapter?: string
+  ): Promise<{ ok: boolean; error?: string; warning?: string }> => {
+    if (classroomData.questionsEnabled === false && !isTeacher) {
+      return { ok: false, error: 'Questions are paused by the instructor right now.' };
+    }
+    try {
+      const apiRes = await fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/questions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          studentId: currentUid,
+          question: text,
+          subject: classroomData.subjectName,
+          chapter: chapter || classroomData.chapterTitle,
+          classTitle: classroomData.title,
+          existingQuestions: questions.map((q) => ({
+            id: q.id,
+            question: q.question,
+            studentId: q.studentId,
+            status: q.status,
+          })),
+        }),
+      });
+      const apiData = await apiRes.json().catch(() => ({}));
+      if (!apiRes.ok) {
+        return { ok: false, error: apiData?.error || 'Could not submit doubt.' };
+      }
+
+      const cls = apiData.classification || {};
+      const qId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      await setDoc(doc(db, 'liveClasses', liveClass.id, 'questions', qId), {
+        id: qId,
+        classId: liveClass.id,
+        studentId: currentUid,
+        studentName: currentDisplayName,
+        studentPhoto: userProfile?.photoURL || null,
+        subject: classroomData.subjectName || '',
+        classLevel: classroomData.classLevel || '',
+        chapter: chapter || classroomData.chapterTitle || '',
+        question: text,
+        status: 'SUBMITTED',
+        category: cls.category || 'conceptual',
+        relevanceScore: cls.relevanceScore ?? 60,
+        isDuplicate: Boolean(cls.isDuplicate),
+        duplicateOfId: cls.duplicateOfId || null,
+        isFlagged: Boolean(cls.isFlagged),
+        upvotes: [currentUid],
+        createdAt: new Date().toISOString(),
+      });
+
+      const warning = cls.isDuplicate
+        ? 'Submitted! Note: a similar doubt already exists — you can upvote it too.'
+        : cls.isFlagged
+        ? 'Submitted for teacher review.'
+        : undefined;
+      return { ok: true, warning };
+    } catch {
+      return { ok: false, error: 'Network error while submitting doubt. Please retry.' };
+    }
+  };
+
+  const handleUpvoteQuestion = async (q: LiveQuestion) => {
+    const existing = q.upvotes || [];
+    const next = existing.includes(currentUid)
+      ? existing.filter((id) => id !== currentUid)
+      : [...existing, currentUid];
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id, 'questions', q.id),
+      { upvotes: next },
+      { merge: true }
+    ).catch(() => {});
+  };
+
+  const handleUpdateQuestionStatus = async (
+    q: LiveQuestion,
+    status: LiveQuestion['status'],
+    extra: Partial<LiveQuestion> = {}
+  ) => {
+    if (!isTeacher) return;
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id, 'questions', q.id),
+      { status, ...extra },
+      { merge: true }
+    ).catch(() => {});
+    await media
+      .sendSignal('question_updated', {
+        questionId: q.id,
+        studentId: q.studentId,
+        status,
+        rejectionReason: extra.rejectionReason,
+      })
+      .catch(() => {});
+  };
+
+  const handlePresentQuestion = async (q: LiveQuestion | null) => {
+    if (!isTeacher) return;
+    setClassroomData((prev) => ({ ...prev, presentedQuestion: q }));
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id),
+      { presentedQuestion: q || null, updatedAt: new Date().toISOString() },
+      { merge: true }
+    ).catch(() => {});
+    await media.sendSignal('question_presented', { question: q || null }).catch(() => {});
+  };
+
+  const handleMergeDuplicate = async (dup: LiveQuestion, targetId: string) => {
+    if (!isTeacher) return;
+    const target = questions.find((x) => x.id === targetId);
+    if (!target) return;
+    const mergedUpvotes = Array.from(new Set([...(target.upvotes || []), ...(dup.upvotes || []), dup.studentId]));
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id, 'questions', targetId),
+      { upvotes: mergedUpvotes, mergedCount: (target.mergedCount || 0) + 1 },
+      { merge: true }
+    ).catch(() => {});
+    await handleUpdateQuestionStatus(dup, 'RESOLVED', {
+      rejectionReason: 'Merged with similar doubt #' + targetId.slice(-4),
+    });
+    showToast('Duplicate doubt merged into primary question.', 'success', 2400);
+  };
+
+  // Polls (Teacher creates/ends/marks correct with duration timer & poll types)
+  const handleCreatePoll = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isTeacher) return;
+    const qText = newPollQuestion.trim();
+    const cleanOpts =
+      pollType === 'boolean'
+        ? ['True', 'False']
+        : pollType === 'understanding'
+        ? ['Fully Understood', 'Partially Clear', 'Need Revision']
+        : newPollOptions.map((o) => o.trim()).filter(Boolean);
+    if (!qText || cleanOpts.length < 2) {
+      showToast('Enter a question and at least 2 options.', 'warn');
+      return;
+    }
+    const now = Date.now();
+    const formattedOptions = cleanOpts.map((text, idx) => ({
+      id: `opt_${idx}_${now}`,
+      text,
+      votesCount: 0,
+    }));
+    const correctOptionId =
+      newPollCorrectIdx !== null && formattedOptions[newPollCorrectIdx]
+        ? formattedOptions[newPollCorrectIdx].id
+        : null;
+    const expiresAt =
+      pollDurationSec > 0 ? new Date(now + pollDurationSec * 1000).toISOString() : null;
+    try {
+      await addDoc(collection(db, 'liveClasses', liveClass.id, 'polls'), {
+        classId: liveClass.id,
+        question: qText,
+        pollType,
+        options: formattedOptions,
+        correctOptionId,
+        timeLimitSeconds: pollDurationSec,
+        expiresAt,
+        status: 'active',
+        responses: {},
+        createdAt: new Date().toISOString(),
+      });
+      setNewPollQuestion('');
+      setNewPollOptions(['Option A', 'Option B']);
+      setNewPollCorrectIdx(null);
+      setIsCreatingPoll(false);
+      showToast('Live poll launched to all students!', 'success');
+    } catch {
+      showToast('Failed to create poll.', 'error');
+    }
+  };
+
+  const handleVotePoll = async (poll: LivePoll, optionId: string) => {
+    if (poll.status === 'ended') return;
+    if (poll.expiresAt && Date.now() > new Date(poll.expiresAt).getTime()) {
+      showToast('This poll has closed.', 'warn', 2200);
+      return;
+    }
+    try {
+      const nextResponses = { ...(poll.responses || {}), [currentUid]: optionId };
+      await setDoc(
+        doc(db, 'liveClasses', liveClass.id, 'polls', poll.id),
+        { responses: nextResponses },
+        { merge: true }
+      );
+      if (!isTeacher) {
+        showToast('Vote submitted! Waiting for teacher to reveal result.', 'success', 2400);
+      }
+    } catch {
+      showToast('Could not record vote.', 'error');
+    }
+  };
+
+  const handleEndPoll = async (pollId: string, correctOptionId?: string | null) => {
+    if (!isTeacher) return;
+    try {
+      await updateDoc(doc(db, 'liveClasses', liveClass.id, 'polls', pollId), {
+        status: 'ended',
+        correctOptionId: correctOptionId || null,
+        endedAt: new Date().toISOString(),
+      });
+      setEndingPollId(null);
+      setEndingPollCorrectId(null);
+      showToast(
+        correctOptionId ? 'Poll ended & answer revealed to students!' : 'Poll ended.',
+        'success',
+        2600
+      );
+    } catch {
+      showToast('Could not update poll.', 'error');
+    }
+  };
+
+  const handleRevealPollAnswer = async (pollId: string, correctOptionId: string) => {
+    if (!isTeacher) return;
+    try {
+      await updateDoc(doc(db, 'liveClasses', liveClass.id, 'polls', pollId), {
+        correctOptionId,
+        status: 'ended',
+      });
+      setEndingPollId(null);
+      setEndingPollCorrectId(null);
+      showToast('Correct answer revealed to students!', 'success', 2600);
+    } catch {
+      showToast('Could not mark correct answer.', 'error');
+    }
+  };
+
+  // Resources
+  const handleAddResource = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = newResName.trim();
+    const url = newResUrl.trim();
+    if (!name || !isSafeHttpUrl(url)) {
+      showToast('Please enter a valid resource name and http(s) URL.', 'warn');
+      return;
+    }
+    try {
+      await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
+        classId: liveClass.id,
+        name,
+        fileUrl: url,
+        fileType: 'link',
+        uploadedBy: currentUid,
+        uploadedByName: currentDisplayName,
+        createdAt: new Date().toISOString(),
+      });
+      setNewResName('');
+      setNewResUrl('');
+      setIsAddingResource(false);
+      showToast('Resource shared with class.', 'success');
+    } catch {
+      showToast('Could not share resource.', 'error');
+    }
+  };
+
+  const handleUploadLiveResource = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !isTeacher) return;
+    if (file.size > 15 * 1024 * 1024) {
+      showToast('File must be smaller than 15 MB.', 'warn');
+      return;
+    }
+    setUploadingLiveFile(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not read file.'));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch('/api/upload/media', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileBase64: dataUrl,
+          fileName: file.name,
+          mimeType: file.type,
+          folder: file.type.startsWith('image/') ? 'whiteboard_images' : 'materials',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.url) throw new Error(data?.error || 'Upload failed.');
+      await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
+        classId: liveClass.id,
+        name: newResName.trim() || file.name,
+        fileUrl: data.url,
+        fileType: file.type || 'application/octet-stream',
+        fileSize: file.size,
+        uploadedBy: currentUid,
+        uploadedByName: currentDisplayName,
+        createdAt: new Date().toISOString(),
+      });
+      setNewResName('');
+      showToast(`Shared "${file.name}" with the class!`, 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Could not upload file.', 'error');
+    } finally {
+      setUploadingLiveFile(false);
+    }
+  };
+
+  const handleCopyClassInvite = async () => {
+    const link = `${window.location.origin}/?tab=live&classId=${encodeURIComponent(liveClass.id)}`;
+    try {
+      await navigator.clipboard.writeText(link);
+      showToast('Class invite link copied!', 'success', 2400);
+    } catch {
+      showToast('Could not copy link automatically.', 'warn');
+    }
+  };
+
+  const handleDeleteResource = async (resId: string) => {
+    if (!isTeacher) return;
+    await deleteDoc(doc(db, 'liveClasses', liveClass.id, 'resources', resId)).catch(() => {});
+  };
+
+  // Helper: create a 1280x720 composited MediaStream capturing Whiteboard + Screen + Camera + continuous Mic audio
+  const startRecordingCompositor = (): { stream: MediaStream; cleanup: () => void } => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1280;
+    canvas.height = 720;
+    const ctx = canvas.getContext('2d');
+
+    const camVideo = document.createElement('video');
+    camVideo.muted = true;
+    camVideo.playsInline = true;
+    const screenVideo = document.createElement('video');
+    screenVideo.muted = true;
+    screenVideo.playsInline = true;
+
+    let currentCamTrackId = '';
+    let currentScreenTrackId = '';
+
+    const drawLoop = () => {
+      if (!ctx) return;
+      const w = canvas.width;
+      const h = canvas.height;
+      const mode = liveModeRef.current;
+
+      // Keep offscreen video elements synced with latest live tracks
+      const camStream = liveLocalStreamRef.current;
+      const camTrack = camStream?.getVideoTracks().find((t) => t.readyState === 'live');
+      if (camTrack && camTrack.id !== currentCamTrackId) {
+        currentCamTrackId = camTrack.id;
+        camVideo.srcObject = new MediaStream([camTrack]);
+        camVideo.play().catch(() => {});
+      }
+      const scrStream = liveScreenStreamRef.current;
+      const scrTrack = scrStream?.getVideoTracks().find((t) => t.readyState === 'live');
+      if (scrTrack && scrTrack.id !== currentScreenTrackId) {
+        currentScreenTrackId = scrTrack.id;
+        screenVideo.srcObject = new MediaStream([scrTrack]);
+        screenVideo.play().catch(() => {});
+      }
+
+      if (mode === 'whiteboard' && whiteboardCanvasRef.current) {
+        // Draw whiteboard background + strokes/text
+        const bg = whiteboardBgRef.current;
+        ctx.fillStyle = bg === 'ruled' ? '#fffef9' : '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+        if (bg === 'grid' || bg === 'graph') {
+          ctx.strokeStyle = bg === 'graph' ? 'rgba(59,130,246,0.16)' : 'rgba(148,163,184,0.22)';
+          ctx.lineWidth = 1;
+          const step = bg === 'graph' ? 24 : 32;
+          ctx.beginPath();
+          for (let x = 0; x <= w; x += step) {
+            ctx.moveTo(x, 0);
+            ctx.lineTo(x, h);
+          }
+          for (let y = 0; y <= h; y += step) {
+            ctx.moveTo(0, y);
+            ctx.lineTo(w, y);
+          }
+          ctx.stroke();
+        } else if (bg === 'ruled') {
+          ctx.strokeStyle = 'rgba(59,130,246,0.22)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (let y = 38; y <= h; y += 38) {
+            ctx.moveTo(0, y);
+            ctx.lineTo(w, y);
+          }
+          ctx.stroke();
+        }
+        try {
+          ctx.drawImage(whiteboardCanvasRef.current, 0, 0, w, h);
+        } catch {
+          // ignore transient resize frame
+        }
+        // Corner teacher webcam bubble if camera is ON
+        if (liveCamEnabledRef.current && camVideo.readyState >= 2) {
+          const bw = 220;
+          const bh = 132;
+          ctx.save();
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(w - bw - 20, h - bh - 20, bw, bh);
+          ctx.drawImage(camVideo, w - bw - 20, h - bh - 20, bw, bh);
+          ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+          ctx.lineWidth = 3;
+          ctx.strokeRect(w - bw - 20, h - bh - 20, bw, bh);
+          ctx.restore();
+        }
+      } else if (
+        (mode === 'screen' || liveScreenEnabledRef.current) &&
+        liveScreenEnabledRef.current &&
+        screenVideo.readyState >= 2
+      ) {
+        ctx.fillStyle = '#060b14';
+        ctx.fillRect(0, 0, w, h);
+        const ratio = Math.min(w / screenVideo.videoWidth, h / screenVideo.videoHeight);
+        const dw = screenVideo.videoWidth * ratio;
+        const dh = screenVideo.videoHeight * ratio;
+        ctx.drawImage(screenVideo, (w - dw) / 2, (h - dh) / 2, dw, dh);
+        if (liveCamEnabledRef.current && camVideo.readyState >= 2) {
+          const bw = 200;
+          const bh = 120;
+          ctx.drawImage(camVideo, w - bw - 20, h - bh - 20, bw, bh);
+          ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+          ctx.lineWidth = 3;
+          ctx.strokeRect(w - bw - 20, h - bh - 20, bw, bh);
+        }
+      } else if (mode !== 'audio-only' && liveCamEnabledRef.current && camVideo.readyState >= 2) {
+        ctx.fillStyle = '#060b14';
+        ctx.fillRect(0, 0, w, h);
+        const ratio = Math.max(w / camVideo.videoWidth, h / camVideo.videoHeight);
+        const dw = camVideo.videoWidth * ratio;
+        const dh = camVideo.videoHeight * ratio;
+        ctx.drawImage(camVideo, (w - dw) / 2, (h - dh) / 2, dw, dh);
+      } else {
+        // Branded EduNova slide when camera is off or in audio-only mode
+        const grad = ctx.createLinearGradient(0, 0, w, h);
+        grad.addColorStop(0, '#0a192f');
+        grad.addColorStop(1, '#1e3a5f');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 42px "Plus Jakarta Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(classroomData.title.slice(0, 48), w / 2, h / 2 - 20);
+        ctx.fillStyle = '#93c5fd';
+        ctx.font = '600 24px "Plus Jakarta Sans", sans-serif';
+        ctx.fillText(
+          `${classroomData.subjectName || 'Live Class'} • ${currentDisplayName}`,
+          w / 2,
+          h / 2 + 28
+        );
+      }
+    };
+
+    drawLoop();
+    const timer = setInterval(drawLoop, 66); // smooth ~15fps capture with lower mobile CPU load
+
+    const outputStream = canvas.captureStream(15);
+
+    // Mix continuous live mic audio (+ screen audio if available) via AudioContext
+    let audioCtx: AudioContext | null = null;
+    try {
+      const AC = window.AudioContext || (window as any).webkitAudioContext;
+      audioCtx = new AC();
+      const dest = audioCtx.createMediaStreamDestination();
+      const micTrack = liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live');
+      if (micTrack) {
+        const src = audioCtx.createMediaStreamSource(new MediaStream([micTrack]));
+        src.connect(dest);
+      }
+      const scrAudio = liveScreenStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live');
+      if (scrAudio) {
+        const src2 = audioCtx.createMediaStreamSource(new MediaStream([scrAudio]));
+        src2.connect(dest);
+      }
+      dest.stream.getAudioTracks().forEach((t) => outputStream.addTrack(t));
+    } catch {
+      // Fallback: attach mic track directly
+      const micTrack = liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live');
+      if (micTrack) outputStream.addTrack(micTrack);
+    }
+
+    const cleanup = () => {
+      clearInterval(timer);
+      try {
+        camVideo.srcObject = null;
+        screenVideo.srcObject = null;
+      } catch {
+        // ignore
+      }
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+      }
+    };
+
+    return { stream: outputStream, cleanup };
+  };
+
+  // Recording (Teacher only — captures FULL class: Whiteboard + Screen + Camera + Mic audio!)
+  const handleToggleRecording = async () => {
+    if (!isTeacher) return;
+
+    if (recordingStatus === 'RECORDING') {
+      if (recordingTimerRef.current) {
+        clearInterval(recordingTimerRef.current);
+        recordingTimerRef.current = null;
+      }
+      const durationSec = recordingSeconds;
+      setRecordingStatus('PROCESSING');
+      showToast('Saving full class recording...', 'info', 4000);
+
+      const processingPromise = setDoc(
+        doc(db, 'liveClasses', liveClass.id),
+        {
+          recordingStatus: 'PROCESSING',
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      ).catch(() => {});
+
+      const blob = await recorderRef.current?.stop();
+      compositorCleanupRef.current?.();
+      compositorCleanupRef.current = null;
+      await processingPromise;
+
+      if (!blob || blob.size === 0) {
+        setRecordingStatus('FAILED');
+        await setDoc(
+          doc(db, 'liveClasses', liveClass.id),
+          {
+            recordingStatus: 'FAILED',
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        ).catch(() => {});
+        showToast('Recording was empty. Please try again.', 'error');
+        return;
+      }
+
+      try {
+        const token = localStorage.getItem('edunova_session_token') || '';
+        const res = await fetch('/api/upload/media-binary?folder=live_recordings', {
+          method: 'POST',
+          headers: {
+            'Content-Type': blob.type || 'video/webm',
+            'x-edunova-role': 'teacher',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: blob,
+        });
+        if (!res.ok) throw new Error(`Upload failed (${res.status})`);
+        const data = await res.json();
+        if (!data?.url) throw new Error('Server did not return a recording URL.');
+
+        await setDoc(
+          doc(db, 'liveClasses', liveClass.id),
+          {
+            recordingStatus: 'READY',
+            recordingUrl: data.url,
+            recordingDurationSeconds: durationSec,
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+        setRecordingStatus('READY');
+        showToast(
+          `Full recording saved (${Math.round((blob.size / (1024 * 1024)) * 10) / 10} MB)!`,
+          'success',
+          4500
+        );
+      } catch (err: any) {
+        console.error('Recording binary upload failed:', err);
+        setRecordingStatus('FAILED');
+        await setDoc(
+          doc(db, 'liveClasses', liveClass.id),
+          {
+            recordingStatus: 'FAILED',
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        ).catch(() => {});
+        showToast('Recording upload failed. Check your connection.', 'error', 5000);
+      }
+      return;
+    }
+
+    // Start FULL-CLASS composited recording
+    const { stream, cleanup } = startRecordingCompositor();
+    const recorder = new ClassroomRecorder();
+    const ok = recorder.start(stream);
+    if (!ok) {
+      cleanup();
+      showToast('Recording is not supported in this browser.', 'error');
+      return;
+    }
+    compositorCleanupRef.current = cleanup;
+    recorderRef.current = recorder;
+    setRecordingSeconds(0);
+    setRecordingStatus('RECORDING');
+    recordingTimerRef.current = setInterval(() => {
+      setRecordingSeconds((s) => s + 1);
+    }, 1000);
+    setDoc(
+      doc(db, 'liveClasses', liveClass.id),
+      {
+        recordingStatus: 'RECORDING',
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    ).catch(() => {});
+    showToast('Recording full class (Camera + Board + Screen + Audio).', 'success', 3200);
+  };
+
+  // Switch teaching mode without disconnecting students (Teacher ONLY)
+  const handleSwitchTeachingMode = async (mode: TeachingMode) => {
+    if (!isTeacher) return;
+    setTeachingMode(mode);
+    setDoc(
+      doc(db, 'liveClasses', liveClass.id),
+      {
+        teachingMode: mode,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    ).catch(() => {});
+    if (mode === 'screen' && !media.screenShareEnabled) {
+      await media.toggleScreenShare();
+    }
+    if (mode === 'audio-only' && media.cameraEnabled) {
+      await media.toggleCamera();
+    }
+  };
+
+  // Export real classroom attendance as CSV (Teacher only)
+  const handleExportAttendanceCsv = () => {
+    const rows = [
+      ['Student Name', 'Role', 'Status', 'Joined At', 'Connected Seconds', 'Rejoins'],
+      ...participants.map((p) => [
+        `"${(p.displayName || '').replace(/"/g, '""')}"`,
+        p.role,
+        p.attendanceStatus || 'present',
+        p.joinedAt || '',
+        String(p.totalConnectedSeconds || 0),
+        String(p.rejoinCount || 0),
+      ]),
+    ];
+    const csv = rows.map((r) => r.join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `attendance-${liveClass.id}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  // Post AI Smart Board approved summary to class chat as an announcement
+  const handleShareSmartBoardNote = async (text: string) => {
+    if (!isTeacher) return;
+    try {
+      await addDoc(collection(db, 'liveClasses', liveClass.id, 'messages'), {
+        classId: liveClass.id,
+        senderId: currentUid,
+        senderName: currentDisplayName,
+        senderRole: 'teacher',
+        message: text,
+        messageType: 'announcement',
+        isPinned: true,
+        isDeleted: false,
+        createdAt: new Date().toISOString(),
+      });
+      showToast('Approved board summary shared with students.', 'success', 3000);
+    } catch {
+      showToast('Could not share board summary.', 'error');
+    }
+  };
+
+  // Send written whiteboard page snapshot to ALL students (resources + materials + chat + notification)
+  const handleSendBoardNotes = async (payload: {
+    imageUrl: string;
+    pageTitle: string;
+    textSummary: string;
+    pageCount: number;
+  }) => {
+    if (!isTeacher) return;
+    lastSavedBoardUrlRef.current = payload.imageUrl;
+    const nowIso = new Date().toISOString();
+    const noteTitle = `${classroomData.title} — ${payload.pageTitle} Notes`;
+
+    await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
+      name: noteTitle,
+      fileUrl: payload.imageUrl,
+      fileType: 'image/png',
+      uploadedById: currentUid,
+      uploadedByName: currentDisplayName,
+      createdAt: nowIso,
+    });
+
+    await addDoc(collection(db, 'materials'), {
+      title: noteTitle,
+      subject: classroomData.subjectName || 'General',
+      chapter: classroomData.chapterTitle || 'Live Class Notes',
+      type: 'notes',
+      fileUrl: payload.imageUrl,
+      summary: payload.textSummary
+        ? payload.textSummary.slice(0, 400)
+        : `Written whiteboard notes from ${classroomData.title} (${payload.pageCount} pages).`,
+      uploadedBy: currentDisplayName,
+      classLevel: classroomData.classLevel || 'Class 12',
+      createdAt: nowIso,
+    }).catch(() => {});
+
+    await addDoc(collection(db, 'liveClasses', liveClass.id, 'messages'), {
+      classId: liveClass.id,
+      senderId: currentUid,
+      senderName: currentDisplayName,
+      senderRole: 'teacher',
+      message: `Written Board Notes Shared: ${payload.pageTitle} — Open Resources tab to view & download.`,
+      messageType: 'announcement',
+      isPinned: true,
+      isDeleted: false,
+      createdAt: nowIso,
+    }).catch(() => {});
+
+    await addDoc(collection(db, 'notifications'), {
+      userId: 'all_students',
+      type: 'new_material',
+      title: `Board Notes: ${classroomData.title}`,
+      message: `${currentDisplayName} sent written whiteboard notes (${payload.pageTitle}).`,
+      relatedId: liveClass.id,
+      read: false,
+      createdAt: nowIso,
+    }).catch(() => {});
+
+    showToast('Written board notes sent to all students!', 'success', 3500);
+  };
+
+  // Leave class (never ends class for everyone)
+  const handleLeaveClass = () => {
+    fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/leave`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: currentUid,
+        sessionSeconds: Math.max(0, Math.round((Date.now() - joinedAtRef.current) / 1000)),
+      }),
+    }).catch(() => {});
+    media.cleanupAll();
+    onClose();
+  };
+
+  // End class for everyone IMMEDIATELY (teacher only) — upload recording & generate AI notes in background
+  const handleConfirmEndClass = async () => {
+    if (!isTeacher) return;
+    setIsEndConfirmOpen(false);
+
+    const token = localStorage.getItem('edunova_session_token') || '';
+    const classId = liveClass.id;
+    const roomId = relayRoomId;
+    const classTitle = classroomData.title;
+    const subjectName = classroomData.subjectName;
+    const chapterTitle = classroomData.chapterTitle;
+    const boardSummary = boardSummaryRef.current;
+    const savedBoardUrl = lastSavedBoardUrlRef.current;
+    const durSec = recordingSeconds || elapsedSeconds;
+    const wasRecording = recordingStatus === 'RECORDING';
+    const activeRecorder = recorderRef.current;
+    const activeCleanup = compositorCleanupRef.current;
+
+    const chatHighlights = messages
+      .slice(-25)
+      .map((m) => `${m.senderName} (${m.senderRole}): ${m.message}`)
+      .join('\n');
+    const qaList = questions
+      .slice(-20)
+      .map((q) => `${q.studentName}: ${q.question} [${q.status}]`)
+      .join('\n');
+    const pollsSummary = polls
+      .slice(-10)
+      .map((p) => `${p.question} (${p.options.map((o) => o.text).join(', ')})`)
+      .join('\n');
+    const transcript = transcriptLinesRef.current.join(' ').slice(0, 8000);
+
+    // Stop recording timer and grab buffered video blob fast (capped at ~1.2s in ClassroomRecorder)
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    recorderRef.current = null;
+    compositorCleanupRef.current = null;
+
+    let recordedBlob: Blob | null | undefined;
+    if (wasRecording && activeRecorder) {
+      recordedBlob = await activeRecorder.stop().catch(() => null);
+      activeCleanup?.();
+      setRecordingStatus('PROCESSING');
+    }
+
+    // Close the classroom immediately for snappy UX — never block on upload or Gemini notes!
+    const endedAtIso = new Date().toISOString();
+    setDoc(
+      doc(db, 'liveClasses', classId),
+      {
+        status: 'ENDED',
+        actualEndedAt: endedAtIso,
+        updatedAt: endedAtIso,
+        ...(wasRecording ? { recordingStatus: 'PROCESSING' } : {}),
+      },
+      { merge: true }
+    ).catch(() => {});
+
+    fetch(`/api/live/relay/clear?roomId=${encodeURIComponent(roomId)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-edunova-role': 'teacher',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ roomId, role: 'teacher' }),
+    }).catch(() => {});
+
+    fetch(`/api/classes/${encodeURIComponent(classId)}/end`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ role: 'teacher', userId: currentUid, userName: currentDisplayName }),
+    }).catch(() => {});
+
+    // Run recording upload + Gemini AI Lecture Notes in the background after modal closes
+    void (async () => {
+      if (wasRecording) {
+        if (recordedBlob && recordedBlob.size > 0) {
+          try {
+            const upRes = await fetch('/api/upload/media-binary?folder=live_recordings', {
+              method: 'POST',
+              headers: {
+                'Content-Type': recordedBlob.type || 'video/webm',
+                'x-edunova-role': 'teacher',
+                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+              },
+              body: recordedBlob,
+            });
+            if (!upRes.ok) throw new Error(`Upload failed (${upRes.status})`);
+            const upData = await upRes.json();
+            if (!upData?.url) throw new Error('Missing recording URL');
+            await setDoc(
+              doc(db, 'liveClasses', classId),
+              {
+                recordingStatus: 'READY',
+                recordingUrl: upData.url,
+                recordingDurationSeconds: durSec,
+                updatedAt: new Date().toISOString(),
+              },
+              { merge: true }
+            );
+          } catch (err) {
+            console.error('Background recording upload failed:', err);
+            await setDoc(
+              doc(db, 'liveClasses', classId),
+              {
+                recordingStatus: 'FAILED',
+                updatedAt: new Date().toISOString(),
+              },
+              { merge: true }
+            ).catch(() => {});
+          }
+        } else {
+          await setDoc(
+            doc(db, 'liveClasses', classId),
+            {
+              recordingStatus: 'FAILED',
+              updatedAt: new Date().toISOString(),
+            },
+            { merge: true }
+          ).catch(() => {});
+        }
+      }
+
+      try {
+        const res = await fetch('/api/notes/generate', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-edunova-role': 'teacher',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            role: 'teacher',
+            classId,
+            title: classTitle,
+            subject: subjectName,
+            chapter: chapterTitle,
+            boardSummary,
+            chatHighlights,
+            qaList,
+            pollsSummary,
+            transcript,
+            recordingDurationSeconds: durSec,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.notes) {
+            await setDoc(
+              doc(db, 'lectureNotes', classId),
+              {
+                ...data.notes,
+                ...(savedBoardUrl ? { boardSnapshotUrl: savedBoardUrl } : {}),
+              },
+              { merge: true }
+            ).catch(() => {});
+            await addDoc(collection(db, 'notifications'), {
+              userId: 'all_students',
+              type: 'new_material',
+              title: `AI Notes Ready: ${classTitle}`,
+              message: `Post-class notes draft generated for ${subjectName}. Available after instructor review.`,
+              relatedId: classId,
+              read: false,
+              createdAt: new Date().toISOString(),
+            }).catch(() => {});
+          }
+        }
+      } catch {
+        // non-fatal background task
+      }
+    })();
+
+    media.cleanupAll();
+    onClassEnded?.();
+    onClose();
+  };
+
+  // Bottom bar swipe-up gesture to open Control Sheet
+  const handleBarPointerDown = (e: React.PointerEvent) => {
+    barSwipeStartYRef.current = e.clientY;
+  };
+  const handleBarPointerMove = (e: React.PointerEvent) => {
+    if (barSwipeStartYRef.current === null) return;
+    const delta = barSwipeStartYRef.current - e.clientY;
+    if (delta > 36) {
+      barSwipeStartYRef.current = null;
+      setIsControlSheetOpen(true);
+    }
+  };
+  const handleBarPointerUp = () => {
+    barSwipeStartYRef.current = null;
+  };
+
+  if (!isOpen) return null;
+
+  // Exit notice screen (removed or class ended)
+  if (exitNotice) {
+    return (
+      <div className="fixed inset-0 z-[90] h-[100dvh] w-full bg-[#060b14] text-white flex items-center justify-center p-6">
+        <div className="w-full max-w-md rounded-3xl bg-[#0e1627] border border-white/10 p-7 text-center shadow-2xl">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-400/30 text-amber-300 flex items-center justify-center mb-4">
+            <AlertTriangle className="w-7 h-7" />
+          </div>
+          <h2 className="text-xl font-bold text-white">{exitNotice.title}</h2>
+          <p className="mt-2 text-sm text-slate-300 leading-relaxed">{exitNotice.body}</p>
+          <button
+            type="button"
+            onClick={() => {
+              media.cleanupAll();
+              onClose();
+            }}
+            className="mt-6 w-full h-12 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-sm transition-colors"
+          >
+            Back to Live Classes
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Connection badge styling
+  const connState = media.connectionState;
+  const connBadgeClass =
+    connState === 'EXCELLENT'
+      ? 'text-emerald-300 bg-emerald-500/15 border-emerald-400/30'
+      : connState === 'GOOD'
+      ? 'text-sky-300 bg-sky-500/15 border-sky-400/30'
+      : connState === 'POOR' || connState === 'RECONNECTING'
+      ? 'text-amber-300 bg-amber-500/15 border-amber-400/30'
+      : 'text-rose-300 bg-rose-500/15 border-rose-400/30';
+
+  // Determine main stage video / whiteboard source
+  const renderMainStage = () => {
+    const syncedMode = ((classroomData as any).teachingMode as TeachingMode) || teachingMode;
+    // Students always follow the teacher's synced mode; only teacher can preview their own mode directly
+    const effectiveMode: TeachingMode = isTeacher ? teachingMode : syncedMode;
+    if (effectiveMode === 'whiteboard') {
+      return (
+        <div className="relative w-full h-full">
+          <LiveWhiteboard
+            classId={liveClass.id}
+            subject={classroomData.subjectName}
+            isTeacher={isTeacher}
+            onShareSmartNote={handleShareSmartBoardNote}
+            onSendBoardNotes={isTeacher ? handleSendBoardNotes : undefined}
+            onBoardTextChange={(s) => {
+              boardSummaryRef.current = s;
+            }}
+            onCanvasReady={(canvas, bg) => {
+              whiteboardCanvasRef.current = canvas;
+              whiteboardBgRef.current = bg;
+            }}
+          />
+          {/* Floating compact teacher camera bubble over whiteboard (visible on landscape mobile too!) */}
+          {((isTeacher && media.cameraEnabled && media.localStream) ||
+            (!isTeacher && remoteTeacherPeer?.stream && remoteTeacherPeer.hasVideo)) ? (
+            <div className="absolute bottom-14 sm:bottom-16 right-2.5 w-24 h-16 sm:w-36 sm:h-24 rounded-xl sm:rounded-2xl overflow-hidden border-2 border-white/50 bg-[#0d1424] shadow-2xl z-10 pointer-events-none">
+              {isTeacher && media.localStream ? (
+                <MediaVideo
+                  stream={media.localStream}
+                  muted
+                  mirrored={media.mirrorLocalVideo}
+                  className="w-full h-full"
+                />
+              ) : remoteTeacherPeer?.stream ? (
+                <MediaVideo
+                  stream={remoteTeacherPeer.stream}
+                  audioOutputDevice={media.audioOutputDevice}
+                  className="w-full h-full"
+                />
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+
+    if (syncedMode === 'audio-only') {
+      return (
+        <AvatarStage
+          name={isTeacher ? currentDisplayName : classroomData.teacherName || 'Instructor'}
+          photoURL={isTeacher ? userProfile?.photoURL : classroomData.teacherAvatar}
+          roleLabel="Audio-Only Mode"
+          subtitle="Low-data teaching mode active. Video is paused to prioritize crystal-clear audio."
+          speaking={isTeacher ? media.localAudioLevel > 18 : media.activeSpeakerId === remoteTeacherPeer?.userId}
+        />
+      );
+    }
+
+    if (hasAnyScreenShare && viewingSharedScreen) {
+      if (media.screenShareEnabled && media.screenStream) {
+        return (
+          <div className="relative w-full h-full bg-black">
+            <MediaVideo
+              stream={media.screenStream}
+              muted
+              objectFit="contain"
+              className="w-full h-full"
+            />
+            <div className="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-blue-600/90 text-white text-[11px] font-semibold flex items-center gap-1.5 shadow-lg">
+              <Monitor className="w-3.5 h-3.5" />
+              You are sharing your screen
+            </div>
+          </div>
+        );
+      }
+      if (remoteScreenPeer?.stream) {
+        return (
+          <div className="relative w-full h-full bg-black">
+            <MediaVideo
+              stream={remoteScreenPeer.stream}
+              audioOutputDevice={media.audioOutputDevice}
+              objectFit="contain"
+              className="w-full h-full"
+            />
+            <div className="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-blue-600/90 text-white text-[11px] font-semibold flex items-center gap-1.5 shadow-lg">
+              <Monitor className="w-3.5 h-3.5" />
+              {remoteScreenPeer.userName} is presenting
+            </div>
+          </div>
+        );
+      }
+    }
+
+    // Student main stage: show direct WebRTC teacher stream when present (unless Relay is forced)
+    if (!isTeacher && !relayForced && remoteTeacherPeer?.stream && remoteTeacherPeer.hasVideo) {
+      return (
+        <MediaVideo
+          stream={remoteTeacherPeer.stream}
+          audioOutputDevice={media.audioOutputDevice}
+          className="w-full h-full"
+        />
+      );
+    }
+
+    // Student automatic NAT-safe Relay fallback when P2P stream is blocked/unavailable
+    if (!isTeacher && relayActive && relayFrameUrl) {
+      return (
+        <div className="relative w-full h-full bg-black">
+          <img
+            src={relayFrameUrl}
+            alt="Instructor live relay stream"
+            className={`w-full h-full ${
+              relayFrameMode === 'screen' ? 'object-contain' : 'object-cover'
+            }`}
+          />
+          <div className="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-amber-500/90 text-slate-950 text-[11px] font-bold flex items-center gap-1.5 shadow-lg">
+            <Wifi className="w-3.5 h-3.5" />
+            {relayFrameMode === 'screen' ? 'Relay Screen • NAT-Safe' : 'Relay Mode • NAT-Safe'}
+          </div>
+        </div>
+      );
+    }
+
+    if (!isTeacher && remoteTeacherPeer) {
+      return (
+        <AvatarStage
+          name={remoteTeacherPeer.userName || classroomData.teacherName}
+          roleLabel="Instructor"
+          subtitle="Instructor's camera is currently off"
+          speaking={media.activeSpeakerId === remoteTeacherPeer.userId}
+        />
+      );
+    }
+
+    // Teacher main stage (or student alone waiting for instructor)
+    if (isTeacher) {
+      if (media.cameraEnabled && media.localStream) {
+        return (
+          <MediaVideo
+            stream={media.localStream}
+            muted
+            mirrored={media.mirrorLocalVideo}
+            className="w-full h-full"
+          />
+        );
+      }
+      return (
+        <AvatarStage
+          name={currentDisplayName}
+          photoURL={userProfile?.photoURL}
+          roleLabel="Instructor"
+          subtitle={
+            media.isInitializing
+              ? 'Connecting camera and microphone...'
+              : 'Your camera is turned off. Tap Camera below to start video.'
+          }
+          speaking={media.localAudioLevel > 18}
+        />
+      );
+    }
+
+    // Student waiting for teacher to join stream
+    return (
+      <AvatarStage
+        name={classroomData.teacherName || 'Instructor'}
+        photoURL={classroomData.teacherAvatar}
+        roleLabel="Instructor"
+        subtitle="Waiting for the instructor's live video stream..."
+      />
+    );
+  };
+
+  // Side / Bottom Drawer Content
+  const renderDrawerBody = () => {
+    if (activeDrawer === 'chat') {
+      const visibleSlice = mergedMessages.slice(Math.max(0, mergedMessages.length - visibleChatLimit));
+      const hasOlder = mergedMessages.length > visibleChatLimit;
+      const isMeChatMuted = Boolean((classroomData.chatMutedUserIds || []).includes(currentUid));
+
+      return (
+        <div className="flex flex-col h-full min-h-0 overflow-hidden">
+          {isTeacher ? (
+            <div className="px-3 py-1.5 border-b border-white/[0.08] flex flex-wrap items-center gap-1.5 text-[10px] shrink-0 bg-white/[0.02]">
+              <button
+                type="button"
+                onClick={handleToggleChatEnabled}
+                className={`px-2 py-0.5 rounded-full font-bold border transition-colors ${
+                  classroomData.chatDisabled
+                    ? 'bg-rose-500/20 border-rose-400/40 text-rose-200'
+                    : 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                }`}
+              >
+                {classroomData.chatDisabled ? 'Chat Paused' : 'Chat On'}
+              </button>
+              <button
+                type="button"
+                onClick={handleCycleSlowMode}
+                className="px-2 py-0.5 rounded-full font-semibold border border-white/15 bg-white/[0.06] text-slate-200"
+                title="Set slow mode cooldown for students"
+              >
+                Slow: {classroomData.slowModeSeconds ? `${classroomData.slowModeSeconds}s` : 'Off'}
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleReactionsEnabled}
+                className={`px-2 py-0.5 rounded-full font-semibold border ${
+                  classroomData.reactionsEnabled === false
+                    ? 'bg-rose-500/15 border-rose-400/35 text-rose-200'
+                    : 'bg-white/[0.06] border-white/15 text-slate-200'
+                }`}
+              >
+                Reacts {classroomData.reactionsEnabled === false ? 'Off' : 'On'}
+              </button>
+              <button
+                type="button"
+                onClick={handleClearReactions}
+                className="ml-auto px-2 py-0.5 rounded-full font-semibold bg-white/[0.06] border border-white/15 text-slate-300 hover:text-white"
+              >
+                Clear
+              </button>
+            </div>
+          ) : null}
+
+          {pinnedMessages.length > 0 ? (
+            <div className="px-3 py-1.5 bg-amber-500/12 border-b border-amber-400/25 flex items-start gap-2 shrink-0">
+              <Pin className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1">
+                <p className="text-[10px] font-bold text-amber-200">Pinned</p>
+                <p className="text-xs text-amber-100/90 truncate">
+                  {pinnedMessages[pinnedMessages.length - 1].message}
+                </p>
+              </div>
+            </div>
+          ) : null}
+
+          <div
+            ref={chatScrollRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+              setShowScrollBottom(!atBottom);
+            }}
+            className="relative flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-2 overscroll-contain"
+          >
+            {hasOlder ? (
+              <button
+                type="button"
+                onClick={() => setVisibleChatLimit((l) => l + 40)}
+                className="w-full py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-blue-200"
+              >
+                Load older messages ({mergedMessages.length - visibleChatLimit} more)
+              </button>
+            ) : null}
+
+            {visibleSlice.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center text-slate-400 py-6">
+                <MessageSquare className="w-7 h-7 mb-1.5 opacity-40" />
+                <p className="text-xs sm:text-sm font-medium">No messages yet</p>
+                <p className="text-[11px] text-slate-500 mt-0.5">Say hello — academic doubts go in Live Doubts.</p>
+              </div>
+            ) : (
+              visibleSlice.map((m) => {
+                const isMine = m.senderId === currentUid;
+                const isAnn = m.messageType === 'announcement';
+                const isSending = m.status === 'sending';
+                const isFailed = m.status === 'failed';
+                const timeStr = m.createdAt
+                  ? new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                  : '';
+                return (
+                  <div
+                    key={m.id}
+                    className={`rounded-2xl px-3 py-2 border ${
+                      isFailed
+                        ? 'bg-rose-950/50 border-rose-500/45 ml-5'
+                        : isAnn
+                        ? 'bg-blue-600/20 border-blue-400/35'
+                        : isMine
+                        ? 'bg-white/[0.11] border-white/10 ml-5'
+                        : 'bg-white/[0.05] border-white/[0.07] mr-5'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-0.5">
+                      <span className="text-[11px] font-bold text-slate-200 flex items-center gap-1.5 truncate">
+                        {m.senderName}
+                        {m.senderRole === 'teacher' ? (
+                          <span className="px-1.5 py-0.5 rounded bg-blue-500/25 text-blue-200 text-[9px] uppercase font-bold">
+                            Teacher
+                          </span>
+                        ) : m.senderRole === 'moderator' ? (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-200 text-[9px] uppercase font-bold">
+                            Mod
+                          </span>
+                        ) : null}
+                        {isAnn ? (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 text-[9px] uppercase font-bold">
+                            Notice
+                          </span>
+                        ) : null}
+                        {timeStr ? (
+                          <span className="text-[9px] font-normal text-slate-400 tabular-nums">
+                            {timeStr}
+                          </span>
+                        ) : null}
+                      </span>
+                      {isTeacher && !isSending && !isFailed ? (
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          {m.senderRole !== 'teacher' ? (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleChatMuteUser(m.senderId, m.senderName)}
+                              className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-amber-300"
+                              title="Mute/unmute student in chat"
+                              aria-label="Mute student in chat"
+                            >
+                              <VolumeX className="w-3 h-3" />
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePinMessage(m)}
+                            className={`p-1 rounded hover:bg-white/10 ${m.isPinned ? 'text-amber-300' : 'text-slate-400'}`}
+                            aria-label="Pin message"
+                          >
+                            <Pin className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteMessage(m)}
+                            className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-rose-300"
+                            aria-label="Delete message"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                    <p className="text-[13px] text-slate-100 break-words leading-snug">{m.message}</p>
+                    {isSending ? (
+                      <p className="mt-1 text-[10px] text-slate-400 flex items-center gap-1">
+                        <Loader2 className="w-2.5 h-2.5 animate-spin" /> Sending...
+                      </p>
+                    ) : isFailed ? (
+                      <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-rose-200">
+                        <span className="truncate">{m.error || 'Failed to send'}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleRetryChatMessage(m)}
+                          className="shrink-0 px-2 py-0.5 rounded bg-rose-600 text-white font-bold"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {showScrollBottom ? (
+            <button
+              type="button"
+              onClick={() => {
+                if (chatScrollRef.current) {
+                  chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+                }
+                setShowScrollBottom(false);
+              }}
+              className="mx-auto mb-1 px-3 py-1 rounded-full bg-blue-600 text-white text-[11px] font-semibold flex items-center gap-1 shadow-lg shrink-0"
+            >
+              <ArrowDown className="w-3 h-3" /> New Messages
+            </button>
+          ) : null}
+
+          {/* Quick Reaction Template + Raise Hand strip right inside Chat */}
+          <div className="px-2.5 pt-1.5 pb-1 border-t border-white/[0.08] flex items-center gap-1.5 overflow-x-auto scrollbar-none shrink-0">
+            {REACTION_OPTIONS.map((r) => (
+              <button
+                key={r.label}
+                type="button"
+                onClick={() => handleSendReaction(r.emoji, r.label)}
+                title={r.label}
+                aria-label={`React ${r.label}`}
+                className="shrink-0 h-8 w-8 rounded-full bg-white/[0.07] hover:bg-white/[0.18] border border-white/[0.08] flex items-center justify-center text-base transition-transform active:scale-90"
+              >
+                {r.emoji}
+              </button>
+            ))}
+            {!isTeacher ? (
+              <button
+                type="button"
+                onClick={handleToggleHand}
+                aria-label={isHandRaised ? 'Lower hand' : 'Raise hand'}
+                className={`ml-auto shrink-0 h-8 px-2.5 rounded-full text-[11px] font-semibold flex items-center gap-1 border transition-colors ${
+                  isHandRaised
+                    ? 'bg-amber-500 border-amber-300 text-slate-950'
+                    : 'bg-white/[0.08] border-white/10 text-slate-100 hover:bg-white/[0.16]'
+                }`}
+              >
+                <Hand className="w-3.5 h-3.5" />
+                {isHandRaised ? 'Lower' : 'Raise'}
+              </button>
+            ) : null}
+          </div>
+
+          <form onSubmit={handleSendChat} className="px-2.5 pb-2.5 pt-1 pb-safe space-y-1.5 shrink-0">
+            {chatError ? (
+              <div className="px-2.5 py-1.5 rounded-xl bg-rose-500/20 border border-rose-400/35 text-[11px] text-rose-100 flex items-center justify-between gap-2">
+                <span>{chatError}</span>
+                <button
+                  type="button"
+                  onClick={() => setChatError(null)}
+                  className="text-rose-200 font-bold"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            ) : null}
+            {isTeacher ? (
+              <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={chatAsAnnouncement}
+                  onChange={(e) => setChatAsAnnouncement(e.target.checked)}
+                  className="rounded accent-blue-500"
+                />
+                Post as class announcement
+              </label>
+            ) : null}
+            <div className="flex items-center gap-2">
+              <input
+                ref={chatInputRef}
+                type="text"
+                enterKeyHint="send"
+                autoComplete="off"
+                maxLength={500}
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    if (chatInput.trim()) void handleSendChat(e as unknown as React.FormEvent);
+                  }
+                }}
+                disabled={Boolean((classroomData.chatDisabled || isMeChatMuted) && !isTeacher)}
+                placeholder={
+                  isMeChatMuted && !isTeacher
+                    ? 'You are temporarily muted'
+                    : classroomData.chatDisabled && !isTeacher
+                    ? 'Chat paused by instructor'
+                    : 'Message everyone...'
+                }
+                className="flex-1 h-10 px-3.5 rounded-2xl bg-white/[0.07] border border-white/10 text-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-blue-400"
+              />
+              <button
+                type="submit"
+                onMouseDown={(e) => e.preventDefault()}
+                onPointerDown={(e) => e.preventDefault()}
+                disabled={!chatInput.trim() || Boolean((classroomData.chatDisabled || isMeChatMuted) && !isTeacher)}
+                className="w-10 h-10 rounded-2xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center justify-center shrink-0 active:scale-95 transition-transform"
+                aria-label="Send message"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </div>
+          </form>
+        </div>
+      );
+    }
+
+    if (activeDrawer === 'participants') {
+      return (
+        <div className="flex flex-col h-full">
+          {isTeacher ? (
+            <div className="px-4 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-2">
+              <span className="text-xs text-slate-300 font-semibold">
+                {onlineParticipants.length} active
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleExportAttendanceCsv}
+                  className="h-9 px-2.5 rounded-xl bg-white/[0.08] border border-white/15 text-slate-100 text-xs font-semibold flex items-center gap-1 hover:bg-white/[0.15]"
+                  title="Export attendance CSV"
+                >
+                  <Download className="w-3.5 h-3.5" /> CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={handleMuteAll}
+                  className="h-9 px-3 rounded-xl bg-rose-500/20 border border-rose-400/40 text-rose-200 text-xs font-semibold flex items-center gap-1.5 hover:bg-rose-500/30"
+                >
+                  <VolumeX className="w-3.5 h-3.5" /> Mute All
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="px-3 py-2 border-b border-white/[0.07] shrink-0">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={participantSearch}
+                onChange={(e) => setParticipantSearch(e.target.value)}
+                placeholder="Search participants..."
+                className="w-full h-8 pl-8 pr-2.5 rounded-xl bg-white/[0.06] border border-white/10 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:border-blue-400"
+              />
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-2 pb-safe">
+            {raisedHandParticipants.length > 0 ? (
+              <div className="mb-3">
+                <p className="text-[10px] font-bold uppercase tracking-[0.08em] text-amber-300 mb-1.5 px-1">
+                  Raised Hands ({raisedHandParticipants.length})
+                </p>
+                <div className="space-y-1.5">
+                  {raisedHandParticipants.map((p, idx) => (
+                    <div
+                      key={`hand-${p.userId}`}
+                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-amber-500/15 border border-amber-400/30"
+                    >
+                      <div className="min-w-0 flex items-center gap-2">
+                        <span className="text-xs font-bold text-amber-300">#{idx + 1}</span>
+                        <span className="text-sm font-semibold text-white truncate">
+                          {p.displayName}
+                        </span>
+                      </div>
+                      {isTeacher ? (
+                        <button
+                          type="button"
+                          onClick={() => handleAcceptParticipantHand(p)}
+                          className="h-8 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shrink-0"
+                        >
+                          Accept
+                        </button>
+                      ) : (
+                        <Hand className="w-4 h-4 text-amber-300 shrink-0" />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {onlineParticipants
+              .filter((p) =>
+                !participantSearch.trim()
+                  ? true
+                  : (p.displayName || '').toLowerCase().includes(participantSearch.toLowerCase())
+              )
+              .map((p) => {
+              const isSelf = p.userId === currentUid;
+              const liveMuted = isSelf ? !media.microphoneEnabled : Boolean(p.isMuted);
+              const liveVideo = isSelf ? media.cameraEnabled : Boolean(p.hasVideo);
+              return (
+                <div
+                  key={p.userId}
+                  className="flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-2xl bg-white/[0.05] border border-white/[0.07]"
+                >
+                  <div className="min-w-0 flex items-center gap-2.5">
+                    <div className="w-9 h-9 rounded-full bg-gradient-to-br from-blue-600 to-indigo-700 flex items-center justify-center text-xs font-bold text-white shrink-0">
+                      {(p.displayName || 'U').charAt(0).toUpperCase()}
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-white truncate">
+                        {p.displayName}
+                        {isSelf ? ' (You)' : ''}
+                      </p>
+                      <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                        <span className="capitalize">{p.role}</span>
+                        {p.connectionState ? (
+                          <span className="text-[10px] text-slate-500">• {p.connectionState}</span>
+                        ) : null}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {p.isHandRaised ? <Hand className="w-4 h-4 text-amber-300" /> : null}
+                    {liveMuted ? (
+                      <MicOff className="w-4 h-4 text-rose-400" />
+                    ) : (
+                      <Mic className="w-4 h-4 text-emerald-400" />
+                    )}
+                    {liveVideo ? (
+                      <Video className="w-4 h-4 text-blue-300" />
+                    ) : (
+                      <VideoOff className="w-4 h-4 text-slate-500" />
+                    )}
+                    {isTeacher && !isSelf && p.role !== 'teacher' ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleMuteParticipant(p)}
+                          aria-label={`Mute ${p.displayName}`}
+                          className="w-8 h-8 rounded-xl bg-white/[0.07] hover:bg-amber-500/25 text-slate-200 flex items-center justify-center"
+                        >
+                          <VolumeX className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveParticipant(p)}
+                          aria-label={`Remove ${p.displayName}`}
+                          className="w-8 h-8 rounded-xl bg-white/[0.07] hover:bg-rose-500/30 text-slate-200 hover:text-rose-200 flex items-center justify-center"
+                        >
+                          <UserX className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      );
+    }
+
+    if (activeDrawer === 'qa') {
+      return (
+        <LiveDoubtManager
+          questions={questions}
+          isTeacher={isTeacher}
+          currentUid={currentUid}
+          subjectName={classroomData.subjectName}
+          classLevel={classroomData.classLevel}
+          chapterTitle={classroomData.chapterTitle}
+          questionsEnabled={classroomData.questionsEnabled !== false}
+          hideStudentName={Boolean(classroomData.hideStudentNameInQuestion)}
+          presentedQuestionId={classroomData.presentedQuestion?.id || null}
+          onToggleQuestionsEnabled={handleToggleQuestionsEnabled}
+          onToggleHideStudentName={handleToggleHideStudentName}
+          onSubmitQuestion={handleSubmitSmartQuestion}
+          onUpvoteQuestion={handleUpvoteQuestion}
+          onUpdateQuestionStatus={handleUpdateQuestionStatus}
+          onPresentQuestion={handlePresentQuestion}
+          onMergeDuplicate={handleMergeDuplicate}
+        />
+      );
+    }
+
+    if (activeDrawer === 'polls') {
+      return (
+        <div className="flex flex-col h-full min-h-0 overflow-y-auto px-3.5 py-3 space-y-3 pb-safe">
+          {isTeacher ? (
+            isCreatingPoll ? (
+              <form
+                onSubmit={handleCreatePoll}
+                className="p-3.5 rounded-2xl bg-white/[0.06] border border-white/10 space-y-2.5"
+              >
+                <input
+                  type="text"
+                  value={newPollQuestion}
+                  onChange={(e) => setNewPollQuestion(e.target.value)}
+                  placeholder="Poll question..."
+                  className="w-full h-10 px-3 rounded-xl bg-black/30 border border-white/10 text-sm text-white"
+                />
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                  {(['single', 'boolean', 'understanding'] as const).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => setPollType(t)}
+                      className={`px-2 py-1 rounded-lg border font-semibold ${
+                        pollType === t
+                          ? 'bg-blue-600 border-blue-400 text-white'
+                          : 'bg-white/[0.05] border-white/10 text-slate-300'
+                      }`}
+                    >
+                      {t === 'single' ? 'MCQ' : t === 'boolean' ? 'True/False' : 'Check'}
+                    </button>
+                  ))}
+                  <select
+                    value={pollDurationSec}
+                    onChange={(e) => setPollDurationSec(Number(e.target.value))}
+                    aria-label="Poll timer duration"
+                    className="ml-auto h-7 px-2 rounded-lg bg-black/40 border border-white/15 text-[10px] text-white"
+                  >
+                    <option value={10}>10s</option>
+                    <option value={15}>15s</option>
+                    <option value={30}>30s</option>
+                    <option value={60}>60s</option>
+                    <option value={0}>No timer</option>
+                  </select>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  {pollType === 'boolean'
+                    ? 'Options: True / False'
+                    : pollType === 'understanding'
+                    ? 'Options: Fully Understood / Partially Clear / Need Revision'
+                    : 'Optional: tap the check icon to pre-mark the correct answer.'}
+                </p>
+                {pollType === 'single' ? (
+                  <>
+                    {newPollOptions.map((opt, idx) => {
+                      const isCorrectDraft = newPollCorrectIdx === idx;
+                      return (
+                        <div key={idx} className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={opt}
+                            onChange={(e) => {
+                              const next = [...newPollOptions];
+                              next[idx] = e.target.value;
+                              setNewPollOptions(next);
+                            }}
+                            placeholder={`Option ${idx + 1}`}
+                            className="flex-1 h-10 px-3 rounded-xl bg-black/30 border border-white/10 text-sm text-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setNewPollCorrectIdx(isCorrectDraft ? null : idx)}
+                            title={isCorrectDraft ? 'Correct answer marked' : 'Mark as correct answer'}
+                            className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 transition-colors ${
+                              isCorrectDraft
+                                ? 'bg-gradient-to-r from-emerald-500 to-green-600 border-emerald-300 text-white'
+                                : 'bg-white/[0.06] border-white/10 text-slate-400 hover:text-emerald-300'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </>
+                ) : null}
+                <div className="flex items-center gap-2">
+                  {pollType === 'single' && newPollOptions.length < 4 ? (
+                    <button
+                      type="button"
+                      onClick={() => setNewPollOptions([...newPollOptions, `Option ${newPollOptions.length + 1}`])}
+                      className="text-xs text-blue-300 font-semibold"
+                    >
+                      + Add option
+                    </button>
+                  ) : null}
+                  <div className="ml-auto flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsCreatingPoll(false);
+                        setNewPollCorrectIdx(null);
+                      }}
+                      className="h-9 px-3 rounded-xl bg-white/[0.08] text-xs font-semibold"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="h-9 px-3.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold"
+                    >
+                      Launch Poll
+                    </button>
+                  </div>
+                </div>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setIsCreatingPoll(true)}
+                className="w-full h-11 rounded-2xl bg-blue-600/25 border border-blue-400/40 text-blue-100 text-sm font-semibold flex items-center justify-center gap-1.5 shrink-0"
+              >
+                <Plus className="w-4 h-4" /> Create Live Poll
+              </button>
+            )
+          ) : null}
+
+          {polls.length === 0 ? (
+            <div className="flex flex-col items-center justify-center text-center text-slate-400 py-10">
+              <BarChart2 className="w-8 h-8 mb-2 opacity-40" />
+              <p className="text-sm font-medium">No polls launched yet</p>
+              {!isTeacher ? (
+                <p className="text-xs text-slate-500 mt-1">
+                  Polls will pop up automatically when your teacher starts one.
+                </p>
+              ) : null}
+            </div>
+          ) : (
+            polls.map((poll) => {
+              const responses = poll.responses || {};
+              const myVote = responses[currentUid];
+              const totalVotes = Object.keys(responses).length;
+              const isRevealed = poll.status === 'ended' && Boolean(poll.correctOptionId);
+              const isEndingThis = endingPollId === poll.id;
+              const remainingSec = poll.expiresAt
+                ? Math.max(0, Math.ceil((new Date(poll.expiresAt).getTime() - nowTick) / 1000))
+                : null;
+              const isExpired = poll.status === 'active' && remainingSec === 0;
+              return (
+                <div
+                  key={poll.id}
+                  className="p-3.5 rounded-2xl bg-white/[0.05] border border-white/[0.08] space-y-2.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="text-sm font-semibold text-white">{poll.question}</p>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {poll.status === 'active' && remainingSec !== null ? (
+                        <span
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
+                            remainingSec <= 5
+                              ? 'bg-rose-500/25 text-rose-200 border border-rose-400/40'
+                              : 'bg-blue-500/20 text-blue-200 border border-blue-400/30'
+                          }`}
+                        >
+                          <Clock className="w-2.5 h-2.5" />
+                          {remainingSec > 0 ? `${remainingSec}s` : 'Closed'}
+                        </span>
+                      ) : null}
+                      <span
+                        className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full shrink-0 ${
+                          poll.status === 'active' && !isExpired
+                            ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/30'
+                            : 'bg-white/10 text-slate-300'
+                        }`}
+                      >
+                        {poll.status === 'active'
+                          ? isExpired
+                            ? 'Time Up'
+                            : 'Live'
+                          : isRevealed
+                          ? 'Revealed'
+                          : 'Ended'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    {poll.options.map((opt) => {
+                      const count = Object.values(responses).filter((v) => v === opt.id).length;
+                      const pct = totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0;
+                      const selected = myVote === opt.id;
+                      const isCorrectOpt = Boolean(poll.correctOptionId && poll.correctOptionId === opt.id);
+                      const showCorrectGreen = isRevealed && isCorrectOpt;
+                      const showWrongRed = !isTeacher && isRevealed && selected && !isCorrectOpt;
+                      const showResultsBar = isTeacher || poll.status === 'ended';
+
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={poll.status === 'ended' || isExpired || isTeacher}
+                          onClick={() => handleVotePoll(poll, opt.id)}
+                          className={`relative w-full overflow-hidden text-left px-3 py-2.5 rounded-xl border text-xs font-semibold transition-all ${
+                            showCorrectGreen
+                              ? 'bg-gradient-to-r from-emerald-500 to-green-600 border-emerald-300 text-white shadow-lg shadow-emerald-950/50'
+                              : showWrongRed
+                              ? 'bg-gradient-to-r from-rose-500 to-red-600 border-rose-300 text-white shadow-lg shadow-rose-950/50'
+                              : selected
+                              ? 'border-blue-400/70 bg-blue-600/25 text-white'
+                              : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/[0.08]'
+                          }`}
+                        >
+                          {showResultsBar && !showCorrectGreen && !showWrongRed ? (
+                            <div
+                              className="absolute inset-y-0 left-0 bg-blue-500/25 transition-all duration-300"
+                              style={{ width: `${pct}%` }}
+                            />
+                          ) : null}
+                          <div className="relative flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              {showCorrectGreen ? (
+                                <CheckCircle2 className="w-4 h-4 shrink-0 text-white" />
+                              ) : showWrongRed ? (
+                                <XCircle className="w-4 h-4 shrink-0 text-white" />
+                              ) : null}
+                              <span className="truncate">{opt.text}</span>
+                            </span>
+                            {showResultsBar ? (
+                              <span className="tabular-nums text-[11px] opacity-90 shrink-0">
+                                {pct}% ({count})
+                              </span>
+                            ) : selected ? (
+                              <span className="text-[10px] font-bold text-blue-200 shrink-0">Selected</span>
+                            ) : null}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Student waiting indicator when active */}
+                  {!isTeacher && poll.status === 'active' && myVote ? (
+                    <p className="text-[11px] text-amber-200 font-medium">
+                      Vote recorded — waiting for teacher to end poll &amp; reveal answer.
+                    </p>
+                  ) : null}
+
+                  {/* Teacher End & Reveal Answer picker */}
+                  {isTeacher && isEndingThis ? (
+                    <div className="p-2.5 rounded-xl bg-black/35 border border-white/15 space-y-2">
+                      <p className="text-[11px] font-semibold text-emerald-200">
+                        Select the correct answer to reveal:
+                      </p>
+                      <div className="space-y-1.5">
+                        {poll.options.map((opt) => {
+                          const picked = endingPollCorrectId === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setEndingPollCorrectId(opt.id)}
+                              className={`w-full px-2.5 py-1.5 rounded-lg border text-left text-xs font-medium flex items-center justify-between ${
+                                picked
+                                  ? 'bg-gradient-to-r from-emerald-500 to-green-600 border-emerald-300 text-white'
+                                  : 'bg-white/[0.05] border-white/10 text-slate-200 hover:bg-white/[0.12]'
+                              }`}
+                            >
+                              <span className="truncate">{opt.text}</span>
+                              {picked ? <CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEndingPollId(null);
+                            setEndingPollCorrectId(null);
+                          }}
+                          className="h-8 px-2.5 rounded-lg bg-white/10 text-[11px] font-semibold text-slate-200"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            poll.status === 'active'
+                              ? handleEndPoll(poll.id, endingPollCorrectId)
+                              : endingPollCorrectId
+                              ? handleRevealPollAnswer(poll.id, endingPollCorrectId)
+                              : setEndingPollId(null)
+                          }
+                          className="ml-auto h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold"
+                        >
+                          {poll.status === 'active' ? 'End & Reveal' : 'Reveal Answer'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span>{isTeacher || poll.status === 'ended' ? `${totalVotes} vote${totalVotes === 1 ? '' : 's'}` : 'Live Poll'}</span>
+                    {isTeacher && !isEndingThis ? (
+                      poll.status === 'active' ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEndingPollId(poll.id);
+                            setEndingPollCorrectId(poll.correctOptionId || null);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-rose-500/20 border border-rose-400/35 text-rose-200 font-semibold"
+                        >
+                          End &amp; Reveal
+                        </button>
+                      ) : !poll.correctOptionId ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEndingPollId(poll.id);
+                            setEndingPollCorrectId(null);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/35 text-emerald-200 font-semibold"
+                        >
+                          Mark Correct
+                        </button>
+                      ) : null
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      );
+    }
+
+    if (activeDrawer === 'resources') {
+      return (
+        <div className="flex flex-col h-full overflow-y-auto px-3.5 py-3 space-y-3 pb-safe">
+          {isTeacher ? (
+            isAddingResource ? (
+              <form
+                onSubmit={handleAddResource}
+                className="p-3.5 rounded-2xl bg-white/[0.06] border border-white/10 space-y-2.5"
+              >
+                <input
+                  type="text"
+                  value={newResName}
+                  onChange={(e) => setNewResName(e.target.value)}
+                  placeholder="Resource title..."
+                  className="w-full h-10 px-3 rounded-xl bg-black/30 border border-white/10 text-sm text-white"
+                />
+                <input
+                  type="url"
+                  value={newResUrl}
+                  onChange={(e) => setNewResUrl(e.target.value)}
+                  placeholder="https://..."
+                  className="w-full h-10 px-3 rounded-xl bg-black/30 border border-white/10 text-sm text-white"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsAddingResource(false)}
+                    className="h-9 px-3 rounded-xl bg-white/[0.08] text-xs font-semibold"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="h-9 px-3.5 rounded-xl bg-blue-600 text-white text-xs font-semibold"
+                  >
+                    Share
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => liveFileInputRef.current?.click()}
+                  disabled={uploadingLiveFile}
+                  className="h-11 rounded-2xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  {uploadingLiveFile ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Upload className="w-4 h-4" />
+                  )}
+                  <span>{uploadingLiveFile ? 'Uploading...' : 'Upload File / Photo'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsAddingResource(true)}
+                  className="h-11 rounded-2xl bg-white/[0.08] hover:bg-white/[0.15] border border-white/12 text-slate-100 text-xs font-semibold flex items-center justify-center gap-1.5"
+                >
+                  <Plus className="w-4 h-4" /> Share Link
+                </button>
+              </div>
+            )
+          ) : null}
+
+          {resources.length === 0 ? (
+            <div className="flex flex-col items-center justify-center text-center text-slate-400 py-10">
+              <FolderDown className="w-8 h-8 mb-2 opacity-40" />
+              <p className="text-sm font-medium">No files or images shared yet</p>
+            </div>
+          ) : (
+            resources.map((r) => {
+              const isImg =
+                r.fileType?.startsWith('image/') ||
+                /\.(png|jpe?g|webp|gif)(\?|$)/i.test(r.fileUrl || '');
+              return (
+                <div
+                  key={r.id}
+                  className="p-3 rounded-2xl bg-white/[0.05] border border-white/[0.08] space-y-2"
+                >
+                  {isImg && isSafeHttpUrl(r.fileUrl) ? (
+                    <a href={r.fileUrl} target="_blank" rel="noopener noreferrer" className="block rounded-xl overflow-hidden bg-black/30">
+                      <img src={r.fileUrl} alt={r.name} className="w-full max-h-36 object-contain" />
+                    </a>
+                  ) : null}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-white truncate">{r.name}</p>
+                      <p className="text-[11px] text-slate-400 truncate">Shared by {r.uploadedByName}</p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {isSafeHttpUrl(r.fileUrl) ? (
+                        <a
+                          href={r.fileUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="h-9 px-3 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center gap-1"
+                        >
+                          Open <ExternalLink className="w-3 h-3" />
+                        </a>
+                      ) : null}
+                      {isTeacher ? (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteResource(r.id)}
+                          className="w-9 h-9 rounded-xl bg-white/[0.07] hover:bg-rose-500/30 text-slate-300 flex items-center justify-center"
+                          aria-label="Delete resource"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      );
+    }
+
+    // Class Materials drawer
+    return (
+      <div className="flex flex-col h-full overflow-y-auto px-3.5 py-3 space-y-2.5 pb-safe">
+        {materialsLoading ? (
+          <div className="flex items-center justify-center py-10 text-slate-300 gap-2 text-sm">
+            <Loader2 className="w-4 h-4 animate-spin" /> Loading class materials...
+          </div>
+        ) : classMaterials.length === 0 ? (
+          <div className="flex flex-col items-center justify-center text-center text-slate-400 py-10">
+            <BookOpen className="w-8 h-8 mb-2 opacity-40" />
+            <p className="text-sm font-medium">No study materials found</p>
+          </div>
+        ) : (
+          classMaterials.map((mat) => (
+            <div
+              key={mat.id}
+              className="p-3 rounded-2xl bg-white/[0.05] border border-white/[0.08] space-y-1.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-white truncate">{mat.title}</p>
+                  <p className="text-[11px] text-slate-400 truncate">
+                    {mat.subject} • {mat.chapter}
+                  </p>
+                </div>
+                <span className="px-2 py-0.5 rounded-full bg-white/10 text-[10px] uppercase font-bold text-slate-300 shrink-0">
+                  {mat.type}
+                </span>
+              </div>
+              {mat.summary ? (
+                <p className="text-xs text-slate-300 line-clamp-2">{mat.summary}</p>
+              ) : null}
+              {mat.fileUrl && isSafeHttpUrl(mat.fileUrl) ? (
+                <a
+                  href={mat.fileUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-blue-300 hover:text-blue-200 pt-1"
+                >
+                  Open Material <ExternalLink className="w-3 h-3" />
+                </a>
+              ) : null}
+            </div>
+          ))
+        )}
+      </div>
+    );
+  };
+
+  const drawerTitle: Record<DrawerTab, string> = {
+    chat: 'Class Chat',
+    participants: `Participants (${participantCount})`,
+    qa: 'Live Doubts',
+    polls: 'Live Polls',
+    resources: 'Class Resources',
+    materials: 'Class Notes',
+  };
+
+  const overlayActive =
+    Boolean(activeDrawer && !chatMinimized) ||
+    Boolean(dockGroupOpen) ||
+    isControlSheetOpen ||
+    isReactionsOpen ||
+    isSettingsOpen ||
+    isConnectionInfoOpen ||
+    isEndConfirmOpen;
+  const chromeVisible = controlsVisible || overlayActive;
+  const presentedList = questions.filter((q) => q.status !== 'RESOLVED' && q.status !== 'REJECTED');
+  const presentedIdx = classroomData.presentedQuestion
+    ? presentedList.findIndex((q) => q.id === classroomData.presentedQuestion?.id)
+    : -1;
+
+  return (
+    <div
+      ref={containerRef}
+      onPointerMove={() => {
+        if (controlsVisible) scheduleAutoHide();
+      }}
+      onClick={(e) => {
+        const target = e.target as HTMLElement;
+        if (target.closest('button, input, textarea, select, aside, header, footer, [data-no-autohide]')) return;
+        if (controlsVisible && !overlayActive) {
+          setControlsVisible(false);
+        } else {
+          revealControls();
+        }
+      }}
+      className="fixed inset-0 z-50 h-[100dvh] w-full bg-[#060b14] text-white flex flex-col overflow-hidden overscroll-none select-none"
+    >
+      {/* PERSISTENT MINIMAL STATE A CHIP (Always visible even when controls auto-hide) */}
+      {!chromeVisible ? (
+        <button
+          type="button"
+          onClick={revealControls}
+          className="fixed top-2.5 left-2.5 z-30 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/55 backdrop-blur-md border border-white/15 shadow-lg transition-opacity"
+          aria-label="Show classroom controls"
+        >
+          <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+          <span className="text-[10px] font-bold uppercase tracking-wider text-white">Live</span>
+          <span
+            className={`w-1.5 h-1.5 rounded-full ${
+              connState === 'DISCONNECTED'
+                ? 'bg-rose-400'
+                : connState === 'RECONNECTING' || connState === 'POOR'
+                ? 'bg-amber-400'
+                : 'bg-emerald-400'
+            }`}
+          />
+          {classroomData.isPaused ? (
+            <span className="text-[9px] font-bold text-amber-300 uppercase">Paused</span>
+          ) : null}
+          {classroomData.entryLocked ? (
+            <Lock className="w-2.5 h-2.5 text-amber-300" />
+          ) : null}
+        </button>
+      ) : null}
+
+      {/* ROTATE DEVICE HINT ON PORTRAIT MOBILE */}
+      {showRotateHint ? (
+        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-[60] px-3.5 py-2 rounded-full bg-[#0b1325]/92 border border-blue-400/40 backdrop-blur-xl shadow-2xl flex items-center gap-2 text-[11px] font-semibold text-blue-100">
+          <RotateCw className="w-3.5 h-3.5 text-blue-300 animate-spin" style={{ animationDuration: '3s' }} />
+          <span>Rotate phone for fullscreen landscape</span>
+          <button
+            type="button"
+            onClick={() => setShowRotateHint(false)}
+            className="ml-1 text-slate-400 hover:text-white"
+            aria-label="Dismiss rotate hint"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      ) : null}
+
+      {/* FLOATING AUTO-HIDING TOP BAR (Overlays stage — never shrinks Whiteboard!) */}
+      <header
+        data-no-autohide
+        className={`fixed top-0 inset-x-0 pt-safe px-2.5 sm:px-3 py-1.5 bg-gradient-to-b from-[#060b14]/92 via-[#060b14]/78 to-transparent backdrop-blur-md flex items-center justify-between gap-2 z-30 transition-all duration-200 ${
+          chromeVisible ? 'translate-y-0 opacity-100' : '-translate-y-full opacity-0 pointer-events-none'
+        }`}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={handleLeaveClass}
+            aria-label="Leave classroom"
+            className="w-8 h-8 rounded-full bg-white/[0.1] hover:bg-white/[0.18] text-white flex items-center justify-center shrink-0 transition-colors"
+          >
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+          <div className="min-w-0">
+            <h1 className="text-xs sm:text-sm font-bold text-white truncate leading-tight">
+              {classroomData.title}
+            </h1>
+            <div className="flex items-center gap-1.5 text-[10px] text-slate-300">
+              <span className="inline-flex items-center gap-1 text-rose-400 font-bold uppercase tracking-wider">
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
+                Live
+              </span>
+              <span className="tabular-nums text-slate-300">{formatDuration(elapsedSeconds)}</span>
+              {classroomData.isPaused ? (
+                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 text-[9px] font-bold">
+                  <Pause className="w-2.5 h-2.5" /> Paused
+                </span>
+              ) : null}
+              {classroomData.entryLocked ? (
+                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-500/35 text-slate-200 text-[9px] font-bold">
+                  <Lock className="w-2.5 h-2.5" /> Locked
+                </span>
+              ) : null}
+              {recordingStatus === 'RECORDING' ? (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-600/40 text-rose-100 text-[9px] font-bold tabular-nums">
+                  REC {formatDuration(recordingSeconds)}
+                </span>
+              ) : recordingStatus === 'PROCESSING' ? (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/30 text-amber-100 text-[9px] font-bold">
+                  <Loader2 className="w-2.5 h-2.5 animate-spin" /> Saving
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        {/* Center Teacher-Only Sleek 3-Mode Switcher (Cam / Board / Screen) */}
+        {isTeacher ? (
+          <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-white/[0.1] border border-white/15 shrink-0">
+            {(
+              [
+                { id: 'camera', label: 'Cam', icon: <Video className="w-3.5 h-3.5" /> },
+                { id: 'whiteboard', label: 'Board', icon: <PenTool className="w-3.5 h-3.5" /> },
+                { id: 'screen', label: 'Screen', icon: <Monitor className="w-3.5 h-3.5" /> },
+              ] as Array<{ id: TeachingMode; label: string; icon: React.ReactNode }>
+            ).map((m) => {
+              const active = teachingMode === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => handleSwitchTeachingMode(m.id)}
+                  className={`h-7 px-2.5 rounded-full text-[11px] font-semibold flex items-center gap-1 transition-colors ${
+                    active ? 'bg-blue-600 text-white shadow' : 'text-slate-300 hover:bg-white/10'
+                  }`}
+                >
+                  {m.icon}
+                  <span className="hidden sm:inline">{m.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={handleToggleFullscreen}
+            aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+            title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+            className="h-8 w-8 rounded-full bg-white/[0.1] hover:bg-white/[0.18] border border-white/10 flex items-center justify-center transition-colors"
+          >
+            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsConnectionInfoOpen(true)}
+            aria-label="Connection quality details"
+            className={`h-8 px-2 rounded-full border text-[10px] font-semibold flex items-center gap-1 transition-colors ${connBadgeClass}`}
+          >
+            {connState === 'DISCONNECTED' ? (
+              <WifiOff className="w-3 h-3" />
+            ) : (
+              <Wifi className="w-3 h-3" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveDrawer(activeDrawer === 'participants' ? null : 'participants')}
+            aria-label="View participants"
+            className="h-8 px-2 rounded-full bg-white/[0.1] hover:bg-white/[0.18] border border-white/10 text-[11px] font-semibold flex items-center gap-1 tabular-nums"
+          >
+            <Users className="w-3.5 h-3.5" />
+            {participantCount}
+          </button>
+
+          {isTeacher ? (
+            <button
+              type="button"
+              onClick={() => setIsEndConfirmOpen(true)}
+              disabled={generatingNotes}
+              className="h-8 px-2.5 rounded-full bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white text-[11px] font-bold flex items-center gap-1"
+            >
+              {generatingNotes ? <Loader2 className="w-3 h-3 animate-spin" /> : <PhoneOff className="w-3 h-3" />}
+              <span className="hidden sm:inline">End</span>
+            </button>
+          ) : null}
+        </div>
+      </header>
+
+      {/* FULLSCREEN EDGE-TO-EDGE STAGE (Whiteboard gets 95–100% area at all times!) */}
+      <div className="flex-1 min-h-0 flex relative overflow-hidden">
+        <main className="flex-1 min-w-0 min-h-0 w-full h-full flex flex-col relative">
+          <div className="relative flex-1 min-h-0 w-full overflow-hidden bg-[#0a101d]">
+            {renderMainStage()}
+
+            {/* Teacher Question Presentation Mode Overlay (visible to ALL students) */}
+            {classroomData.presentedQuestion ? (
+              <PresentedQuestionOverlay
+                question={classroomData.presentedQuestion}
+                isTeacher={isTeacher}
+                hideStudentName={Boolean(classroomData.hideStudentNameInQuestion)}
+                onPrev={
+                  presentedIdx > 0
+                    ? () => handlePresentQuestion(presentedList[presentedIdx - 1])
+                    : undefined
+                }
+                onNext={
+                  presentedIdx >= 0 && presentedIdx < presentedList.length - 1
+                    ? () => handlePresentQuestion(presentedList[presentedIdx + 1])
+                    : undefined
+                }
+                onMarkAnswered={async () => {
+                  const pq = classroomData.presentedQuestion;
+                  if (!pq) return;
+                  await handleUpdateQuestionStatus(pq, 'ANSWERED');
+                  await handlePresentQuestion(null);
+                }}
+                onHide={() => handlePresentQuestion(null)}
+              />
+            ) : null}
+
+            {/* Active Speaker / Camera label pill */}
+            <div
+              className={`absolute left-3 px-2.5 py-1 rounded-full bg-black/55 backdrop-blur-md text-[11px] font-semibold text-white flex items-center gap-1.5 max-w-[65%] transition-all duration-200 ${
+                chromeVisible ? 'bottom-16' : 'bottom-3'
+              }`}
+            >
+              {!isTeacher && remoteTeacherPeer ? (
+                <>
+                  {remoteTeacherPeer.isMuted ? (
+                    <MicOff className="w-3 h-3 text-rose-400 shrink-0" />
+                  ) : (
+                    <Mic className="w-3 h-3 text-emerald-400 shrink-0" />
+                  )}
+                  <span className="truncate">{remoteTeacherPeer.userName}</span>
+                </>
+              ) : (
+                <>
+                  {media.microphoneEnabled ? (
+                    <Mic className="w-3 h-3 text-emerald-400 shrink-0" />
+                  ) : (
+                    <MicOff className="w-3 h-3 text-rose-400 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {isTeacher ? `${currentDisplayName} (You)` : classroomData.teacherName}
+                  </span>
+                </>
+              )}
+            </div>
+
+            {/* Self PiP preview for students (or teacher when sharing screen) */}
+            {(!isTeacher || (media.screenShareEnabled && viewingSharedScreen)) ? (
+              <div
+                className={`absolute right-3 w-24 h-32 sm:w-32 sm:h-40 rounded-2xl overflow-hidden border-2 border-white/20 bg-[#0d1424] shadow-2xl transition-all duration-200 ${
+                  chromeVisible ? 'bottom-16' : 'bottom-3'
+                }`}
+              >
+                {media.cameraEnabled && media.localStream ? (
+                  <MediaVideo
+                    stream={media.localStream}
+                    muted
+                    mirrored={media.mirrorLocalVideo}
+                    className="w-full h-full"
+                  />
+                ) : (
+                  <AvatarStage
+                    name={currentDisplayName}
+                    photoURL={userProfile?.photoURL}
+                    compact
+                    speaking={media.localAudioLevel > 18}
+                  />
+                )}
+                <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between">
+                  <span className="px-1.5 py-0.5 rounded bg-black/60 text-[10px] font-semibold truncate">
+                    You
+                  </span>
+                  {media.microphoneEnabled ? (
+                    <Mic className="w-3.5 h-3.5 text-emerald-400 drop-shadow" />
+                  ) : (
+                    <MicOff className="w-3.5 h-3.5 text-rose-400 drop-shadow" />
+                  )}
+                </div>
+              </div>
+            ) : null}
+
+            {/* Grouped Floating Reactions (never block whiteboard) */}
+            <div className="pointer-events-none absolute bottom-20 right-4 flex flex-col items-end gap-2 z-20">
+              {floatingReactions.map((r) => (
+                <div
+                  key={r.id}
+                  className="animate-float-reaction flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/68 backdrop-blur-md border border-white/15 shadow-xl"
+                >
+                  <span className="text-xl leading-none">{r.emoji}</span>
+                  <span className="text-[11px] font-semibold text-white max-w-[100px] truncate">
+                    {r.userName}
+                  </span>
+                  {r.count && r.count > 1 ? (
+                    <span className="px-1.5 py-0.5 rounded-full bg-blue-500/80 text-white text-[10px] font-bold tabular-nums">
+                      ×{r.count}
+                    </span>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+
+            {/* Live Captions Overlay */}
+            {media.captionsEnabled && media.captionsText ? (
+              <div className="pointer-events-none absolute bottom-16 left-1/2 -translate-x-1/2 max-w-[90%] px-4 py-2 rounded-2xl bg-black/75 backdrop-blur-md text-center text-xs sm:text-sm text-white font-medium shadow-xl z-20">
+                {media.captionsText}
+              </div>
+            ) : null}
+
+            {/* Media Error Banner */}
+            {media.mediaError ? (
+              <div className="absolute top-14 left-3 right-3 sm:left-auto sm:max-w-sm z-30 p-3 rounded-2xl bg-rose-950/92 border border-rose-500/45 backdrop-blur-md flex items-start gap-2.5 shadow-2xl">
+                <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs text-rose-100 leading-snug">{media.mediaError}</p>
+                  <div className="mt-2 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={media.retryMedia}
+                      className="px-2.5 py-1 rounded-lg bg-rose-500 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                    >
+                      <RefreshCw className="w-3 h-3" /> Retry
+                    </button>
+                    <button
+                      type="button"
+                      onClick={media.clearMediaError}
+                      className="px-2 py-1 text-[11px] text-rose-200 font-medium"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            {/* Toast Notification Banner */}
+            {toast ? (
+              <div
+                className={`absolute top-14 left-1/2 -translate-x-1/2 z-40 max-w-[92%] px-3.5 py-2 rounded-2xl border backdrop-blur-md text-xs font-semibold flex items-center gap-2 shadow-2xl ${
+                  toast.tone === 'success'
+                    ? 'bg-emerald-950/92 border-emerald-400/40 text-emerald-100'
+                    : toast.tone === 'warn'
+                    ? 'bg-amber-950/92 border-amber-400/40 text-amber-100'
+                    : toast.tone === 'error'
+                    ? 'bg-rose-950/92 border-rose-400/40 text-rose-100'
+                    : 'bg-[#0f172a]/92 border-white/15 text-slate-100'
+                }`}
+              >
+                {toast.tone === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-300" />
+                ) : toast.tone === 'warn' || toast.tone === 'error' ? (
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                ) : null}
+                <span>{toast.text}</span>
+              </div>
+            ) : null}
+
+            {/* AUTO POP-UP LIVE POLL OVERLAY FOR STUDENTS (with countdown timer!) */}
+            {!isTeacher && (() => {
+              const sortedPolls = [...polls].sort((a, b) =>
+                String(b.endedAt || b.createdAt || '').localeCompare(String(a.endedAt || a.createdAt || ''))
+              );
+              const popupPoll = sortedPolls.find((p) => {
+                const key = `${p.id}_${p.status}`;
+                if (dismissedPollKeys[key]) return false;
+                if (p.status === 'active') return true;
+                if (p.status === 'ended' && p.correctOptionId) return true;
+                return false;
+              });
+              if (!popupPoll) return null;
+
+              const responses = popupPoll.responses || {};
+              const myVote = responses[currentUid];
+              const totalVotes = Object.keys(responses).length;
+              const isRevealed = popupPoll.status === 'ended' && Boolean(popupPoll.correctOptionId);
+              const gotItRight = isRevealed && myVote && myVote === popupPoll.correctOptionId;
+              const gotItWrong = isRevealed && myVote && myVote !== popupPoll.correctOptionId;
+              const dismissKey = `${popupPoll.id}_${popupPoll.status}`;
+              const remainingSec = popupPoll.expiresAt
+                ? Math.max(0, Math.ceil((new Date(popupPoll.expiresAt).getTime() - nowTick) / 1000))
+                : null;
+              const isExpired = popupPoll.status === 'active' && remainingSec === 0;
+
+              return (
+                <div
+                  data-no-autohide
+                  className={`absolute z-40 rounded-2xl border backdrop-blur-xl shadow-2xl overflow-y-auto ${
+                    isRevealed
+                      ? gotItRight
+                        ? 'bg-[#071f17]/95 border-emerald-400/50'
+                        : gotItWrong
+                        ? 'bg-[#21090e]/95 border-rose-400/50'
+                        : 'bg-[#0c1526]/95 border-emerald-400/35'
+                      : 'bg-[#0c1526]/95 border-blue-400/45'
+                  } ${
+                    isSideDrawerLayout
+                      ? 'bottom-16 left-3 w-[290px] max-w-[46vw] max-h-[76%] p-3'
+                      : 'bottom-16 left-3 right-3 mx-auto max-w-sm max-h-[68%] p-3.5'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2 mb-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wide shrink-0 ${
+                          popupPoll.status === 'active' && !isExpired
+                            ? 'bg-blue-500/25 text-blue-200 border border-blue-400/40 animate-pulse'
+                            : isExpired
+                            ? 'bg-amber-500/25 text-amber-200 border border-amber-400/40'
+                            : gotItRight
+                            ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40'
+                            : gotItWrong
+                            ? 'bg-rose-500/25 text-rose-200 border border-rose-400/40'
+                            : 'bg-emerald-500/20 text-emerald-200'
+                        }`}
+                      >
+                        {popupPoll.status === 'active'
+                          ? isExpired
+                            ? 'Time Up'
+                            : 'Live Poll'
+                          : gotItRight
+                          ? 'Correct!'
+                          : gotItWrong
+                          ? 'Wrong Answer'
+                          : 'Result'}
+                      </span>
+                      {popupPoll.status === 'active' && remainingSec !== null ? (
+                        <span
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
+                            remainingSec <= 5
+                              ? 'bg-rose-500/25 text-rose-200'
+                              : 'bg-white/10 text-slate-200'
+                          }`}
+                        >
+                          <Clock className="w-2.5 h-2.5" />
+                          {remainingSec}s
+                        </span>
+                      ) : null}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setDismissedPollKeys((prev) => ({ ...prev, [dismissKey]: true }))}
+                      aria-label="Close poll popup"
+                      className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <p className="text-xs sm:text-sm font-bold text-white leading-snug mb-2.5">
+                    {popupPoll.question}
+                  </p>
+
+                  <div className="space-y-1.5">
+                    {popupPoll.options.map((opt) => {
+                      const count = Object.values(responses).filter((v) => v === opt.id).length;
+                      const pct = totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0;
+                      const selected = myVote === opt.id;
+                      const isCorrectOpt = Boolean(popupPoll.correctOptionId && popupPoll.correctOptionId === opt.id);
+                      const showGreen = isRevealed && isCorrectOpt;
+                      const showRed = isRevealed && selected && !isCorrectOpt;
+
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={popupPoll.status === 'ended' || isExpired}
+                          onClick={() => handleVotePoll(popupPoll, opt.id)}
+                          className={`relative w-full overflow-hidden text-left px-3 py-2 rounded-xl border text-xs font-semibold transition-all disabled:opacity-70 ${
+                            showGreen
+                              ? 'bg-gradient-to-r from-emerald-500 to-green-600 border-emerald-300 text-white shadow-lg shadow-emerald-950/60'
+                              : showRed
+                              ? 'bg-gradient-to-r from-rose-500 to-red-600 border-rose-300 text-white shadow-lg shadow-rose-950/60'
+                              : selected
+                              ? 'bg-blue-600/30 border-blue-400/75 text-white'
+                              : 'bg-white/[0.06] border-white/15 text-slate-100 hover:bg-white/[0.14]'
+                          }`}
+                        >
+                          {isRevealed && !showGreen && !showRed ? (
+                            <div
+                              className="absolute inset-y-0 left-0 bg-white/10 transition-all duration-300"
+                              style={{ width: `${pct}%` }}
+                            />
+                          ) : null}
+                          <div className="relative flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              {showGreen ? (
+                                <CheckCircle2 className="w-4 h-4 shrink-0 text-white" />
+                              ) : showRed ? (
+                                <XCircle className="w-4 h-4 shrink-0 text-white" />
+                              ) : null}
+                              <span className="truncate">{opt.text}</span>
+                            </span>
+                            {isRevealed ? (
+                              <span className="tabular-nums text-[10px] opacity-90 shrink-0">{pct}%</span>
+                            ) : selected ? (
+                              <span className="text-[10px] text-blue-200 font-bold shrink-0">Picked</span>
+                            ) : null}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {popupPoll.status === 'active' ? (
+                    <p className="mt-2 text-[11px] text-slate-300">
+                      {isExpired
+                        ? 'Time is up — waiting for teacher to reveal result.'
+                        : myVote
+                        ? 'Submitted! Waiting for teacher to reveal result...'
+                        : 'Tap an option to submit your answer.'}
+                    </p>
+                  ) : (
+                    <div className="mt-2.5 flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-300">
+                        {totalVotes} vote{totalVotes === 1 ? '' : 's'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setDismissedPollKeys((prev) => ({ ...prev, [dismissKey]: true }))}
+                        className="px-3 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-bold text-white"
+                      >
+                        Got it
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+          </div>
+
+          {/* Horizontal Remote Participant Tiles Strip (floating bottom strip when peers exist) */}
+          {media.remotePeers.length > 0 && chromeVisible ? (
+            <div
+              data-no-autohide
+              className="fixed bottom-16 left-3 right-3 z-20 flex items-center gap-2 overflow-x-auto scrollbar-none snap-x pointer-events-auto"
+              style={{ touchAction: 'pan-x' }}
+            >
+              {media.remotePeers.map((peer) => (
+                <div
+                  key={peer.userId}
+                  className="snap-start shrink-0 relative w-24 h-16 sm:w-32 sm:h-20 rounded-xl overflow-hidden bg-[#0d1424]/90 border border-white/15 shadow-lg"
+                >
+                  {peer.stream && peer.hasVideo ? (
+                    <MediaVideo
+                      stream={peer.stream}
+                      audioOutputDevice={media.audioOutputDevice}
+                      className="w-full h-full"
+                    />
+                  ) : (
+                    <AvatarStage name={peer.userName} compact />
+                  )}
+                  <div className="absolute bottom-1 left-1.5 right-1.5 flex items-center justify-between gap-1">
+                    <span className="px-1.5 py-0.5 rounded bg-black/60 text-[9px] font-semibold truncate">
+                      {peer.userName}
+                    </span>
+                    {peer.isMuted ? (
+                      <MicOff className="w-3 h-3 text-rose-400 shrink-0" />
+                    ) : (
+                      <Mic className="w-3 h-3 text-emerald-400 shrink-0" />
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </main>
+
+        {/* FLOATING RIGHT-SIDE GLASSMORPHIC DRAWER (OVERLAY — NEVER shrinks Whiteboard!) */}
+        {activeDrawer && isSideDrawerLayout && !(activeDrawer === 'chat' && chatMinimized) ? (
+          <aside
+            data-no-autohide
+            className="absolute top-12 right-2.5 bottom-14 w-[310px] sm:w-[340px] max-w-[46vw] rounded-2xl bg-[#0a1120]/88 backdrop-blur-2xl border border-white/12 shadow-2xl z-30 flex flex-col overflow-hidden"
+          >
+            <div className="px-3.5 py-2 border-b border-white/[0.08] flex items-center justify-between shrink-0 gap-2">
+              <h2 className="text-xs sm:text-sm font-bold text-white truncate">{drawerTitle[activeDrawer]}</h2>
+              <div className="flex items-center gap-1 shrink-0">
+                {activeDrawer === 'chat' ? (
+                  <button
+                    type="button"
+                    onClick={() => setChatMinimized(true)}
+                    aria-label="Minimize chat"
+                    title="Minimize chat"
+                    className="w-7 h-7 rounded-full bg-white/[0.08] hover:bg-white/[0.16] flex items-center justify-center"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChatMinimized(false);
+                    setActiveDrawer(null);
+                  }}
+                  aria-label="Close panel"
+                  className="w-7 h-7 rounded-full bg-white/[0.08] hover:bg-white/[0.16] flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{renderDrawerBody()}</div>
+          </aside>
+        ) : null}
+
+        {/* MINIMIZED CHAT FLOATING PILL (Keeps whiteboard 100% fullscreen) */}
+        {activeDrawer === 'chat' && chatMinimized ? (
+          <button
+            type="button"
+            data-no-autohide
+            onClick={() => setChatMinimized(false)}
+            className={`fixed right-3 z-30 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#0b1325]/90 backdrop-blur-xl border border-blue-400/40 shadow-2xl text-xs font-bold text-white transition-all ${
+              chromeVisible ? 'bottom-16' : 'bottom-4'
+            }`}
+          >
+            <MessageSquare className="w-3.5 h-3.5 text-blue-300" />
+            <span>Chat</span>
+            {unreadChatCount > 0 ? (
+              <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center">
+                {unreadChatCount > 99 ? '99+' : unreadChatCount}
+              </span>
+            ) : null}
+          </button>
+        ) : null}
+      </div>
+
+      {/* PORTRAIT MOBILE BOTTOM SHEET DRAWER */}
+      {activeDrawer && !isSideDrawerLayout && !(activeDrawer === 'chat' && chatMinimized) ? (
+        <div className="fixed inset-0 z-[65] flex items-end" data-no-autohide>
+          <div
+            className="absolute inset-0 bg-black/55 backdrop-blur-[2px]"
+            onClick={() => {
+              setChatMinimized(false);
+              setActiveDrawer(null);
+            }}
+          />
+          <div
+            className="relative w-full bg-[#0a1120]/95 backdrop-blur-2xl border-t border-white/12 rounded-t-[26px] flex flex-col shadow-2xl overflow-hidden transition-[height] duration-150"
+            style={{ height: mobileSheetMaxH }}
+          >
+            <div className="px-4 pt-2.5 pb-2.5 border-b border-white/[0.08] flex items-center justify-between shrink-0 gap-2">
+              <h2 className="text-sm font-bold text-white">{drawerTitle[activeDrawer]}</h2>
+              <div className="flex items-center gap-1.5">
+                {activeDrawer === 'chat' ? (
+                  <button
+                    type="button"
+                    onClick={() => setChatMinimized(true)}
+                    aria-label="Minimize chat"
+                    className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center"
+                  >
+                    <Minus className="w-4 h-4" />
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChatMinimized(false);
+                    setActiveDrawer(null);
+                  }}
+                  aria-label="Close panel"
+                  className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{renderDrawerBody()}</div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* BOTTOM-EDGE INVISIBLE SWIPE-UP ZONE (Always active even when dock auto-hides) */}
+      <div
+        onPointerDown={handleBarPointerDown}
+        onPointerMove={handleBarPointerMove}
+        onPointerUp={handleBarPointerUp}
+        onPointerCancel={handleBarPointerUp}
+        className="fixed bottom-0 inset-x-0 h-5 z-20"
+        style={{ touchAction: 'none' }}
+      />
+
+      {/* Hidden teacher file/image uploader shared by Teach menu & Resources drawer */}
+      {isTeacher ? (
+        <input
+          ref={liveFileInputRef}
+          type="file"
+          accept="image/*,.pdf,.doc,.docx,.ppt,.pptx,.txt,.csv"
+          className="hidden"
+          onChange={handleUploadLiveResource}
+        />
+      ) : null}
+
+      {/* GROUPED POPOVER MENUS ABOVE BOTTOM DOCK */}
+      {dockGroupOpen ? (
+        <div
+          data-no-autohide
+          className="fixed inset-0 z-[55]"
+          onClick={() => setDockGroupOpen(null)}
+        >
+          <div
+            className="fixed bottom-16 left-1/2 -translate-x-1/2 w-[310px] max-w-[92vw] rounded-3xl bg-[#0b1325]/96 backdrop-blur-2xl border border-white/15 shadow-2xl p-3 space-y-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-1">
+              <span className="text-xs font-bold uppercase tracking-wider text-blue-300">
+                {dockGroupOpen === 'teach' ? 'Teach & Share' : 'Classroom'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setDockGroupOpen(null)}
+                className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {dockGroupOpen === 'teach' && isTeacher ? (
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleSwitchTeachingMode('camera');
+                    setDockGroupOpen(null);
+                  }}
+                  className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-[11px] font-semibold ${
+                    teachingMode === 'camera'
+                      ? 'bg-blue-600/35 border-blue-400 text-white'
+                      : 'bg-white/[0.06] border-white/10 text-slate-100 hover:bg-white/[0.12]'
+                  }`}
+                >
+                  <Video className="w-4 h-4" />
+                  <span>Camera</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleSwitchTeachingMode('whiteboard');
+                    setDockGroupOpen(null);
+                  }}
+                  className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-[11px] font-semibold ${
+                    teachingMode === 'whiteboard'
+                      ? 'bg-blue-600/35 border-blue-400 text-white'
+                      : 'bg-white/[0.06] border-white/10 text-slate-100 hover:bg-white/[0.12]'
+                  }`}
+                >
+                  <PenTool className="w-4 h-4" />
+                  <span>Board</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleSwitchTeachingMode('screen');
+                    setDockGroupOpen(null);
+                  }}
+                  className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-[11px] font-semibold ${
+                    teachingMode === 'screen'
+                      ? 'bg-blue-600/35 border-blue-400 text-white'
+                      : 'bg-white/[0.06] border-white/10 text-slate-100 hover:bg-white/[0.12]'
+                  }`}
+                >
+                  <Monitor className="w-4 h-4" />
+                  <span>Screen</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDockGroupOpen(null);
+                    liveFileInputRef.current?.click();
+                  }}
+                  className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-100"
+                >
+                  <ImagePlus className="w-4 h-4 text-sky-300" />
+                  <span>Add File</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleToggleRecording();
+                    setDockGroupOpen(null);
+                  }}
+                  className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-[11px] font-semibold ${
+                    recordingStatus === 'RECORDING'
+                      ? 'bg-rose-600/35 border-rose-400 text-rose-100'
+                      : 'bg-white/[0.06] border-white/10 text-slate-100 hover:bg-white/[0.12]'
+                  }`}
+                >
+                  {recordingStatus === 'RECORDING' ? (
+                    <Square className="w-4 h-4 fill-current" />
+                  ) : (
+                    <Circle className="w-4 h-4 text-rose-400 fill-rose-400" />
+                  )}
+                  <span>{recordingStatus === 'RECORDING' ? 'Stop Rec' : 'Record'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleTogglePauseClass();
+                    setDockGroupOpen(null);
+                  }}
+                  className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-[11px] font-semibold ${
+                    classroomData.isPaused
+                      ? 'bg-amber-500/30 border-amber-400 text-amber-100'
+                      : 'bg-white/[0.06] border-white/10 text-slate-100 hover:bg-white/[0.12]'
+                  }`}
+                >
+                  {classroomData.isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                  <span>{classroomData.isPaused ? 'Resume' : 'Pause'}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveDrawer('polls');
+                    setDockGroupOpen(null);
+                  }}
+                  className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-100"
+                >
+                  <BarChart2 className="w-4 h-4 text-indigo-300" />
+                  <span>Polls</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveDrawer('qa');
+                    setDockGroupOpen(null);
+                  }}
+                  className="relative flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-100"
+                >
+                  <HelpCircle className="w-4 h-4 text-amber-300" />
+                  <span>Q&amp;A</span>
+                  {isTeacher && pendingQuestions.length > 0 ? (
+                    <span className="absolute top-1 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold flex items-center justify-center">
+                      {pendingQuestions.length}
+                    </span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveDrawer('participants');
+                    setDockGroupOpen(null);
+                  }}
+                  className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-100"
+                >
+                  <Users className="w-4 h-4 text-emerald-300" />
+                  <span>People ({participantCount})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveDrawer('resources');
+                    setDockGroupOpen(null);
+                  }}
+                  className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-100"
+                >
+                  <FolderDown className="w-4 h-4 text-sky-300" />
+                  <span>Files ({resources.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveDrawer('materials');
+                    setDockGroupOpen(null);
+                  }}
+                  className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-100"
+                >
+                  <BookOpen className="w-4 h-4 text-purple-300" />
+                  <span>Notes</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleCopyClassInvite();
+                    setDockGroupOpen(null);
+                  }}
+                  className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-100"
+                >
+                  <Copy className="w-4 h-4 text-slate-300" />
+                  <span>Invite</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {/* FLOATING AUTO-HIDING BOTTOM CONTROL DOCK */}
+      <footer
+        data-no-autohide
+        onPointerDown={handleBarPointerDown}
+        onPointerMove={handleBarPointerMove}
+        onPointerUp={handleBarPointerUp}
+        onPointerCancel={handleBarPointerUp}
+        className={`fixed bottom-0 inset-x-0 pb-safe px-2.5 py-2 z-30 flex items-center justify-center pointer-events-none transition-all duration-200 ${
+          chromeVisible ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0'
+        }`}
+        style={{ touchAction: 'none' }}
+      >
+        <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 rounded-full bg-[#0b1325]/92 backdrop-blur-2xl border border-white/15 shadow-2xl">
+          {/* Mic */}
+          <button
+            type="button"
+            onClick={media.toggleMicrophone}
+            aria-label={media.microphoneEnabled ? 'Mute microphone' : 'Unmute microphone'}
+            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition-all active:scale-95 ${
+              media.microphoneEnabled
+                ? 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+                : 'bg-rose-600 hover:bg-rose-500 text-white'
+            }`}
+          >
+            {media.microphoneEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+          </button>
+
+          {/* Camera */}
+          <button
+            type="button"
+            onClick={media.toggleCamera}
+            aria-label={media.cameraEnabled ? 'Turn off camera' : 'Turn on camera'}
+            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition-all active:scale-95 ${
+              media.cameraEnabled
+                ? 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+                : 'bg-rose-600 hover:bg-rose-500 text-white'
+            }`}
+          >
+            {media.cameraEnabled ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
+          </button>
+
+          {/* Grouped TEACH button (Teacher only: Cam / Board / Screen / Add File / Record / Pause) */}
+          {isTeacher ? (
+            <button
+              type="button"
+              onClick={() => setDockGroupOpen((g) => (g === 'teach' ? null : 'teach'))}
+              aria-label="Teaching tools"
+              title="Teach & Share"
+              className={`h-9 sm:h-10 px-3 rounded-full flex items-center gap-1.5 text-xs font-bold transition-all active:scale-95 ${
+                dockGroupOpen === 'teach' || recordingStatus === 'RECORDING'
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+              }`}
+            >
+              {recordingStatus === 'RECORDING' ? (
+                <span className="w-2 h-2 rounded-full bg-rose-400 animate-pulse" />
+              ) : (
+                <PenTool className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">Teach</span>
+            </button>
+          ) : null}
+
+          <div className="w-px h-5 bg-white/15 mx-0.5" />
+
+          {/* Grouped CLASSROOM button (Polls, Q&A, People, Files, Notes, Invite!) */}
+          <button
+            type="button"
+            onClick={() => setDockGroupOpen((g) => (g === 'classroom' ? null : 'classroom'))}
+            aria-label="Classroom tools"
+            title="Classroom features"
+            className={`relative h-9 sm:h-10 px-3 rounded-full flex items-center gap-1.5 text-xs font-bold transition-all active:scale-95 ${
+              dockGroupOpen === 'classroom'
+                ? 'bg-blue-600 text-white'
+                : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+            }`}
+          >
+            <LayoutGrid className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Classroom</span>
+            {isTeacher && pendingQuestions.length > 0 ? (
+              <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-[#0b1325]" />
+            ) : null}
+          </button>
+
+          {/* Chat Shortcut */}
+          <button
+            type="button"
+            onClick={() => {
+              setDockGroupOpen(null);
+              if (activeDrawer === 'chat' && !chatMinimized) {
+                setActiveDrawer(null);
+              } else {
+                setChatMinimized(false);
+                setActiveDrawer('chat');
+              }
+            }}
+            aria-label="Open chat"
+            title="Chat"
+            className={`relative w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition-all active:scale-95 ${
+              activeDrawer === 'chat' && !chatMinimized
+                ? 'bg-blue-600 text-white'
+                : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+            }`}
+          >
+            <MessageSquare className="w-4 h-4" />
+            {unreadChatCount > 0 ? (
+              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold flex items-center justify-center">
+                {unreadChatCount > 99 ? '99+' : unreadChatCount}
+              </span>
+            ) : null}
+          </button>
+
+          {/* Reactions */}
+          <button
+            type="button"
+            onClick={() => {
+              setDockGroupOpen(null);
+              setIsReactionsOpen(true);
+            }}
+            aria-label="Send reaction"
+            title="React"
+            className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/[0.12] hover:bg-white/[0.2] text-white flex items-center justify-center transition-all active:scale-95"
+          >
+            <SmilePlus className="w-4 h-4" />
+          </button>
+
+          {/* Raise Hand (students) */}
+          {!isTeacher ? (
+            <button
+              type="button"
+              onClick={handleToggleHand}
+              aria-label={isHandRaised ? 'Lower hand' : 'Raise hand'}
+              title={isHandRaised ? 'Lower hand' : 'Raise hand'}
+              className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition-all active:scale-95 ${
+                isHandRaised
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+              }`}
+            >
+              <Hand className="w-4 h-4" />
+            </button>
+          ) : null}
+
+          {/* More Controls (Swipe-up sheet) */}
+          <button
+            type="button"
+            onClick={() => {
+              setDockGroupOpen(null);
+              setIsControlSheetOpen(true);
+            }}
+            aria-label="More classroom controls"
+            title="Settings & More"
+            className="relative w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/[0.14] hover:bg-white/[0.22] text-white flex items-center justify-center transition-all active:scale-95"
+          >
+            <MoreHorizontal className="w-4 h-4" />
+          </button>
+        </div>
+      </footer>
+
+      {/* SWIPE-UP EXPANDED CONTROL SHEET */}
+      <LiveControlSheet
+        isOpen={isControlSheetOpen}
+        onClose={() => setIsControlSheetOpen(false)}
+        isTeacher={isTeacher}
+        microphoneEnabled={media.microphoneEnabled}
+        cameraEnabled={media.cameraEnabled}
+        cameraFacingMode={media.cameraFacingMode}
+        canSwitchCamera={media.canSwitchCamera}
+        isSwitchingCamera={media.isSwitchingCamera}
+        screenShareEnabled={media.screenShareEnabled}
+        hasRemoteScreenShare={Boolean(remoteScreenPeer)}
+        viewingSharedScreen={viewingSharedScreen}
+        videoQuality={media.videoQuality}
+        connectionState={media.connectionState}
+        isHandRaised={isHandRaised}
+        unreadChatCount={unreadChatCount}
+        pendingQuestionsCount={pendingQuestions.length}
+        participantCount={participantCount}
+        captionsEnabled={media.captionsEnabled}
+        isFullscreen={isFullscreen}
+        isRecording={recordingStatus === 'RECORDING'}
+        onToggleMic={media.toggleMicrophone}
+        onToggleCamera={media.toggleCamera}
+        onSwitchCamera={media.switchCamera}
+        onOpenAudioOutput={() => setIsSettingsOpen(true)}
+        onCycleVideoQuality={handleCycleVideoQuality}
+        onToggleHand={handleToggleHand}
+        onOpenReactions={() => setIsReactionsOpen(true)}
+        onOpenChat={() => {
+          setChatMinimized(false);
+          setActiveDrawer('chat');
+        }}
+        onOpenParticipants={() => setActiveDrawer('participants')}
+        onOpenQA={() => setActiveDrawer('qa')}
+        onOpenPolls={() => setActiveDrawer('polls')}
+        onToggleScreenShare={media.toggleScreenShare}
+        onToggleViewSharedScreen={() => setViewingSharedScreen((v) => !v)}
+        onOpenResources={() => setActiveDrawer('resources')}
+        onOpenMaterials={() => setActiveDrawer('materials')}
+        onToggleCaptions={media.toggleCaptions}
+        onOpenSettings={() => setIsSettingsOpen(true)}
+        onOpenConnectionInfo={() => setIsConnectionInfoOpen(true)}
+        onToggleFullscreen={handleToggleFullscreen}
+        onToggleRecording={isTeacher ? handleToggleRecording : undefined}
+        onLeaveClass={handleLeaveClass}
+        onEndClass={isTeacher ? () => setIsEndConfirmOpen(true) : undefined}
+        isPaused={Boolean(classroomData.isPaused)}
+        entryLocked={Boolean(classroomData.entryLocked)}
+        reactionsEnabled={classroomData.reactionsEnabled !== false}
+        questionsEnabled={classroomData.questionsEnabled !== false}
+        onTogglePauseClass={isTeacher ? handleTogglePauseClass : undefined}
+        onToggleEntryLock={isTeacher ? handleToggleEntryLock : undefined}
+        onToggleReactionsEnabled={isTeacher ? handleToggleReactionsEnabled : undefined}
+        onToggleQuestionsEnabled={isTeacher ? handleToggleQuestionsEnabled : undefined}
+      />
+
+      {/* REACTIONS PICKER SHEET (with Teacher Understanding Feedback Summary) */}
+      {isReactionsOpen ? (
+        <div className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center p-4" data-no-autohide>
+          <div className="absolute inset-0 bg-black/55" onClick={() => setIsReactionsOpen(false)} />
+          <div className="relative w-full max-w-sm rounded-3xl bg-[#0e1627]/95 backdrop-blur-2xl border border-white/12 p-5 shadow-2xl space-y-3.5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <SmilePlus className="w-4 h-4 text-blue-300" />
+                {isTeacher ? 'Reactions & Feedback' : 'Send Reaction'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsReactionsOpen(false)}
+                className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {isTeacher ? (
+              <div className="p-3 rounded-2xl bg-white/[0.05] border border-white/10 space-y-2.5">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                  Understanding Feedback
+                </p>
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="p-2 rounded-xl bg-emerald-500/15 border border-emerald-400/25">
+                    <div className="text-lg font-bold text-emerald-200 tabular-nums">
+                      {reactionCountsSession['💡'] || 0}
+                    </div>
+                    <div className="text-[10px] text-emerald-100/80">💡 Understood</div>
+                  </div>
+                  <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-400/25">
+                    <div className="text-lg font-bold text-amber-200 tabular-nums">
+                      {reactionCountsSession['❓'] || 0}
+                    </div>
+                    <div className="text-[10px] text-amber-100/80">❓ Confused</div>
+                  </div>
+                  <div className="p-2 rounded-xl bg-blue-500/15 border border-blue-400/25">
+                    <div className="text-lg font-bold text-blue-200 tabular-nums">
+                      {reactionCountsSession['👍'] || 0}
+                    </div>
+                    <div className="text-[10px] text-blue-100/80">👍 Like</div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={handleToggleReactionsEnabled}
+                    className={`flex-1 h-8 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 ${
+                      classroomData.reactionsEnabled === false
+                        ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                        : 'bg-white/[0.06] border-white/10 text-slate-200'
+                    }`}
+                  >
+                    {classroomData.reactionsEnabled === false ? (
+                      <>
+                        <Play className="w-3 h-3" /> Enable Reactions
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="w-3 h-3" /> Pause Reactions
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearReactions}
+                    className="h-8 px-3 rounded-xl bg-rose-500/20 border border-rose-400/35 text-rose-200 text-[11px] font-semibold"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+            ) : classroomData.reactionsEnabled === false ? (
+              <p className="text-xs text-amber-200 bg-amber-500/15 border border-amber-400/30 rounded-xl px-3 py-2">
+                Reactions are temporarily paused by your teacher.
+              </p>
+            ) : null}
+
+            <div className="grid grid-cols-4 gap-2">
+              {REACTION_OPTIONS.map((r) => (
+                <button
+                  key={r.label}
+                  type="button"
+                  disabled={!isTeacher && classroomData.reactionsEnabled === false}
+                  onClick={() => handleSendReaction(r.emoji, r.label)}
+                  className="min-h-[68px] rounded-2xl bg-white/[0.06] hover:bg-white/[0.14] disabled:opacity-40 border border-white/[0.08] flex flex-col items-center justify-center gap-1 transition-transform active:scale-95"
+                >
+                  <span className="text-2xl leading-none">{r.emoji}</span>
+                  <span className="text-[10px] font-medium text-slate-200">{r.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* SETTINGS & AUDIO OUTPUT SHEET */}
+      {isSettingsOpen ? (
+        <div className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center p-4">
+          <div className="absolute inset-0 bg-black/55" onClick={() => setIsSettingsOpen(false)} />
+          <div className="relative w-full max-w-md max-h-[82dvh] overflow-y-auto rounded-3xl bg-[#0e1627] border border-white/10 p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-white">Audio & Video Settings</h3>
+              <button
+                type="button"
+                onClick={() => setIsSettingsOpen(false)}
+                className="w-9 h-9 rounded-full bg-white/10 flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Microphone selection */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                <Mic className="w-3.5 h-3.5" /> Microphone
+              </label>
+              <select
+                value={media.selectedAudioInputId}
+                onChange={(e) => media.setAudioInput(e.target.value)}
+                className="w-full h-11 px-3 rounded-xl bg-black/40 border border-white/15 text-sm text-white"
+              >
+                {media.devices.audioInputs.length === 0 ? (
+                  <option value="">Default microphone</option>
+                ) : (
+                  media.devices.audioInputs.map((d, i) => (
+                    <option key={d.deviceId || i} value={d.deviceId}>
+                      {d.label || `Microphone ${i + 1}`}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            {/* Camera selection */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                <SwitchCamera className="w-3.5 h-3.5" /> Camera
+              </label>
+              <select
+                value={media.selectedVideoInputId}
+                onChange={(e) => media.setVideoInput(e.target.value)}
+                className="w-full h-11 px-3 rounded-xl bg-black/40 border border-white/15 text-sm text-white"
+              >
+                {media.devices.videoInputs.length === 0 ? (
+                  <option value="">Default camera</option>
+                ) : (
+                  media.devices.videoInputs.map((d, i) => (
+                    <option key={d.deviceId || i} value={d.deviceId}>
+                      {d.label || `Camera ${i + 1}`}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            {/* Audio Output (setSinkId where supported) */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                <Volume2 className="w-3.5 h-3.5" /> Audio Output (Speaker)
+              </label>
+              {media.devices.supportsAudioOutputSelection ? (
+                <select
+                  value={media.audioOutputDevice}
+                  onChange={(e) => media.setAudioOutput(e.target.value)}
+                  className="w-full h-11 px-3 rounded-xl bg-black/40 border border-white/15 text-sm text-white"
+                >
+                  {media.devices.audioOutputs.map((d, i) => (
+                    <option key={d.deviceId || i} value={d.deviceId}>
+                      {d.label || `Speaker ${i + 1}`}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <p className="text-xs text-slate-400 bg-white/[0.05] rounded-xl p-3 border border-white/[0.08]">
+                  Speaker selection is controlled by your device settings on this browser.
+                </p>
+              )}
+              <button
+                type="button"
+                onClick={() => playSpeakerTestTone(media.audioOutputDevice)}
+                className="h-10 px-3.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-1.5"
+              >
+                <Volume2 className="w-3.5 h-3.5" /> Test Speaker
+              </button>
+            </div>
+
+            {/* Video quality */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                <SlidersHorizontal className="w-3.5 h-3.5" /> Video Quality
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                {QUALITY_ORDER.map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    onClick={() => media.setVideoQualityPreset(q)}
+                    className={`h-10 rounded-xl border text-xs font-semibold ${
+                      media.videoQuality === q
+                        ? 'bg-blue-600/30 border-blue-400/60 text-white'
+                        : 'bg-white/[0.05] border-white/10 text-slate-300'
+                    }`}
+                  >
+                    {VIDEO_QUALITY_PRESETS[q].label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Toggles */}
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                onClick={media.toggleMirrorLocalVideo}
+                className="w-full h-11 px-3.5 rounded-xl bg-white/[0.05] border border-white/10 flex items-center justify-between text-sm text-white"
+              >
+                <span>Mirror my camera preview</span>
+                <span className={`text-xs font-bold ${media.mirrorLocalVideo ? 'text-emerald-300' : 'text-slate-400'}`}>
+                  {media.mirrorLocalVideo ? 'ON' : 'OFF'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={media.toggleCaptions}
+                className="w-full h-11 px-3.5 rounded-xl bg-white/[0.05] border border-white/10 flex items-center justify-between text-sm text-white"
+              >
+                <span className="flex items-center gap-2">
+                  <Captions className="w-4 h-4" /> Live Captions
+                </span>
+                <span className={`text-xs font-bold ${media.captionsEnabled ? 'text-emerald-300' : 'text-slate-400'}`}>
+                  {media.captionsSupported ? (media.captionsEnabled ? 'ON' : 'OFF') : 'N/A'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* CONNECTION INFO SHEET */}
+      {isConnectionInfoOpen ? (
+        <div className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center p-4">
+          <div className="absolute inset-0 bg-black/55" onClick={() => setIsConnectionInfoOpen(false)} />
+          <div className="relative w-full max-w-sm rounded-3xl bg-[#0e1627] border border-white/10 p-5 shadow-2xl space-y-3.5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-white">Connection Information</h3>
+              <button
+                type="button"
+                onClick={() => setIsConnectionInfoOpen(false)}
+                className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-2 text-xs">
+              <div className="flex justify-between py-2 border-b border-white/[0.07]">
+                <span className="text-slate-400">Status</span>
+                <span className="font-bold text-white">{media.connectionStats.state}</span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-white/[0.07]">
+                <span className="text-slate-400">Round-Trip Time</span>
+                <span className="font-semibold text-white tabular-nums">
+                  {media.connectionStats.rttMs !== null ? `${media.connectionStats.rttMs} ms` : 'Measuring / Local'}
+                </span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-white/[0.07]">
+                <span className="text-slate-400">Packet Loss</span>
+                <span className="font-semibold text-white tabular-nums">
+                  {media.connectionStats.packetLossPct !== null
+                    ? `${media.connectionStats.packetLossPct}%`
+                    : '0%'}
+                </span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-white/[0.07]">
+                <span className="text-slate-400">Bitrate</span>
+                <span className="font-semibold text-white tabular-nums">
+                  {media.connectionStats.bitrateKbps !== null
+                    ? `${media.connectionStats.bitrateKbps} kbps`
+                    : '—'}
+                </span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-white/[0.07]">
+                <span className="text-slate-400">Video Resolution</span>
+                <span className="font-semibold text-white tabular-nums">
+                  {media.connectionStats.resolution || '—'}
+                </span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-white/[0.07]">
+                <span className="text-slate-400">Connected Peers</span>
+                <span className="font-semibold text-white tabular-nums">
+                  {media.connectionStats.activePeers}
+                </span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-white/[0.07]">
+                <span className="text-slate-400">Room ID</span>
+                <span className="font-mono text-[11px] text-slate-200 truncate max-w-[160px]">
+                  {classroomData.mediaRoomId || classroomData.id}
+                </span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-white/[0.07]">
+                <span className="text-slate-400">Transport</span>
+                <span className="font-semibold text-emerald-300">
+                  {media.transportMode === 'livekit'
+                    ? 'LiveKit SFU (Built-in TURN)'
+                    : isTeacher
+                    ? relayPublishing
+                      ? 'WebRTC + Relay Mirror'
+                      : 'Direct WebRTC P2P'
+                    : relayActive
+                      ? 'EduNova Relay (NAT-Safe)'
+                      : 'Direct WebRTC P2P'}
+                </span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-white/[0.07]">
+                <span className="text-slate-400">NAT / Topology</span>
+                <span className="font-semibold text-slate-200">
+                  {media.transportMode === 'livekit'
+                    ? 'LiveKit Auto TURN • Simulcast SFU'
+                    : '6 STUN • Adaptive Star'}
+                </span>
+              </div>
+              <div className="flex justify-between py-2">
+                <span className="text-slate-400">Engine</span>
+                <span className="font-semibold text-blue-300">{media.connectionStats.engine}</span>
+              </div>
+            </div>
+            {!isTeacher && media.transportMode !== 'livekit' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setRelayForced((prev) => !prev);
+                  showToast(
+                    !relayForced
+                      ? 'Switched to NAT-Safe Relay Mode'
+                      : 'Switched back to Auto Direct WebRTC',
+                    'info'
+                  );
+                }}
+                className={`w-full py-2.5 rounded-xl text-xs font-bold border transition-colors ${
+                  relayForced
+                    ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                    : 'bg-white/[0.06] border-white/10 text-slate-200 hover:bg-white/[0.12]'
+                }`}
+              >
+                {relayForced ? 'Switch to Auto WebRTC' : 'Force Relay Mode (Weak Network)'}
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* END CLASS CONFIRMATION MODAL (Teacher Only) */}
+      {isEndConfirmOpen && isTeacher ? (
+        <div className="fixed inset-0 z-[85] flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-black/65" onClick={() => setIsEndConfirmOpen(false)} />
+          <div className="relative w-full max-w-sm rounded-3xl bg-[#0e1627] border border-white/10 p-6 text-center shadow-2xl">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-rose-500/20 border border-rose-400/35 text-rose-300 flex items-center justify-center mb-3.5">
+              <PhoneOff className="w-6 h-6" />
+            </div>
+            <h3 className="text-lg font-bold text-white">End Live Class?</h3>
+            <p className="mt-1.5 text-xs text-slate-300 leading-relaxed">
+              This will end the class for all students. If you only want to step out briefly, choose Leave Class instead.
+            </p>
+            <div className="mt-5 grid grid-cols-1 gap-2">
+              <button
+                type="button"
+                onClick={handleConfirmEndClass}
+                className="h-11 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white text-sm font-semibold"
+              >
+                End Class for Everyone
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsEndConfirmOpen(false);
+                  handleLeaveClass();
+                }}
+                className="h-11 rounded-2xl bg-white/10 hover:bg-white/15 text-white text-sm font-semibold"
+              >
+                Just Leave Class
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsEndConfirmOpen(false)}
+                className="h-10 rounded-2xl text-slate-400 hover:text-white text-xs font-semibold"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+};
