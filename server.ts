@@ -134,11 +134,65 @@ const teacherAssignmentService = registerTeacherAssignmentSystem({
   sessionTtlMs: SESSION_TTL_MS,
 });
 
-// Configured Access Codes (Kept purely on the backend)
-const ADMIN_ACCESS_CODES = [
-  (process.env.ADMIN_ACCESS_CODE || '').trim(),
-  '9928',
-].filter(Boolean);
+// Admin Credential Management:
+// 1. process.env.ADMIN_ACCESS_CODE always takes highest precedence when configured.
+// 2. Otherwise, if no admin credential hash has been claimed yet, allow one-time first-run
+//    setup via POST /api/auth/admin-setup (stored atomically as a salted scrypt hash).
+const ADMIN_CREDS_FILE = path.join(DATA_DIR, 'admin_credentials.json');
+const ADMIN_MIN_PASSWORD_LEN = 8;
+
+interface StoredAdminCredentials {
+  salt: string;
+  hash: string;
+  claimedAt: string;
+}
+
+function getEnvAdminCode(): string {
+  return (process.env.ADMIN_ACCESS_CODE || '').trim();
+}
+
+function loadClaimedAdminCredentials(): StoredAdminCredentials | null {
+  try {
+    if (!fs.existsSync(ADMIN_CREDS_FILE)) return null;
+    const parsed = JSON.parse(fs.readFileSync(ADMIN_CREDS_FILE, 'utf8'));
+    if (
+      parsed &&
+      typeof parsed.salt === 'string' &&
+      typeof parsed.hash === 'string' &&
+      parsed.salt.length > 0 &&
+      parsed.hash.length > 0
+    ) {
+      return parsed as StoredAdminCredentials;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getAdminAuthStatus(): { configured: boolean; needsSetup: boolean; source: 'env' | 'setup' | 'none' } {
+  if (getEnvAdminCode()) {
+    return { configured: true, needsSetup: false, source: 'env' };
+  }
+  if (loadClaimedAdminCredentials()) {
+    return { configured: true, needsSetup: false, source: 'setup' };
+  }
+  return { configured: false, needsSetup: true, source: 'none' };
+}
+
+function hashAdminSecret(secret: string, salt: string): string {
+  return crypto.scryptSync(secret, salt, 64).toString('hex');
+}
+
+function verifyClaimedAdminSecret(candidate: string, creds: StoredAdminCredentials): boolean {
+  try {
+    const derived = crypto.scryptSync(candidate, creds.salt, 64);
+    const stored = Buffer.from(creds.hash, 'hex');
+    return derived.length === stored.length && crypto.timingSafeEqual(derived, stored);
+  } catch {
+    return false;
+  }
+}
 
 function matchesAccessCode(candidate: string, allowedCodes: string[]): boolean {
   const candidateBuf = Buffer.from(candidate, 'utf8');
@@ -151,6 +205,111 @@ function matchesAccessCode(candidate: string, allowedCodes: string[]): boolean {
   }
   return matched;
 }
+
+function createAdminSessionResponse(res: Response, message: string) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  const sessionData: ServerSession = {
+    token,
+    role: 'admin',
+    displayName: 'EduNova Administrator',
+    email: 'admin@edunova.edu',
+    uid: 'edunova-admin-master',
+    createdAt: now,
+    expiresAt: now + SESSION_TTL_MS,
+  };
+  activeSessions.set(token, sessionData);
+
+  return res.json({
+    success: true,
+    token,
+    role: 'admin',
+    userProfile: {
+      id: sessionData.uid,
+      email: sessionData.email,
+      displayName: sessionData.displayName,
+      role: 'admin',
+      createdAt: new Date().toISOString(),
+      onboarded: true,
+    },
+    message,
+  });
+}
+
+// GET: Check whether Admin access is configured or ready for one-time first-run setup
+app.get('/api/auth/admin-status', (_req: Request, res: Response) => {
+  const status = getAdminAuthStatus();
+  return res.json({
+    ...status,
+    minPasswordLength: ADMIN_MIN_PASSWORD_LEN,
+  });
+});
+
+// POST: One-time first-run Admin password claim (locks permanently once claimed or when ADMIN_ACCESS_CODE is set)
+app.post('/api/auth/admin-setup', (req: Request, res: Response) => {
+  const clientIp = getClientIp(req);
+  const status = getAdminAuthStatus();
+
+  if (!status.needsSetup) {
+    return res.status(403).json({
+      success: false,
+      error:
+        status.source === 'env'
+          ? 'Admin access code is already configured on the server via ADMIN_ACCESS_CODE.'
+          : 'Admin password has already been claimed. Please sign in with your admin password.',
+    });
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const password = typeof body.password === 'string' ? body.password.trim() : '';
+  const confirmPassword = typeof body.confirmPassword === 'string' ? body.confirmPassword.trim() : '';
+
+  if (password.length < ADMIN_MIN_PASSWORD_LEN) {
+    return res.status(400).json({
+      success: false,
+      error: `Admin password must be at least ${ADMIN_MIN_PASSWORD_LEN} characters long.`,
+    });
+  }
+
+  if (password !== confirmPassword) {
+    return res.status(400).json({
+      success: false,
+      error: 'Passwords do not match. Please enter the same password twice.',
+    });
+  }
+
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const salt = crypto.randomBytes(32).toString('hex');
+    const hash = hashAdminSecret(password, salt);
+    const record: StoredAdminCredentials = {
+      salt,
+      hash,
+      claimedAt: new Date().toISOString(),
+    };
+    // Atomic exclusive create (flag: 'wx') prevents concurrent double-claims
+    fs.writeFileSync(ADMIN_CREDS_FILE, JSON.stringify(record, null, 2), {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o600,
+    });
+  } catch (err: any) {
+    if (err?.code === 'EEXIST') {
+      return res.status(403).json({
+        success: false,
+        error: 'Admin password has already been claimed. Please sign in with your admin password.',
+      });
+    }
+    console.error('Failed to persist claimed admin credentials:', err?.message || err);
+    return res.status(500).json({
+      success: false,
+      error: 'Failed to save admin password securely on the server. Please try again.',
+    });
+  }
+
+  clearRateLimit(clientIp);
+  return createAdminSessionResponse(res, 'Admin password created and authorized successfully.');
+});
 
 // POST: Verify Role Access Code (Teacher / Admin)
 app.post('/api/auth/verify-role-code', (req: Request, res: Response) => {
@@ -177,35 +336,26 @@ app.post('/api/auth/verify-role-code', (req: Request, res: Response) => {
   const cleanCode = code;
 
   if (role === 'admin') {
-    if (matchesAccessCode(cleanCode, ADMIN_ACCESS_CODES)) {
-      clearRateLimit(clientIp);
-      const token = crypto.randomBytes(32).toString('hex');
-      const now = Date.now();
-      const sessionData: ServerSession = {
-        token,
-        role: 'admin',
-        displayName: 'EduNova Administrator',
-        email: 'admin@edunova.edu',
-        uid: 'edunova-admin-master',
-        createdAt: now,
-        expiresAt: now + SESSION_TTL_MS,
-      };
-      activeSessions.set(token, sessionData);
+    const envCode = getEnvAdminCode();
+    let authorized = false;
 
-      return res.json({
-        success: true,
-        token,
-        role: 'admin',
-        userProfile: {
-          id: sessionData.uid,
-          email: sessionData.email,
-          displayName: sessionData.displayName,
-          role: 'admin',
-          createdAt: new Date().toISOString(),
-          onboarded: true,
-        },
-        message: 'Admin access authorized successfully.',
-      });
+    if (envCode) {
+      authorized = matchesAccessCode(cleanCode, [envCode]);
+    } else {
+      const claimed = loadClaimedAdminCredentials();
+      if (!claimed) {
+        return res.status(503).json({
+          success: false,
+          needsSetup: true,
+          error: 'No admin password is set yet. Create your admin password right here or set ADMIN_ACCESS_CODE in server environment variables.',
+        });
+      }
+      authorized = verifyClaimedAdminSecret(cleanCode, claimed);
+    }
+
+    if (authorized) {
+      clearRateLimit(clientIp);
+      return createAdminSessionResponse(res, 'Admin access authorized successfully.');
     }
 
     const failure = recordFailedAttempt(clientIp);

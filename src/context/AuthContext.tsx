@@ -31,7 +31,11 @@ interface AuthContextType {
   loginWithRoleCode: (
     role: 'teacher' | 'admin',
     code: string
-  ) => Promise<{ success: boolean; error?: string; remainingAttempts?: number }>;
+  ) => Promise<{ success: boolean; error?: string; remainingAttempts?: number; needsSetup?: boolean }>;
+  setupAdminPassword: (
+    password: string,
+    confirmPassword: string
+  ) => Promise<{ success: boolean; error?: string }>;
   verifyAssignmentCode: (
     code: string,
     teacherName?: string
@@ -580,7 +584,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const loginWithRoleCode = async (
     targetRole: 'teacher' | 'admin',
     code: string
-  ): Promise<{ success: boolean; error?: string; remainingAttempts?: number }> => {
+  ): Promise<{ success: boolean; error?: string; remainingAttempts?: number; needsSetup?: boolean }> => {
     roleLoginInProgressRef.current = true;
     try {
       setAuthError(null);
@@ -621,6 +625,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           success: false,
           error: errorMsg,
           remainingAttempts: data.remainingAttempts,
+          needsSetup: Boolean(data.needsSetup),
         };
       }
 
@@ -667,6 +672,79 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       console.error('Role code verification error:', err?.name || err?.message || err);
       setAuthError(errMsg);
       return { success: false, error: errMsg };
+    } finally {
+      roleLoginInProgressRef.current = false;
+    }
+  };
+
+  // First-run one-time Admin password setup (only active when ADMIN_ACCESS_CODE is unset and no hash exists)
+  const setupAdminPassword = async (
+    password: string,
+    confirmPassword: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    roleLoginInProgressRef.current = true;
+    try {
+      setAuthError(null);
+      const res = await fetchWithRetry(
+        '/api/auth/admin-setup',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ password: password.trim(), confirmPassword: confirmPassword.trim() }),
+        },
+        0,
+        12000
+      );
+
+      const { okJson, data } = await safeReadJson(res);
+      if (!okJson || !data) {
+        const msg =
+          res.status === 404 || res.status === 405
+            ? 'Backend API (/api) is not running on this host.'
+            : 'Unable to reach admin setup service. Please try again.';
+        setAuthError(msg);
+        return { success: false, error: msg };
+      }
+
+      if (!res.ok || !data.success || !data.token || !data.userProfile) {
+        const msg = data.error || 'Failed to save admin password.';
+        setAuthError(msg);
+        return { success: false, error: msg };
+      }
+
+      if (currentUser) {
+        try {
+          await logoutUser();
+        } catch {
+          // ignore
+        }
+        setCurrentUser(null);
+      }
+
+      safeStorageSet(SESSION_TOKEN_KEY, data.token);
+      safeStorageSet(SESSION_ROLE_KEY, 'admin');
+      setSessionToken(data.token);
+      setUserProfile(data.userProfile);
+      setRole('admin');
+      setNeedsOnboarding(false);
+      setTeacherAssignments([]);
+      setActiveAssignment(null);
+      setPermissionStatus('active');
+
+      setDoc(doc(db, 'users', data.userProfile.id), data.userProfile, { merge: true }).catch(() => {});
+      setDoc(doc(db, 'admins', data.userProfile.id), { role: 'admin', active: true }, { merge: true }).catch(() => {});
+
+      return { success: true };
+    } catch (err: any) {
+      const msg =
+        err?.name === 'AbortError'
+          ? 'Setup request timed out. Please try again.'
+          : 'Unable to reach the authentication server. Please try again.';
+      setAuthError(msg);
+      return { success: false, error: msg };
     } finally {
       roleLoginInProgressRef.current = false;
     }
@@ -845,6 +923,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         signInWithGoogle: handleGoogleSignIn,
         completeStudentOnboarding,
         loginWithRoleCode,
+        setupAdminPassword,
         verifyAssignmentCode,
         selectAssignment,
         refreshAssignments,

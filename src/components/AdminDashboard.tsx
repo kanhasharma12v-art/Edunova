@@ -64,17 +64,7 @@ export interface AccessCodeRecord {
   createdBy: string;
 }
 
-const INITIAL_DEMO_CODES: AccessCodeRecord[] = [
-  {
-    id: 'code-admin',
-    code: 'ADMIN-9928',
-    batchName: 'Platform Administrator Pass',
-    role: 'teacher',
-    status: 'active',
-    createdAt: new Date().toISOString(),
-    createdBy: 'System Root',
-  },
-];
+const INITIAL_DEMO_CODES: AccessCodeRecord[] = [];
 
 async function createStudentAccessCode(batchName: string, createdBy: string, prefix = 'STU'): Promise<AccessCodeRecord> {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';

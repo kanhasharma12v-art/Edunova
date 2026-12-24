@@ -27,23 +27,51 @@ interface AuthEntryScreenProps {
 }
 
 export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) => {
-  const { signInWithGoogle, loginWithRoleCode, verifyAssignmentCode, authError, clearAuthError } = useAuth();
+  const { signInWithGoogle, loginWithRoleCode, setupAdminPassword, verifyAssignmentCode, authError, clearAuthError } = useAuth();
   const { isDark, toggleTheme } = useTheme();
 
   const [view, setView] = useState<'main' | 'teacher' | 'admin'>('main');
   const [accessCode, setAccessCode] = useState('');
+  const [confirmAccessCode, setConfirmAccessCode] = useState('');
+  const [adminNeedsSetup, setAdminNeedsSetup] = useState(false);
+  const [adminStatusLoading, setAdminStatusLoading] = useState(false);
+  const [adminMinLen, setAdminMinLen] = useState(8);
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [screenError, setScreenError] = useState<string | null>(null);
   const [infoNotice, setInfoNotice] = useState<{ title: string; body: string } | null>(null);
 
+  const checkAdminStatus = async () => {
+    setAdminStatusLoading(true);
+    try {
+      const res = await fetch('/api/auth/admin-status', { headers: { Accept: 'application/json' } });
+      if (!res.ok) {
+        setAdminNeedsSetup(false);
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      if (data && typeof data.needsSetup === 'boolean') {
+        setAdminNeedsSetup(data.needsSetup);
+        if (typeof data.minPasswordLength === 'number') setAdminMinLen(data.minPasswordLength);
+      }
+    } catch {
+      setAdminNeedsSetup(false);
+    } finally {
+      setAdminStatusLoading(false);
+    }
+  };
+
   const handleSwitchView = (newView: 'main' | 'teacher' | 'admin') => {
     setView(newView);
     setAccessCode('');
+    setConfirmAccessCode('');
     setShowPassword(false);
     setScreenError(null);
     clearAuthError();
+    if (newView === 'admin') {
+      void checkAdminStatus();
+    }
   };
 
   const handleStudentGoogleLogin = async () => {
@@ -75,6 +103,25 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
       setScreenError(null);
       clearAuthError();
 
+      if (view === 'admin' && adminNeedsSetup) {
+        if (accessCode.trim().length < adminMinLen) {
+          setScreenError(`Admin password must be at least ${adminMinLen} characters long.`);
+          return;
+        }
+        if (accessCode.trim() !== confirmAccessCode.trim()) {
+          setScreenError('Passwords do not match. Please enter the same password twice.');
+          return;
+        }
+        const setupRes = await setupAdminPassword(accessCode.trim(), confirmAccessCode.trim());
+        if (setupRes.success) {
+          setAdminNeedsSetup(false);
+          onSuccess('admin');
+        } else {
+          setScreenError(setupRes.error || 'Could not set up admin password.');
+        }
+        return;
+      }
+
       const targetRole = view;
       const result =
         targetRole === 'teacher'
@@ -84,6 +131,11 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
       if (result.success) {
         onSuccess(targetRole);
       } else {
+        if (targetRole === 'admin' && 'needsSetup' in result && result.needsSetup) {
+          setAdminNeedsSetup(true);
+          setAccessCode('');
+          setConfirmAccessCode('');
+        }
         setScreenError(result.error || 'Access authorization failed.');
       }
     } catch (err: any) {
@@ -442,10 +494,12 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
                     <ShieldCheck className="w-7 h-7" />
                   </div>
                   <h2 className="text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">
-                    Admin Access
+                    {adminNeedsSetup ? 'Set Admin Password' : 'Admin Access'}
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto leading-relaxed">
-                    Enter your administrator security code to manage faculty assignments and platform resources.
+                    {adminNeedsSetup
+                      ? `First-time setup: create a secure admin password (min ${adminMinLen} chars). It is stored hashed on the server and locks automatically.`
+                      : 'Enter your administrator security code to manage faculty assignments and platform resources.'}
                   </p>
                 </div>
 
@@ -456,50 +510,81 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
                   </div>
                 )}
 
-                <form onSubmit={handleVerifyAccessCode} className="space-y-4">
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
-                      Admin Access Code
-                    </label>
-                    <div className="relative">
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        required
-                        autoFocus
-                        placeholder="Enter admin access code"
-                        value={accessCode}
-                        onChange={(e) => setAccessCode(e.target.value)}
-                        className="w-full h-12 bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 rounded-2xl pl-4 pr-11 text-sm text-slate-900 dark:text-white font-mono font-semibold tracking-wider placeholder:font-sans placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500 focus:border-violet-500 transition shadow-xs"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword(!showPassword)}
-                        className="absolute right-3.5 top-3.5 text-slate-400 hover:text-violet-600 dark:hover:text-violet-300 transition cursor-pointer"
-                        aria-label={showPassword ? 'Hide code' : 'Show code'}
-                      >
-                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
+                {adminStatusLoading ? (
+                  <div className="py-6 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <Loader2 className="w-4 h-4 animate-spin text-violet-500" />
+                    <span>Checking server status...</span>
                   </div>
+                ) : (
+                  <form onSubmit={handleVerifyAccessCode} className="space-y-4">
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                        {adminNeedsSetup ? 'Create Admin Password' : 'Admin Access Code'}
+                      </label>
+                      <div className="relative">
+                        <input
+                          type={showPassword ? 'text' : 'password'}
+                          required
+                          autoFocus
+                          minLength={adminNeedsSetup ? adminMinLen : undefined}
+                          placeholder={adminNeedsSetup ? `At least ${adminMinLen} characters` : 'Enter admin access code'}
+                          value={accessCode}
+                          onChange={(e) => setAccessCode(e.target.value)}
+                          className="w-full h-12 bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 rounded-2xl pl-4 pr-11 text-sm text-slate-900 dark:text-white font-mono font-semibold tracking-wider placeholder:font-sans placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500 focus:border-violet-500 transition shadow-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword(!showPassword)}
+                          className="absolute right-3.5 top-3.5 text-slate-400 hover:text-violet-600 dark:hover:text-violet-300 transition cursor-pointer"
+                          aria-label={showPassword ? 'Hide code' : 'Show code'}
+                        >
+                          {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
 
-                  <button
-                    type="submit"
-                    disabled={submitting || !accessCode.trim()}
-                    className="w-full h-12 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 disabled:opacity-50 text-white font-bold text-sm shadow-[0_12px_26px_-8px_rgba(124,58,237,0.55)] transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.985]"
-                  >
-                    {submitting ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Authorizing...</span>
-                      </>
-                    ) : (
-                      <>
-                        <span>Continue to Admin Console</span>
-                        <ArrowRight className="w-4 h-4" />
-                      </>
+                    {adminNeedsSetup && (
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                          Confirm Admin Password
+                        </label>
+                        <input
+                          type={showPassword ? 'text' : 'password'}
+                          required
+                          minLength={adminMinLen}
+                          placeholder="Re-enter admin password"
+                          value={confirmAccessCode}
+                          onChange={(e) => setConfirmAccessCode(e.target.value)}
+                          className="w-full h-12 bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 text-sm text-slate-900 dark:text-white font-mono font-semibold tracking-wider placeholder:font-sans placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500 focus:border-violet-500 transition shadow-xs"
+                        />
+                      </div>
                     )}
-                  </button>
-                </form>
+
+                    <button
+                      type="submit"
+                      disabled={
+                        submitting ||
+                        !accessCode.trim() ||
+                        (adminNeedsSetup && !confirmAccessCode.trim())
+                      }
+                      className="w-full h-12 rounded-2xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 disabled:opacity-50 text-white font-bold text-sm shadow-[0_12px_26px_-8px_rgba(124,58,237,0.55)] transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.985]"
+                    >
+                      {submitting ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>{adminNeedsSetup ? 'Saving password...' : 'Authorizing...'}</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>
+                            {adminNeedsSetup ? 'Set Password & Open Console' : 'Continue to Admin Console'}
+                          </span>
+                          <ArrowRight className="w-4 h-4" />
+                        </>
+                      )}
+                    </button>
+                  </form>
+                )}
               </div>
             )}
           </div>

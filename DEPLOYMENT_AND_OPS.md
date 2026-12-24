@@ -6,7 +6,7 @@ Copy `.env.example` to `.env` (or configure via AI Studio **Settings > Secrets**
 - `GEMINI_API_KEY`: Server-side key powering AI Tutor, AI Automatic Lecture Notes (`POST /api/notes/generate`), and AI Smart Whiteboard (`POST /api/notes/smart-board`).
 - `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`: **LiveKit SFU** server credentials (powers 100+ concurrent live classrooms with adaptive streaming, simulcast, dynacast, and **built-in TURN/TLS** — no separate TURN server required).
 - `TURN_SERVER_URLS`, `TURN_SERVER_USERNAME`, `TURN_SERVER_CREDENTIAL`: Optional — only needed if running without LiveKit.
-- `TEACHER_ACCESS_CODE`, `ADMIN_ACCESS_CODE`: Optional overrides for faculty/admin verification codes (never expose these in frontend `VITE_*` variables).
+- `ADMIN_ACCESS_CODE`: Required server-side secret for Admin Console login (no hardcoded default; never expose in frontend `VITE_*` variables). Teachers sign in strictly using unique hashed assignment codes issued by Admin.
 
 ## 2. Database & Rules Deployment
 - Firestore Database ID is configured in `firebase-applet-config.json`.
