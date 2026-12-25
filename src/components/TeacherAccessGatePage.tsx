@@ -90,7 +90,7 @@ export const TeacherAccessGatePage: React.FC = () => {
 
   return (
     <div className="min-h-screen edunova-canvas text-slate-900 dark:text-slate-100 flex flex-col">
-      <header className="bg-white/75 dark:bg-[#0b1122]/75 backdrop-blur-2xl border-b border-white/85 dark:border-indigo-300/12 shadow-[0_6px_28px_-12px_rgba(79,114,229,0.16)]">
+      <header className="bg-white/95 dark:bg-[#080f20]/95 backdrop-blur-md border-b border-slate-200/80 dark:border-indigo-300/18 shadow-xs">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-xl hero-edunova text-white flex items-center justify-center">

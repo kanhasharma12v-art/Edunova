@@ -6,8 +6,6 @@ import {
   updateDoc,
   deleteDoc,
   doc,
-  query,
-  orderBy,
   getDocs,
 } from 'firebase/firestore';
 import { db } from './lib/firebase';
@@ -33,7 +31,7 @@ import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { NotificationsModal } from './components/NotificationsModal';
 import { LiveClassesView } from './components/LiveClassesView';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { Loader2, GraduationCap } from 'lucide-react';
+import { GraduationCap } from 'lucide-react';
 import {
   Doubt,
   Solution,
@@ -44,11 +42,9 @@ import {
   StudyMaterial,
   NotificationItem,
   BookmarkItem,
-  UserRole,
   TopicItem,
   LiveClass,
 } from './types';
-import { SUBJECTS } from './lib/constants';
 
 function MainApp() {
   const {
@@ -62,7 +58,6 @@ function MainApp() {
     activeAssignment,
     hasSelectedClass,
     sessionToken,
-    signOut,
   } = useAuth();
 
   // Navigation
@@ -101,6 +96,7 @@ function MainApp() {
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
+  const [isLiveClassroomOpen, setIsLiveClassroomOpen] = useState(false);
 
   // Persistent Notification Read Tracking (localStorage + Firestore + Backend)
   const getReadStorageKey = () => `edunova_read_notif_ids_${userProfile?.id || role || 'anon'}`;
@@ -325,8 +321,9 @@ function MainApp() {
     let cancelledSync = false;
     const syncDoubtsFromServer = async () => {
       try {
-        const res = await fetch('/api/doubts/sync');
-        if (!res.ok || cancelledSync) return;
+        const res = await fetch('/api/doubts/sync', { headers: { Accept: 'application/json' } });
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json') || cancelledSync) return;
         const data = await res.json();
         if (cancelledSync) return;
         if (Array.isArray(data.solutions) && data.solutions.length > 0) {
@@ -476,10 +473,11 @@ function MainApp() {
     questionText: string;
     questionImageUrl: string | null;
   }) => {
+    const effectiveStudentId = currentUser?.uid || userProfile?.id || 'student-demo-101';
     const draftDoubt: Doubt = {
-      id: `doubt-${Date.now()}`,
-      studentId: userProfile?.id || 'student-demo-101',
-      studentName: userProfile?.displayName || 'Aarav Sharma',
+      id: `doubt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      studentId: effectiveStudentId,
+      studentName: userProfile?.displayName || currentUser?.displayName || 'Student',
       subjectId: data.subjectId,
       subjectName: data.subjectName,
       classLevel: data.classLevel || userProfile?.grade || 'Class 11',
@@ -1084,7 +1082,7 @@ function MainApp() {
             aria-hidden="true"
             className="absolute -inset-4 rounded-3xl bg-gradient-to-tr from-sky-400/35 via-blue-500/30 to-violet-500/35 blur-2xl animate-pulse"
           />
-          <div className="relative w-16 h-16 rounded-2xl hero-edunova text-white flex items-center justify-center animate-float-slow">
+          <div className="relative w-16 h-16 rounded-2xl hero-edunova text-white flex items-center justify-center shadow-lg">
             <GraduationCap className="w-8 h-8" />
           </div>
         </div>
@@ -1141,17 +1139,27 @@ function MainApp() {
     );
   }
 
+  const hideAppChrome = isLiveClassroomOpen && currentTab === 'live';
+
   return (
     <div className="min-h-screen edunova-canvas text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200">
-      {/* 1. Header Navbar */}
-      <Navbar
-        onOpenSearch={() => setIsSearchOpen(true)}
-        onOpenNotifications={() => setIsNotificationsOpen(true)}
-        unreadNotificationsCount={unreadNotificationsCount}
-      />
+      {/* 1. Header Navbar (hidden in fullscreen live classroom) */}
+      {!hideAppChrome && (
+        <Navbar
+          onOpenSearch={() => setIsSearchOpen(true)}
+          onOpenNotifications={() => setIsNotificationsOpen(true)}
+          unreadNotificationsCount={unreadNotificationsCount}
+        />
+      )}
 
       {/* 2. Main Page Content Viewport */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-7">
+      <main
+        className={
+          hideAppChrome
+            ? 'flex-1 w-full p-0'
+            : 'flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-7'
+        }
+      >
         {currentTab === 'home' &&
           (role === 'admin' ? (
             <AdminDashboard
@@ -1209,7 +1217,9 @@ function MainApp() {
             />
           ))}
 
-        {currentTab === 'live' && <LiveClassesView />}
+        {currentTab === 'live' && (
+          <LiveClassesView onLiveSessionChange={setIsLiveClassroomOpen} />
+        )}
 
         {currentTab === 'learn' && (
           <MaterialsView
@@ -1274,13 +1284,18 @@ function MainApp() {
         )}
       </main>
 
-      {/* 3. Mobile-First Bottom Navigation */}
-      <BottomNav
-        currentTab={currentTab}
-        onSelectTab={(tab) => setCurrentTab(tab)}
-        pendingDoubtsCount={pendingDoubtsCount}
-        liveClassesCount={liveClasses.filter((c) => c.status === 'LIVE' || (c.status as string) === 'live' || Boolean((c as any).isLive)).length}
-      />
+      {/* 3. Mobile-First Bottom Navigation (hidden in fullscreen live classroom) */}
+      {!hideAppChrome && (
+        <BottomNav
+          currentTab={currentTab}
+          onSelectTab={(tab) => {
+            if (tab !== 'live') setIsLiveClassroomOpen(false);
+            setCurrentTab(tab);
+          }}
+          pendingDoubtsCount={pendingDoubtsCount}
+          liveClassesCount={liveClasses.filter((c) => c.status === 'LIVE' || (c.status as string) === 'live' || Boolean((c as any).isLive)).length}
+        />
+      )}
 
       {/* 4. Global Modals */}
       <AskDoubtModal

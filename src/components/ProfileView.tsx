@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   HelpCircle,
   LogOut,
-  LogIn,
   ArrowRight,
   Flame,
   Sparkles,
@@ -52,7 +51,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     activeAssignment,
     selectAssignment,
     openClassPicker,
-    signInWithGoogle,
     signOut,
   } = useAuth();
 
@@ -205,7 +203,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {currentUser || role === 'teacher' || role === 'admin' ? (
+            {(currentUser || role === 'teacher' || role === 'admin') && (
               <button
                 type="button"
                 onClick={signOut}
@@ -213,15 +211,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>Sign Out</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={signInWithGoogle}
-                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white text-xs font-semibold hover:bg-slate-800 dark:hover:bg-emerald-500 transition cursor-pointer whitespace-nowrap"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>Sign In</span>
               </button>
             )}
           </div>
@@ -244,7 +233,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 onClick={() => setActiveTab(tab.id)}
                 className={`pb-2 border-b-2 transition cursor-pointer whitespace-nowrap tabular-nums ${
                   active
-                    ? 'border-emerald-600 dark:border-emerald-400 text-slate-900 dark:text-white'
+                    ? 'border-blue-600 dark:border-sky-400 text-blue-700 dark:text-sky-300'
                     : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
               >
@@ -369,7 +358,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <button
                 type="button"
                 onClick={() => setActiveTab('badges')}
-                className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold hover:bg-slate-800 dark:hover:bg-white transition cursor-pointer shrink-0 whitespace-nowrap"
+                className="inline-flex items-center justify-center gap-1.5 h-9 px-4 rounded-xl btn-edunova text-white text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap"
               >
                 <span>View Badges</span>
                 <ArrowRight className="w-3.5 h-3.5" />
@@ -384,7 +373,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 {currentUser ? 'Google Account Connected' : 'Verified Role Session'}
               </h4>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                {userProfile?.email ? `Signed in as ${userProfile.email}` : 'Active authenticated session'}
+                {userProfile?.email
+                  ? `Signed in as ${userProfile.email}`
+                  : 'Active authenticated session'}
               </p>
             </div>
             <button
@@ -413,7 +404,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               type="button"
               onClick={handleClaimOrSyncBadges}
               disabled={syncingBadges}
-              className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer shrink-0 whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1.5 h-9 px-4 rounded-xl btn-edunova disabled:opacity-50 text-white text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncingBadges ? 'animate-spin' : ''}`} />
               <span>{syncingBadges ? 'Syncing...' : 'Sync Badges'}</span>

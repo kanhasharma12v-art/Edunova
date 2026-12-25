@@ -637,7 +637,7 @@ export const PresentedQuestionOverlay: React.FC<PresentedQuestionOverlayProps> =
   onHide,
 }) => {
   return (
-    <div className="pointer-events-auto absolute top-14 left-1/2 -translate-x-1/2 z-30 w-[min(92vw,560px)] rounded-2xl bg-[#0b1325]/92 backdrop-blur-xl border border-blue-400/45 shadow-2xl p-3 sm:p-4">
+    <div className="pointer-events-auto absolute top-14 left-1/2 -translate-x-1/2 z-30 w-[min(92vw,560px)] rounded-2xl bg-[#0b1325]/96 border border-blue-400/45 shadow-2xl p-3 sm:p-4">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 mb-1">

@@ -4,34 +4,17 @@ import {
   Calendar,
   Clock,
   Plus,
-  Play,
-  Video,
   CheckCircle2,
-  AlertCircle,
   Users,
-  BarChart3,
-  Filter,
   Search,
-  BookOpen,
   ArrowRight,
-  ShieldCheck,
-  ChevronRight,
-  TrendingUp,
   FileText,
-  RotateCcw,
-  Sparkles,
-  Copy,
-  Check,
 } from 'lucide-react';
 import {
   collection,
   onSnapshot,
-  query,
-  orderBy,
-  updateDoc,
   setDoc,
   doc,
-  deleteDoc,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { LiveClass, LiveClassStatus } from '../types';
@@ -40,8 +23,16 @@ import { CreateLiveClassModal } from './CreateLiveClassModal';
 import { LiveWaitingRoomModal } from './LiveWaitingRoomModal';
 import { LiveClassroomModal } from './LiveClassroomModal';
 import { PostClassHubModal } from './PostClassHubModal';
+import {
+  enterLiveFullscreenAndLandscape,
+  exitLiveFullscreenAndLandscape,
+} from '../lib/liveFullscreen';
 
-export const LiveClassesView: React.FC = () => {
+interface LiveClassesViewProps {
+  onLiveSessionChange?: (isActive: boolean) => void;
+}
+
+export const LiveClassesView: React.FC<LiveClassesViewProps> = ({ onLiveSessionChange }) => {
   const { userProfile, currentUser, role, activeAssignment, sessionToken } = useAuth();
   const isTeacher = role === 'teacher' || role === 'admin';
   const lockedAssignment = role === 'teacher' ? activeAssignment : null;
@@ -61,20 +52,87 @@ export const LiveClassesView: React.FC = () => {
   const [initialVideoState, setInitialVideoState] = useState(true);
 
   const [successToast, setSuccessToast] = useState<string | null>(null);
-  const [copiedClassId, setCopiedClassId] = useState<string | null>(null);
 
-  const handleCopyInvite = (cls: LiveClass) => {
-    try {
-      const shareText = `${cls.title} (${cls.subjectName}) · ${cls.scheduledDate || 'Live Now'} — Join on EduNova: ${window.location.origin}`;
-      navigator.clipboard.writeText(shareText);
-      setCopiedClassId(cls.id);
-      setTimeout(() => setCopiedClassId((curr) => (curr === cls.id ? null : curr)), 2000);
-    } catch {}
+  // Inform App shell to hide Navbar + BottomNav while inside live classroom
+  useEffect(() => {
+    onLiveSessionChange?.(Boolean(selectedClassForRoom));
+  }, [selectedClassForRoom, onLiveSessionChange]);
+
+  // Safety cleanup when leaving the Live tab
+  useEffect(() => {
+    return () => {
+      onLiveSessionChange?.(false);
+    };
+  }, [onLiveSessionChange]);
+
+  // Status priority so stale snapshots never downgrade LIVE/ENDED/AVAILABLE back to SCHEDULED
+  const mergeClassLists = (firestoreList: LiveClass[], serverList: LiveClass[]): LiveClass[] => {
+    const rankStatus = (s?: LiveClassStatus) => {
+      switch (s) {
+        case 'AVAILABLE':
+          return 4;
+        case 'ENDED':
+          return 3;
+        case 'PROCESSING':
+          return 3;
+        case 'LIVE':
+          return 2;
+        case 'CANCELLED':
+          return 5;
+        default:
+          return 1;
+      }
+    };
+    const pickNewer = (a: LiveClass, b: LiveClass): LiveClass => {
+      const tA = new Date(a.updatedAt || a.actualEndedAt || a.actualStartedAt || a.createdAt || 0).getTime();
+      const tB = new Date(b.updatedAt || b.actualEndedAt || b.actualStartedAt || b.createdAt || 0).getTime();
+      const rA = rankStatus(a.status);
+      const rB = rankStatus(b.status);
+      if (rA !== rB && Math.abs(tA - tB) < 10 * 60 * 1000) {
+        return rA > rB ? { ...b, ...a } : { ...a, ...b };
+      }
+      return tB >= tA ? { ...a, ...b } : { ...b, ...a };
+    };
+    const combinedMap = new Map<string, LiveClass>();
+    for (const c of serverList) {
+      if (c?.id) combinedMap.set(c.id, c);
+    }
+    for (const c of firestoreList) {
+      if (!c?.id) continue;
+      const existing = combinedMap.get(c.id);
+      combinedMap.set(c.id, existing ? pickNewer(existing, c) : c);
+    }
+    const merged = Array.from(combinedMap.values());
+    merged.sort((a, b) => {
+      if (a.status === 'LIVE' && b.status !== 'LIVE') return -1;
+      if (b.status === 'LIVE' && a.status !== 'LIVE') return 1;
+      return new Date(b.scheduledStartAt || b.createdAt).getTime() - new Date(a.scheduledStartAt || a.createdAt).getTime();
+    });
+    return merged;
   };
 
   // Real-time Firestore subscription to liveClasses + Server sync
   useEffect(() => {
     let isSubscribed = true;
+    let latestFirestore: LiveClass[] = [];
+    let latestServer: LiveClass[] = [];
+
+    const safeFetchServerClasses = async () => {
+      try {
+        const res = await fetch('/api/live/classes', { headers: { Accept: 'application/json' } });
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) return;
+        const data = await res.json();
+        if (!isSubscribed) return;
+        latestServer = Array.isArray(data?.liveClasses) ? data.liveClasses : [];
+        setLiveClasses((prev) => mergeClassLists(latestFirestore.length ? latestFirestore : prev, latestServer));
+      } catch {
+        // Safe when running on static preview hosts without /api
+      }
+    };
+
+    // Fetch persisted server list immediately on mount so LIVE classes appear right after refresh
+    void safeFetchServerClasses();
 
     const unsub = onSnapshot(
       collection(db, 'liveClasses'),
@@ -83,47 +141,15 @@ export const LiveClassesView: React.FC = () => {
         snapshot.forEach((snap) => {
           loaded.push({ id: snap.id, ...(snap.data() as any) });
         });
+        latestFirestore = loaded;
 
-        // Also fetch any server-cached classes
-        fetch('/api/live/classes')
-          .then((res) => res.json())
-          .then((data) => {
-            if (!isSubscribed) return;
-            const serverClasses: LiveClass[] = data.liveClasses || [];
-            // Merge by unique ID
-            const combinedMap = new Map<string, LiveClass>();
-            for (const c of serverClasses) combinedMap.set(c.id, c);
-            for (const c of loaded) combinedMap.set(c.id, c);
-
-            const merged = Array.from(combinedMap.values());
-            // Sort: LIVE first, then SCHEDULED nearest, then ENDED
-            merged.sort((a, b) => {
-              if (a.status === 'LIVE' && b.status !== 'LIVE') return -1;
-              if (b.status === 'LIVE' && a.status !== 'LIVE') return 1;
-              return new Date(b.scheduledStartAt || b.createdAt).getTime() - new Date(a.scheduledStartAt || a.createdAt).getTime();
-            });
-            setLiveClasses(merged);
-          })
-          .catch(() => {
-            if (!isSubscribed) return;
-            loaded.sort((a, b) => {
-              if (a.status === 'LIVE' && b.status !== 'LIVE') return -1;
-              if (b.status === 'LIVE' && a.status !== 'LIVE') return 1;
-              return new Date(b.scheduledStartAt || b.createdAt).getTime() - new Date(a.scheduledStartAt || a.createdAt).getTime();
-            });
-            setLiveClasses(loaded);
-          });
+        if (isSubscribed) {
+          setLiveClasses(mergeClassLists(latestFirestore, latestServer));
+        }
       },
       (err) => {
         console.warn('liveClasses listener notice, falling back to server list:', err);
-        fetch('/api/live/classes')
-          .then((res) => res.json())
-          .then((data) => {
-            if (isSubscribed && data.liveClasses) {
-              setLiveClasses(data.liveClasses);
-            }
-          })
-          .catch(() => {});
+        void safeFetchServerClasses();
       }
     );
 
@@ -188,53 +214,66 @@ export const LiveClassesView: React.FC = () => {
       if (v !== undefined) cleanPayload[k] = v;
     }
 
-    // Always validate through backend first for assigned teachers (checks lock, permissions, conflicts)
+    // Always validate through backend first when /api is live; fall back cleanly to Firestore if static preview
     const token = sessionToken || localStorage.getItem('edunova_session_token') || '';
-    const serverRes = await fetch('/api/live/classes/schedule', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-edunova-role': role || 'student',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify(cleanPayload),
-    });
-    const serverData = await serverRes.json().catch(() => ({}));
-    if (!serverRes.ok) {
-      throw new Error(serverData.error || 'Failed to schedule live class.');
+    let authoritativeClass: LiveClass | null = null;
+    try {
+      const serverRes = await fetch('/api/live/classes/schedule', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-edunova-role': role || 'student',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(cleanPayload),
+      });
+      const ct = serverRes.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const serverData = await serverRes.json().catch(() => ({}));
+        if (!serverRes.ok) {
+          throw new Error(serverData.error || 'Failed to schedule live class.');
+        }
+        authoritativeClass = serverData.liveClass || (cleanPayload as LiveClass);
+      } else if (role !== 'admin') {
+        throw new Error('Could not reach scheduling server. Open the full-stack app URL to schedule.');
+      }
+    } catch (err: any) {
+      if (role !== 'admin' || (err?.message && err.message.includes('permission'))) {
+        throw err;
+      }
     }
 
-    const authoritativeClass: LiveClass = serverData.liveClass || cleanPayload;
+    if (!authoritativeClass) {
+      authoritativeClass = {
+        id: `class_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        ...(cleanPayload as any),
+      } as LiveClass;
+    }
+
     const sanitizedForFirestore: Record<string, any> = {};
     for (const [k, v] of Object.entries(authoritativeClass)) {
       if (v !== undefined) sanitizedForFirestore[k] = v;
     }
 
-    setLiveClasses((prev) => [authoritativeClass, ...prev.filter((c) => c.id !== authoritativeClass.id)]);
+    setLiveClasses((prev) => [authoritativeClass!, ...prev.filter((c) => c.id !== authoritativeClass!.id)]);
 
-    // Mirror non-sensitive class record to Firestore under the EXACT server class ID
+    // AWAIT Firestore write so joined users always find the class immediately
     if (authoritativeClass.id) {
-      setDoc(doc(db, 'liveClasses', authoritativeClass.id), sanitizedForFirestore, { merge: true }).catch((err) => {
-        console.warn('Firestore mirror warning on schedule:', err);
-      });
+      await setDoc(doc(db, 'liveClasses', authoritativeClass.id), sanitizedForFirestore, { merge: true }).catch(
+        (err) => {
+          console.warn('Firestore mirror warning on schedule:', err);
+        }
+      );
     }
 
     setSuccessToast(`Live Class "${authoritativeClass.title}" has been scheduled!`);
     setTimeout(() => setSuccessToast(null), 5000);
   };
 
-  // Helper: request fullscreen cleanly during a user tap gesture (no extra manual toggle needed)
+  // Helper: request fullscreen + landscape lock synchronously during the user tap gesture
   const enterFullscreenNow = () => {
-    try {
-      if (typeof document !== 'undefined' && !document.fullscreenElement) {
-        const el: any = document.documentElement;
-        const fn = el.requestFullscreen || el.webkitRequestFullscreen || el.msRequestFullscreen;
-        const res = fn?.call(el);
-        if (res && typeof res.catch === 'function') res.catch(() => {});
-      }
-    } catch {
-      // Fallback: LiveClassroomModal still occupies edge-to-edge 100dvh viewport
-    }
+    void enterLiveFullscreenAndLandscape();
   };
 
   // Launch Waiting Room
@@ -242,7 +281,7 @@ export const LiveClassesView: React.FC = () => {
     setSelectedClassForWaiting(cls);
   };
 
-  // Transition from Waiting Room to Live Classroom (Auto Fullscreen!)
+  // Transition from Waiting Room to Live Classroom (Auto Fullscreen + Landscape!)
   const handleEnterClassroomFromWaiting = (initial: { audioEnabled: boolean; videoEnabled: boolean }) => {
     if (selectedClassForWaiting) {
       enterFullscreenNow();
@@ -253,9 +292,10 @@ export const LiveClassesView: React.FC = () => {
     }
   };
 
-  // Direct Teacher Start (STRICTLY teacher/admin only, Auto Fullscreen!)
+  // Direct Teacher Start (STRICTLY teacher/admin only, Auto Fullscreen + Landscape!)
   const handleTeacherDirectStart = async (cls: LiveClass) => {
     if (!isTeacher) return;
+    // Trigger fullscreen + landscape IMMEDIATELY inside the tap gesture before any async awaits
     enterFullscreenNow();
     const nowIso = new Date().toISOString();
     const updatedCls: LiveClass = {
@@ -268,6 +308,10 @@ export const LiveClassesView: React.FC = () => {
     for (const [k, v] of Object.entries(updatedCls)) {
       if (v !== undefined) payload[k] = v;
     }
+
+    // Open classroom immediately so user experiences instant fullscreen landscape transition
+    setLiveClasses((prev) => prev.map((c) => (c.id === cls.id ? updatedCls : c)));
+    setSelectedClassForRoom(updatedCls);
 
     try {
       // Use merge setDoc so server-only classes created without a matching Firestore doc upsert cleanly
@@ -288,11 +332,16 @@ export const LiveClassesView: React.FC = () => {
         role: role || 'teacher',
         userId: currentUser?.uid || userProfile?.id || '',
         userName: userProfile?.displayName || cls.teacherName || 'Teacher',
+        title: cls.title,
+        subjectName: cls.subjectName,
+        subjectId: cls.subjectId,
+        classLevel: cls.classLevel,
+        batchId: cls.batchId,
+        expectedDurationMinutes: cls.expectedDurationMinutes,
+        scheduledDate: cls.scheduledDate,
+        scheduledStartAt: cls.scheduledStartAt,
       }),
     }).catch(() => {});
-
-    setLiveClasses((prev) => prev.map((c) => (c.id === cls.id ? updatedCls : c)));
-    setSelectedClassForRoom(updatedCls);
   };
 
   // Counts (scoped strictly to visibleClasses for teachers)
@@ -336,18 +385,18 @@ export const LiveClassesView: React.FC = () => {
 
         {/* Clean Translucent KPI Row */}
         <div className="mt-5 grid grid-cols-3 gap-2.5 sm:gap-4 tabular-nums">
-          <div className="rounded-2xl bg-white/15 backdrop-blur-md border border-white/25 px-3.5 py-3">
+          <div className="rounded-2xl bg-white/18 border border-white/25 px-3.5 py-3">
             <div className="text-xs font-medium text-white/85 flex items-center gap-1.5">
               {liveCount > 0 && <span className="w-2 h-2 rounded-full bg-rose-400 animate-pulse" />}
               <span>Live Now</span>
             </div>
             <div className="text-xl sm:text-2xl font-extrabold text-white mt-0.5">{liveCount}</div>
           </div>
-          <div className="rounded-2xl bg-white/15 backdrop-blur-md border border-white/25 px-3.5 py-3">
+          <div className="rounded-2xl bg-white/18 border border-white/25 px-3.5 py-3">
             <div className="text-xs font-medium text-white/85">Upcoming</div>
             <div className="text-xl sm:text-2xl font-extrabold text-white mt-0.5">{upcomingCount}</div>
           </div>
-          <div className="rounded-2xl bg-white/15 backdrop-blur-md border border-white/25 px-3.5 py-3">
+          <div className="rounded-2xl bg-white/18 border border-white/25 px-3.5 py-3">
             <div className="text-xs font-medium text-white/85">Recordings</div>
             <div className="text-xl sm:text-2xl font-extrabold text-white mt-0.5">{recordedCount}</div>
           </div>
@@ -586,20 +635,6 @@ export const LiveClassesView: React.FC = () => {
                         <span>{isAvailable ? 'Watch Replay' : 'Session Hub'}</span>
                       </button>
                     )}
-
-                    <button
-                      type="button"
-                      onClick={() => handleCopyInvite(cls)}
-                      className="w-10 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0 cursor-pointer transition"
-                      title="Copy class invite link"
-                      aria-label="Copy class invite link"
-                    >
-                      {copiedClassId === cls.id ? (
-                        <Check className="w-4 h-4 text-emerald-600" />
-                      ) : (
-                        <Copy className="w-4 h-4" />
-                      )}
-                    </button>
                   </div>
                 </div>
               );
@@ -637,15 +672,11 @@ export const LiveClassesView: React.FC = () => {
           initialAudioEnabled={initialAudioState}
           initialVideoEnabled={initialVideoState}
           onClose={() => {
-            if (typeof document !== 'undefined' && document.fullscreenElement) {
-              document.exitFullscreen?.().catch(() => {});
-            }
+            void exitLiveFullscreenAndLandscape();
             setSelectedClassForRoom(null);
           }}
           onClassEnded={() => {
-            if (typeof document !== 'undefined' && document.fullscreenElement) {
-              document.exitFullscreen?.().catch(() => {});
-            }
+            void exitLiveFullscreenAndLandscape();
             setSelectedClassForHub(selectedClassForRoom);
             setSelectedClassForRoom(null);
           }}

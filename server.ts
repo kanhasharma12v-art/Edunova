@@ -125,6 +125,61 @@ const activeSessions = new Map<string, ServerSession>();
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const serverLiveClasses: any[] = [];
 const DATA_DIR = path.resolve(__dirname, 'data');
+const LIVE_CLASSES_FILE = path.join(DATA_DIR, 'live_classes_store.json');
+
+function loadPersistedLiveClasses() {
+  try {
+    if (fs.existsSync(LIVE_CLASSES_FILE)) {
+      const raw = fs.readFileSync(LIVE_CLASSES_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        serverLiveClasses.length = 0;
+        serverLiveClasses.push(...parsed);
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load persisted live classes:', err);
+  }
+}
+
+function savePersistedLiveClasses() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(LIVE_CLASSES_FILE, JSON.stringify(serverLiveClasses, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('Could not persist live classes:', err);
+  }
+}
+
+function upsertServerLiveClass(classId: string, patch: Record<string, any>) {
+  const nowIso = new Date().toISOString();
+  const idx = serverLiveClasses.findIndex((c) => c.id === classId);
+  if (idx >= 0) {
+    serverLiveClasses[idx] = { ...serverLiveClasses[idx], ...patch, updatedAt: patch.updatedAt || nowIso };
+  } else {
+    serverLiveClasses.unshift({
+      id: classId,
+      title: patch.title || 'Live Class',
+      subjectId: patch.subjectId || 'physics',
+      subjectName: patch.subjectName || 'Physics',
+      classLevel: patch.classLevel || 'Class 12',
+      teacherName: patch.teacherName || 'Instructor',
+      scheduledDate: patch.scheduledDate || nowIso.slice(0, 10),
+      scheduledStartAt: patch.scheduledStartAt || nowIso,
+      expectedDurationMinutes: Number(patch.expectedDurationMinutes) || 60,
+      status: patch.status || 'LIVE',
+      recordingStatus: patch.recordingStatus || 'NOT_STARTED',
+      createdAt: patch.createdAt || nowIso,
+      updatedAt: patch.updatedAt || nowIso,
+      ...patch,
+    });
+  }
+  savePersistedLiveClasses();
+}
+
+loadPersistedLiveClasses();
 
 const teacherAssignmentService = registerTeacherAssignmentSystem({
   app,
@@ -554,12 +609,19 @@ app.get('/api/supabase/health', async (_req: Request, res: Response) => {
 // Binary Media Upload Endpoint (Stores recordings directly as binary files — never Base64)
 app.post(
   '/api/upload/media-binary',
-  express.raw({ type: ['video/*', 'audio/*', 'application/octet-stream'], limit: '250mb' }),
+  express.raw({ type: () => true, limit: '250mb' }),
   (req: Request, res: Response) => {
     try {
-      const buffer = req.body as Buffer;
-      if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
-        return res.status(400).json({ error: 'No binary media data provided.' });
+      let buffer = req.body as Buffer;
+      if (!buffer || !Buffer.isBuffer(buffer)) {
+        if (typeof buffer === 'string' && (buffer as string).length > 0) {
+          buffer = Buffer.from(buffer, 'binary');
+        } else {
+          return res.status(400).json({ error: 'No binary media data provided.' });
+        }
+      }
+      if (buffer.length === 0) {
+        return res.status(400).json({ error: 'Recording payload was empty (0 bytes).' });
       }
 
       const rawFolder = String(req.query.folder || 'live_recordings').replace(/[^a-zA-Z0-9_-]/g, '');
@@ -579,15 +641,19 @@ app.post(
         fs.mkdirSync(targetFolder, { recursive: true });
       }
 
-      const mimeType = String(req.headers['content-type'] || 'video/webm').split(';')[0].trim();
+      const rawMime = String(req.headers['content-type'] || 'video/webm').split(';')[0].trim().toLowerCase();
+      const mimeType = rawMime || 'video/webm';
       const extMap: Record<string, string> = {
         'video/webm': '.webm',
         'video/mp4': '.mp4',
+        'video/x-matroska': '.mkv',
+        'video/quicktime': '.mov',
         'video/ogg': '.ogv',
         'audio/webm': '.webm',
         'audio/mp4': '.m4a',
+        'application/octet-stream': '.webm',
       };
-      const ext = extMap[mimeType] || '.webm';
+      const ext = extMap[mimeType] || (mimeType.includes('mp4') ? '.mp4' : '.webm');
       const safeName = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
       const filePath = path.resolve(targetFolder, safeName);
       if (!filePath.startsWith(targetFolder + path.sep)) {
@@ -624,6 +690,9 @@ type LiveSignalType =
   | 'stream_state'
   | 'reaction'
   | 'mute_request'
+  | 'unmute_request'
+  | 'camera_control'
+  | 'stage_invite'
   | 'mute_all'
   | 'remove_participant'
   | 'hand_raise'
@@ -915,6 +984,9 @@ app.post('/api/live/signal/send', (req: Request, res: Response) => {
     'question_updated',
     'reactions_cleared',
     'class_state_changed',
+    'camera_control',
+    'unmute_request',
+    'stage_invite',
   ];
   if (teacherOnlySignals.includes(type) && role !== 'teacher' && role !== 'admin') {
     return res.status(403).json({ error: 'Only instructors can perform moderation actions.' });
@@ -1349,6 +1421,7 @@ app.post('/api/live/classes/schedule', (req: Request, res: Response) => {
     };
 
     serverLiveClasses.unshift(newClass);
+    savePersistedLiveClasses();
     teacherAssignmentService.recordClassScheduledAudit(newClass, actor);
     return res.json({ success: true, liveClass: newClass });
   } catch (error: any) {
@@ -1359,6 +1432,32 @@ app.post('/api/live/classes/schedule', (req: Request, res: Response) => {
 
 app.get('/api/live/classes', (_req: Request, res: Response) => {
   return res.json({ liveClasses: serverLiveClasses });
+});
+
+// Public single-class lookup for guest student invite links (even unpublished/testing classes)
+app.get('/api/live/classes/:id', (req: Request, res: Response) => {
+  const classId = String(req.params.id || '').trim();
+  const found = serverLiveClasses.find((c) => c.id === classId);
+  if (!found) {
+    const lifecycle = classLifecycleMap.get(classId);
+    if (lifecycle) {
+      return res.json({
+        liveClass: {
+          id: lifecycle.classId,
+          title: lifecycle.title || 'Live Class',
+          subjectName: lifecycle.subject || 'General',
+          classLevel: 'All Classes',
+          teacherName: 'Instructor',
+          status: lifecycle.status,
+          scheduledDate: (lifecycle.startTime || new Date().toISOString()).slice(0, 10),
+          expectedDurationMinutes: 60,
+          updatedAt: lifecycle.updatedAt,
+        },
+      });
+    }
+    return res.status(404).json({ error: 'Live class not found.' });
+  }
+  return res.json({ liveClass: found });
 });
 
 // Server-side Gemini AI clients (Interactions API)
@@ -1385,6 +1484,53 @@ function isGeminiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim());
 }
 
+function formatGeminiServerError(err: any): { status: number; message: string; isKeyError: boolean } {
+  const statusCode = Number(err?.status || err?.statusCode || err?.code || 500);
+  const rawDetails = `${err?.message || ''} ${err?.body || ''}`;
+
+  if (
+    rawDetails.includes('API_KEY_INVALID') ||
+    rawDetails.includes('API key not valid') ||
+    rawDetails.includes('API key expired') ||
+    statusCode === 401
+  ) {
+    return {
+      status: 503,
+      isKeyError: true,
+      message:
+        'Gemini API key valid nahi hai ya expire ho chuki hai. Kripya Settings > Secrets panel mein apni valid GEMINI_API_KEY update karein.',
+    };
+  }
+
+  if (statusCode === 403 || rawDetails.includes('PERMISSION_DENIED')) {
+    return {
+      status: 403,
+      isKeyError: true,
+      message:
+        'Is GEMINI_API_KEY ko Gemini API permission nahi hai. Settings > Secrets panel mein key check karein.',
+    };
+  }
+
+  if (statusCode === 429 || rawDetails.includes('RESOURCE_EXHAUSTED') || rawDetails.includes('quota')) {
+    return {
+      status: 429,
+      isKeyError: false,
+      message: 'AI usage limit temporarily poori ho gayi hai. Kuch seconds baad dobara try karein.',
+    };
+  }
+
+  const stripped = String(err?.message || 'Failed to generate Gemini response.')
+    .replace(/\{[\s\S]*"httpMeta"[\s\S]*\}/g, '')
+    .replace(/^\d{3}\s+API error occurred:\s*/i, '')
+    .trim();
+
+  return {
+    status: statusCode >= 400 && statusCode < 600 ? statusCode : 500,
+    isKeyError: false,
+    message: stripped || 'AI service temporarily unavailable. Please try again shortly.',
+  };
+}
+
 async function callGeminiInteraction(params: {
   input: string | GeminiInputBlock[];
   systemInstruction?: string;
@@ -1398,7 +1544,7 @@ async function callGeminiInteraction(params: {
 }): Promise<string> {
   if (!isGeminiConfigured()) {
     const err: any = new Error(
-      'Gemini API key सेट नहीं है। कृपया Settings > Secrets में GEMINI_API_KEY जोड़ें।'
+      'Gemini API key set nahi hai. Kripya Settings > Secrets mein GEMINI_API_KEY add karein.'
     );
     err.status = 503;
     throw err;
@@ -1430,17 +1576,22 @@ async function callGeminiInteraction(params: {
       }
       throw new Error(`Gemini (${model}) returned empty output.`);
     } catch (err: any) {
-      const status = err?.status || err?.code;
-      // Don't retry auth/key errors across models
-      if (status === 403 || status === 401 || String(err?.message || '').includes('API_KEY_INVALID')) {
-        throw err;
+      const formatted = formatGeminiServerError(err);
+      // Immediately surface API key / permission issues instead of retrying all models
+      if (formatted.isKeyError) {
+        const cleanErr: any = new Error(formatted.message);
+        cleanErr.status = formatted.status;
+        throw cleanErr;
       }
-      console.warn(`Gemini model ${model} failed, trying fallback:`, err?.message || err);
+      console.warn(`Gemini model ${model} failed, trying fallback:`, formatted.message);
       lastErr = err;
-      await new Promise((r) => setTimeout(r, 100));
+      await new Promise((r) => setTimeout(r, 120));
     }
   }
-  throw lastErr || new Error('Failed to generate Gemini response.');
+  const finalFormatted = formatGeminiServerError(lastErr);
+  const finalErr: any = new Error(finalFormatted.message);
+  finalErr.status = finalFormatted.status;
+  throw finalErr;
 }
 
 // Helper for educational tutor prompt
@@ -1527,41 +1678,66 @@ function parseJsonSafely<T>(raw: string | undefined, fallback: T): T {
 // 1. AI Tutor Endpoint
 app.post('/api/ai/tutor', async (req: Request, res: Response) => {
   try {
-    const { prompt, mode, subject, chapter, imageBase64, mimeType, language = 'auto' } = req.body;
+    const {
+      prompt: rawPrompt,
+      question,
+      mode,
+      subject,
+      chapter,
+      imageBase64,
+      mimeType,
+      language = 'auto',
+      history,
+    } = req.body || {};
+    const prompt = typeof rawPrompt === 'string' && rawPrompt.trim() ? rawPrompt.trim() : typeof question === 'string' ? question.trim() : '';
 
     if (!prompt && !imageBase64) {
       return res.status(400).json({ error: 'Prompt or image is required.' });
     }
 
+    // Honor explicit language requests written inside the student's question (e.g. "in English", "English mein batao")
+    const pLower = prompt.toLowerCase();
+    let effectiveLang: string = typeof language === 'string' ? language : 'auto';
+    if (effectiveLang === 'auto') {
+      if (/\b(in english|english mein|english me|english please|explain in english|answer in english|tell in english|reply in english|angrezi|angreji)\b/.test(pLower) || /इंग्लिश\s*में|अंग्रेजी\s*में|english\s*में/i.test(prompt)) {
+        effectiveLang = 'en';
+      } else if (/\b(in hindi|hindi mein|hindi me|hindi please|reply in hindi|answer in hindi)\b/.test(pLower) || /हिंदी\s*में|हिन्दी\s*में/.test(prompt)) {
+        effectiveLang = 'hi';
+      } else if (/\b(in hinglish|hinglish mein|hinglish me)\b/.test(pLower)) {
+        effectiveLang = 'hinglish';
+      }
+    }
+
     const languageDirective =
-      language === 'hi'
-        ? 'Reply strictly in clear, simple Hindi (Devanagari script) with standard scientific formulas.'
-        : language === 'hinglish'
-        ? 'Reply strictly in clear, natural Hinglish (Hindi written in English letters, easy for Indian students).'
-        : language === 'en'
-        ? 'Reply strictly in simple, clear English.'
-        : 'Detect the student’s language automatically (English, Devanagari Hindi, or Roman Hinglish) and reply in the exact same language and script.';
+      effectiveLang === 'hi'
+        ? 'MANDATORY LANGUAGE RULE: Reply STRICTLY in clear, simple Hindi (Devanagari script) with standard scientific formulas. Do NOT switch to English paragraphs.'
+        : effectiveLang === 'hinglish'
+        ? 'MANDATORY LANGUAGE RULE: Reply STRICTLY in clear, natural Hinglish (Hindi written in English letters, easy for Indian students).'
+        : effectiveLang === 'en'
+        ? 'MANDATORY LANGUAGE RULE: Reply STRICTLY in clear, simple, fluent ENGLISH ONLY. Even if the previous conversation or topic had Hindi words, every word of your explanation MUST be in English.'
+        : 'Detect the student’s language automatically from the latest message (English → English ONLY; Devanagari Hindi → Devanagari Hindi; Roman Hinglish → Hinglish). NEVER force Hindi when the student wrote or asked in English.';
 
     let modeInstruction = '';
     switch (mode) {
       case 'calculation':
       case 'human_calc':
-        modeInstruction = 'Perform an authentic HUMAN-STYLE STEP-BY-STEP CALCULATION (मानव शैली हस्तलिखित गणना). 1) Given values & unit conversions, 2) Governing formula, 3) Detailed human scratchpad substitution with intermediate arithmetic and cancellations without skipping steps, 4) Highlighted final answer with units, 5) Reality sanity check and exam trap tip.';
+        modeInstruction = 'MODE: CALCULATION. Perform an authentic HUMAN-STYLE STEP-BY-STEP CALCULATION. 1) Given values & unit conversions, 2) Governing formula, 3) Detailed scratchpad substitution with intermediate arithmetic and cancellations without skipping steps, 4) Highlighted final answer with units, 5) Reality sanity check and exam trap tip.';
         break;
       case 'detailed':
-        modeInstruction = 'Provide a DETAILED, comprehensive academic explanation with underlying principles, formulas, edge cases, and expanded theoretical context.';
+        modeInstruction =
+          'MODE: DETAILED (NOT quick, NOT brief). Write a genuinely thorough, comprehensive, well-structured explanation covering: 1) Clear definition & intuition, 2) Core principle/theory in depth, 3) Formula/equation & meaning of every symbol (or mechanism/stages), 4) Real-life relatable example or worked numerical, 5) Common exam traps & key distinctions, 6) Quick recap line. Aim for ~220–380 words of crystal-clear teaching.';
         break;
       case 'summary':
       case 'summarize':
-        modeInstruction = 'Provide a SHORT, high-yield bulleted summary of key takeaways, core definitions, and primary formulas only.';
+        modeInstruction = 'MODE: SUMMARY. Provide a SHORT, high-yield bulleted summary of key takeaways, core definitions, and primary formulas only (max 5–6 tight bullets).';
         break;
       case 'steps':
       case 'stepwise':
-        modeInstruction = 'Provide a clean, human-style numbered STEP-BY-STEP calculation and logical derivation. Show each intermediate step and calculation arithmetic clearly with the final answer highlighted.';
+        modeInstruction = 'MODE: STEP-BY-STEP. Provide a clean, numbered step-by-step derivation or calculation showing every intermediate step clearly with the final answer highlighted.';
         break;
       case 'explain':
       case 'simple':
-        modeInstruction = 'Explain in simple, human, conversational language using an everyday relatable analogy. Keep it intuitive, friendly, and easy to grasp.';
+        modeInstruction = 'MODE: SIMPLE. Explain in simple, friendly everyday language using one relatable analogy so even a beginner grasps it immediately.';
         break;
       case 'example':
         modeInstruction = 'Provide two practical, worked-out examples illustrating this concept from basic to exam difficulty.';
@@ -1570,12 +1746,31 @@ app.post('/api/ai/tutor', async (req: Request, res: Response) => {
         modeInstruction = 'Detail the 3 most common errors or misconceptions students make with this topic and how to avoid them.';
         break;
       default:
-        modeInstruction = 'Give a FAST, CRISP, DIRECT answer (max 4–6 short lines or bullets, no fluff). If it is a numerical problem, show formula → substitution → final answer cleanly.';
+        modeInstruction = 'MODE: QUICK. Give a FAST, CRISP, DIRECT answer (max 4–6 short lines or bullets, no fluff). If it is a numerical problem, show formula → substitution → final answer cleanly.';
     }
 
     const isFastMode = !mode || mode === 'fast' || mode === 'general' || mode === 'summary' || mode === 'summarize' || mode === 'simple' || mode === 'explain';
 
-    const textQuery = `Subject: ${subject || 'General STEM'}\nChapter: ${chapter || 'General'}\nLanguage Rule: ${languageDirective}\nTask: ${modeInstruction}\n\nStudent Doubt/Question:\n${prompt || 'Please explain the attached problem in detail.'}`;
+    // Include bounded recent conversation history so follow-up questions keep full context
+    const safeHistory = Array.isArray(history)
+      ? history
+          .filter(
+            (m: any) =>
+              m &&
+              (m.role === 'user' || m.role === 'assistant') &&
+              typeof m.text === 'string' &&
+              m.text.trim().length > 0
+          )
+          .slice(-8)
+          .map((m: any) => `${m.role === 'user' ? 'Student' : 'Tutor'}: ${m.text.trim().slice(0, 700)}`)
+          .join('\n')
+      : '';
+
+    const contextHeader = subject && subject !== 'General' ? `Subject: ${subject}\n` : '';
+    const chapterHeader = chapter && chapter !== 'General' ? `Chapter: ${chapter}\n` : '';
+    const historyBlock = safeHistory ? `\nRecent Conversation Context (use for follow-ups like "explain in detail", "tell in English", "give example"):\n${safeHistory}\n` : '';
+
+    const textQuery = `${contextHeader}${chapterHeader}${languageDirective}\n${modeInstruction}${historyBlock}\nLatest Student Doubt/Request:\n${prompt || 'Please explain the attached problem in detail.'}`;
 
     let inputPayload: string | GeminiInputBlock[] = textQuery;
 
@@ -1714,9 +1909,10 @@ Each flashcard must test a single core definition, formula, rule, or mechanism. 
 // 3. AI Quiz Generator Endpoint (Supports Human-Style Calculation Quizzes)
 app.post('/api/ai/quiz', async (req: Request, res: Response) => {
   try {
-    const { topic, subject, chapter, count = 5, type = 'concept', isCalculation } = req.body;
+    const { topic, subject, chapter, count = 5, notesText, type = 'concept', isCalculation } = req.body;
 
     const isCalcMode = isCalculation || type === 'calculation';
+    const refNotes = typeof notesText === 'string' && notesText.trim() ? `\nReference Explanation / Source Notes:\n${notesText.trim().slice(0, 2200)}\n` : '';
 
     let prompt = '';
     let systemInstruction = '';
@@ -1725,7 +1921,7 @@ app.post('/api/ai/quiz', async (req: Request, res: Response) => {
       prompt = `Generate a ${count}-question HUMAN-STYLE CALCULATION QUIZ (संख्यात्मक गणना परीक्षा) for:
 Subject: ${subject || 'Physics / Chemistry / Mathematics'}
 Chapter: ${chapter || 'Core Problem Solving'}
-Topic: ${topic || 'Numerical Calculations'}
+Topic: ${topic || 'Numerical Calculations'}${refNotes}
 
 CRITICAL RULES FOR CALCULATION QUIZZES:
 1. Every question must be a quantitative numerical problem with concrete numbers and units.
@@ -1742,7 +1938,7 @@ CRITICAL RULES FOR CALCULATION QUIZZES:
       prompt = `Generate a ${count}-question multiple choice quiz (MCQ) for:
 Subject: ${subject || 'General Science'}
 Chapter: ${chapter || 'Core Syllabus'}
-Topic: ${topic || 'Concepts'}
+Topic: ${topic || 'Concepts'}${refNotes}
 
 Each question must have exactly 4 plausible options, one correct option index (0, 1, 2, or 3), and a thorough explanation explaining why the correct choice is right and others are incorrect. Write in simple human language with textbook symbols (no LaTeX or Markdown).`;
 
@@ -1835,9 +2031,10 @@ app.post('/api/ai/transcribe', async (req: Request, res: Response) => {
     });
     return res.json({ transcription: interaction.output_text?.trim() || '' });
   } catch (error: any) {
-    console.error('Gemini transcribe error:', error);
-    return res.status(error?.status || 500).json({
-      error: error?.message || 'Failed to transcribe audio.',
+    const formatted = formatGeminiServerError(error);
+    console.error('Gemini transcribe error:', formatted.message);
+    return res.status(formatted.status).json({
+      error: formatted.message,
     });
   }
 });
@@ -1889,9 +2086,10 @@ app.post('/api/ai/tts', async (req: Request, res: Response) => {
     }
     return res.json({ audioUrl: `data:${audio.mime_type || 'audio/wav'};base64,${audio.data}` });
   } catch (error: any) {
-    console.error('Gemini TTS error:', error);
-    return res.status(error?.status || 500).json({
-      error: error?.message || 'Failed to generate speech.',
+    const formatted = formatGeminiServerError(error);
+    console.error('Gemini TTS error:', formatted.message);
+    return res.status(formatted.status).json({
+      error: formatted.message,
       fallback: 'browser',
     });
   }
@@ -2084,12 +2282,25 @@ app.post('/api/classes/:id/start', (req: Request, res: Response) => {
   }
   const classId = String(req.params.id);
   const item = getOrCreateLifecycle(classId);
+  const nowIso = new Date().toISOString();
+  const existingServer = serverLiveClasses.find((c) => c.id === classId);
+  const patch: Record<string, any> = {
+    status: 'LIVE',
+    actualStartedAt: existingServer?.actualStartedAt || nowIso,
+    updatedAt: nowIso,
+  };
+  if (req.body?.title) patch.title = String(req.body.title);
+  if (req.body?.subjectName) patch.subjectName = String(req.body.subjectName);
+  if (req.body?.classLevel) patch.classLevel = String(req.body.classLevel);
+  if (req.body?.userName) patch.teacherName = String(req.body.userName);
+  upsertServerLiveClass(classId, patch);
+
   if (item.status === 'LIVE') {
-    return res.json({ success: true, duplicate: true, status: 'LIVE', classId });
+    return res.json({ success: true, duplicate: true, status: 'LIVE', classId, liveClass: serverLiveClasses.find((c) => c.id === classId) });
   }
   item.status = 'LIVE';
-  item.startTime = new Date().toISOString();
-  item.updatedAt = item.startTime;
+  item.startTime = nowIso;
+  item.updatedAt = nowIso;
   const ev = emitClassEvent('class.started', classId, actor.uid, { startedAt: item.startTime });
   recordAudit({
     action: 'class.started',
@@ -2099,7 +2310,7 @@ app.post('/api/classes/:id/start', (req: Request, res: Response) => {
     targetType: 'liveClass',
     targetId: classId,
   });
-  return res.json({ success: true, status: 'LIVE', event: ev });
+  return res.json({ success: true, status: 'LIVE', event: ev, liveClass: serverLiveClasses.find((c) => c.id === classId) });
 });
 
 app.post('/api/classes/:id/join', (req: Request, res: Response) => {
@@ -2152,10 +2363,16 @@ app.post('/api/classes/:id/end', (req: Request, res: Response) => {
   }
   const classId = String(req.params.id);
   const item = getOrCreateLifecycle(classId);
+  const nowIso = new Date().toISOString();
   item.status = 'ENDED';
-  item.endTime = new Date().toISOString();
-  item.updatedAt = item.endTime;
+  item.endTime = nowIso;
+  item.updatedAt = nowIso;
   item.activeParticipants.clear();
+  upsertServerLiveClass(classId, {
+    status: 'ENDED',
+    actualEndedAt: nowIso,
+    updatedAt: nowIso,
+  });
   const ev = emitClassEvent('class.ended', classId, actor.uid, { endedAt: item.endTime });
   recordAudit({
     action: 'class.ended',
@@ -2166,6 +2383,25 @@ app.post('/api/classes/:id/end', (req: Request, res: Response) => {
     targetId: classId,
   });
   return res.json({ success: true, status: 'ENDED', event: ev });
+});
+
+// Persist recording metadata (status, URL, duration, published status) on server store
+app.post('/api/classes/:id/recording', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'teacher' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Only the instructor or admin can update recording status.' });
+  }
+  const classId = String(req.params.id);
+  const patch: Record<string, any> = { updatedAt: new Date().toISOString() };
+  if (req.body?.recordingStatus) patch.recordingStatus = String(req.body.recordingStatus);
+  if (req.body?.recordingUrl) patch.recordingUrl = String(req.body.recordingUrl);
+  if (typeof req.body?.recordingDurationSeconds === 'number') {
+    patch.recordingDurationSeconds = req.body.recordingDurationSeconds;
+  }
+  if (req.body?.status) patch.status = String(req.body.status);
+  if (req.body?.publishedAt) patch.publishedAt = String(req.body.publishedAt);
+  upsertServerLiveClass(classId, patch);
+  return res.json({ success: true, liveClass: serverLiveClasses.find((c) => c.id === classId) });
 });
 
 app.get('/api/classes/upcoming', (_req: Request, res: Response) => {
@@ -2434,8 +2670,9 @@ app.post('/api/notes/generate', async (req: Request, res: Response) => {
     emitClassEvent('notes.completed', String(classId), actor.uid, { noteId: record.id });
     return res.json({ success: true, notes: record });
   } catch (err: any) {
-    console.error('AI lecture notes error:', err);
-    return res.status(500).json({ error: err?.message || 'Failed to generate AI lecture notes.' });
+    const formatted = formatGeminiServerError(err);
+    console.error('AI lecture notes error:', formatted.message);
+    return res.status(formatted.status).json({ error: formatted.message });
   }
 });
 
@@ -2465,6 +2702,86 @@ app.post('/api/notes/smart-board', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('AI Smart Board error:', err);
     return res.status(err?.status || 500).json({ error: err?.message || 'AI Smart Board request failed.' });
+  }
+});
+
+app.post('/api/notes/formula-ai', async (req: Request, res: Response) => {
+  try {
+    const actor = resolveRequesterRole(req);
+    if (actor.role !== 'teacher' && actor.role !== 'admin') {
+      return res.status(403).json({ error: 'Only teachers can generate AI formulas.' });
+    }
+    if (!isGeminiConfigured()) {
+      return res.status(503).json({
+        error: 'Gemini API key is not configured. Please check GEMINI_API_KEY in Settings > Secrets.',
+      });
+    }
+    const { query: rawQuery, subject } = req.body || {};
+    const topic = String(rawQuery || '').trim();
+    if (!topic) {
+      return res.status(400).json({ error: 'Please type a topic, law, or formula name first.' });
+    }
+
+    const rawJson = await callGeminiInteraction({
+      systemInstruction:
+        'You are a precise math, physics, and chemistry formula assistant for teachers using a live digital whiteboard. ' +
+        'Generate 4 to 8 accurate, textbook-grade formulas for the requested topic (understand Hindi, Hinglish, or English queries). ' +
+        'Use clean Unicode math symbols (×, ÷, ², ³, ⁿ, ⁻¹, √, π, θ, α, β, Δ, λ, ω, Σ, ∫, →, ≈, ≤, ≥, ±, ½) and NEVER use LaTeX dollar signs ($), backslashes (\\frac), or markdown formatting.',
+      input: `Subject: ${String(subject || 'Science & Math').slice(0, 60)}\nTopic / Request: ${topic.slice(0, 300)}\nReturn 4 to 8 crisp, ready-to-stamp formulas with short labels.`,
+      thinkingLevel: 'minimal',
+      fastFirst: true,
+      responseFormat: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            formulas: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  label: { type: 'string' },
+                  text: { type: 'string' },
+                  category: { type: 'string' },
+                },
+                required: ['label', 'text', 'category'],
+              },
+            },
+          },
+          required: ['formulas'],
+        },
+      },
+    });
+
+    let parsed: any = null;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      const m = rawJson.match(/\{[\s\S]*\}/);
+      if (m) parsed = JSON.parse(m[0]);
+    }
+
+    const formulas = Array.isArray(parsed?.formulas)
+      ? parsed.formulas
+          .map((item: any) => ({
+            label: String(item?.label || 'Formula').trim().slice(0, 32),
+            text: String(item?.text || '').replace(/\$/g, '').trim().slice(0, 140),
+            category: String(item?.category || subject || 'AI').trim().slice(0, 16),
+          }))
+          .filter((item: { text: string }) => item.text.length > 0)
+          .slice(0, 8)
+      : [];
+
+    if (formulas.length === 0) {
+      return res.status(502).json({ error: 'AI returned no formulas for this topic. Try rephrasing.' });
+    }
+
+    return res.json({ success: true, formulas });
+  } catch (err: any) {
+    const formatted = formatGeminiServerError(err);
+    console.error('AI Formula Generator error:', formatted.message);
+    return res.status(formatted.status).json({ error: formatted.message });
   }
 });
 
@@ -2761,6 +3078,11 @@ app.use('/api', (err: any, _req: Request, res: Response, _next: any) => {
   });
 });
 
+// Serve empty 204 for legacy /favicon.ico requests (SVG favicon is declared in index.html)
+app.get('/favicon.ico', (_req: Request, res: Response) => {
+  res.status(204).end();
+});
+
 // Full-stack Vite mounting
 async function startServer() {
   const httpServer = http.createServer(app);
@@ -2771,7 +3093,8 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: isHmrDisabled ? false : { server: httpServer },
+        hmr: !isHmrDisabled,
+        ws: isHmrDisabled ? false : { server: httpServer },
       },
       appType: 'spa',
     });

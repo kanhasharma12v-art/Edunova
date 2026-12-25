@@ -29,6 +29,10 @@ import {
   playSpeakerTestTone,
   checkMediaDevices,
 } from '../lib/webrtc';
+import {
+  enterLiveFullscreenAndLandscape,
+  exitLiveFullscreenAndLandscape,
+} from '../lib/liveFullscreen';
 
 interface LiveWaitingRoomModalProps {
   isOpen: boolean;
@@ -171,6 +175,8 @@ export const LiveWaitingRoomModal: React.FC<LiveWaitingRoomModalProps> = ({
 
   // Clean and enter classroom
   const handleEnter = () => {
+    // Enter fullscreen + landscape synchronously during user gesture
+    void enterLiveFullscreenAndLandscape();
     // Release preview stream so classroom can acquire or inherit it
     if (audioMeterRef.current) {
       audioMeterRef.current.stop();
@@ -183,6 +189,8 @@ export const LiveWaitingRoomModal: React.FC<LiveWaitingRoomModalProps> = ({
 
   // Teacher starts live class
   const handleTeacherStart = async () => {
+    // Trigger fullscreen + landscape BEFORE any await so mobile browsers preserve the tap gesture
+    void enterLiveFullscreenAndLandscape();
     try {
       setStartingClass(true);
       const nowIso = new Date().toISOString();
@@ -216,6 +224,7 @@ export const LiveWaitingRoomModal: React.FC<LiveWaitingRoomModalProps> = ({
       handleEnter();
     } catch (err: any) {
       console.error('Failed to start class:', err);
+      void exitLiveFullscreenAndLandscape();
       setDeviceError('Could not start live class: ' + (err.message || 'Permission denied'));
     } finally {
       setStartingClass(false);
@@ -227,7 +236,7 @@ export const LiveWaitingRoomModal: React.FC<LiveWaitingRoomModalProps> = ({
   const isLive = currentClassState.status === 'LIVE';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/88 animate-in fade-in duration-200">
       <div className="bg-white dark:bg-slate-900 w-full max-w-4xl rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[92vh]">
         {/* Header */}
         <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/50">
@@ -291,7 +300,7 @@ export const LiveWaitingRoomModal: React.FC<LiveWaitingRoomModalProps> = ({
               )}
 
               {/* Floating Camera / Mic Toggle Overlay */}
-              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-3 bg-slate-900/80 backdrop-blur-md px-4 py-2 rounded-full border border-slate-700/60 shadow-lg">
+              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-3 bg-slate-900/92 px-4 py-2 rounded-full border border-slate-700/60 shadow-lg">
                 <button
                   type="button"
                   onClick={toggleAudio}

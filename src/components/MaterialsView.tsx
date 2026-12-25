@@ -185,9 +185,9 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
             <button
               key={sub.id}
               onClick={() => handleSubjectChange(sub.id)}
-              className={`pb-2.5 pt-1 text-xs font-semibold whitespace-nowrap border-b-2 transition cursor-pointer ${
+              className={`pb-2.5 pt-1 text-xs font-bold whitespace-nowrap border-b-2 transition cursor-pointer ${
                 isActive
-                  ? 'border-emerald-600 dark:border-emerald-400 text-slate-900 dark:text-white'
+                  ? 'border-blue-600 dark:border-sky-400 text-blue-700 dark:text-sky-300'
                   : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
@@ -228,8 +228,8 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                     onClick={() => setSelectedMaterial(mat)}
                     className={`p-4 cursor-pointer transition ${
                       isSelected
-                        ? 'bg-indigo-50/70 border-indigo-400 shadow-xs'
-                        : 'bg-white border-slate-200 hover:bg-slate-50 hover:border-slate-300'
+                        ? 'bg-gradient-to-br from-sky-50 via-blue-50/80 to-indigo-50/80 dark:from-blue-950/60 dark:to-indigo-950/50 border-blue-400 dark:border-sky-500/60 shadow-sm'
+                        : 'bg-white dark:bg-slate-900 border-slate-200/90 dark:border-slate-800 hover:bg-blue-50/40 dark:hover:bg-slate-800/70 hover:border-blue-200 dark:hover:border-slate-700'
                     }`}
                   >
                     <div className="flex items-center justify-between mb-1.5">
@@ -276,8 +276,8 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                         )}
                       </div>
                     </div>
-                    <CardTitle className="text-slate-900 leading-snug">{mat.title}</CardTitle>
-                    <Caption className="text-slate-500 mt-1 block">
+                    <CardTitle className="text-slate-900 dark:text-white leading-snug">{mat.title}</CardTitle>
+                    <Caption className="text-slate-500 dark:text-slate-400 mt-1 block">
                       {mat.chapter} · {mat.topic}
                     </Caption>
 
@@ -319,18 +319,18 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
         {/* Right: Selected Material Reader or 3D Visualizer */}
         <div className="md:col-span-2 space-y-4">
           {selectedMaterial ? (
-            <Card className="p-6 space-y-5">
-              <div className="flex items-start justify-between gap-3 pb-3.5 border-b border-slate-100">
-                <div>
-                  <div className="flex items-center gap-2 mb-1.5">
+            <Card className="p-5 sm:p-6 space-y-5 glass-panel">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 pb-3.5 border-b border-slate-200/70 dark:border-slate-800">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 mb-1.5">
                     <Badge variant="indigo">
                       {selectedMaterial.subject}
                     </Badge>
-                    <Caption className="text-slate-500 font-medium">
+                    <Caption className="text-slate-500 dark:text-slate-400 font-medium">
                       {selectedMaterial.chapter} · {selectedMaterial.topic}
                     </Caption>
                   </div>
-                  <h2 className="text-lg sm:text-xl font-black text-slate-900">{selectedMaterial.title}</h2>
+                  <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">{selectedMaterial.title}</h2>
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
@@ -387,7 +387,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
               </div>
             </Card>
           ) : (
-            <Card className="p-12 text-center text-slate-500">
+            <Card className="p-12 text-center text-slate-500 dark:text-slate-400 glass-panel">
               Select a chapter or topic from the left to read notes or explore 3D models.
             </Card>
           )}
@@ -396,11 +396,11 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
 
       {/* Upload/Add Material Modal for Teachers */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm animate-in fade-in">
-          <div className="bg-white rounded-3xl w-full max-w-lg p-6 shadow-2xl border border-slate-200 space-y-4">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-              <h3 className="font-extrabold text-slate-900 text-base">Upload Study Resource</h3>
-              <button onClick={() => setShowAddModal(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-sm">
+          <div className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-lg p-6 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
+              <h3 className="font-extrabold text-slate-900 dark:text-white text-base">Upload Study Resource</h3>
+              <button onClick={() => setShowAddModal(false)} className="text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -524,16 +524,16 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
 
       {/* Edit Material Modal */}
       {editingMaterial && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm animate-in fade-in">
-          <div className="bg-white rounded-3xl w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 p-6 sm:p-7 space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-sm">
+          <div className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 dark:border-slate-800 p-6 sm:p-7 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
               <div>
-                <h3 className="text-base font-black text-slate-900">Edit Study Material</h3>
-                <p className="text-xs text-slate-400">Correct any mistakes in notes, formulas, topics, or chapters.</p>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">Edit Study Material</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">Correct any mistakes in notes, formulas, topics, or chapters.</p>
               </div>
               <button
                 onClick={() => setEditingMaterial(null)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-xl cursor-pointer"
+                className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-white rounded-xl cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>

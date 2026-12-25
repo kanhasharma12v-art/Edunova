@@ -1,0 +1,1193 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  X,
+  RotateCw,
+  Play,
+  Pause,
+  RotateCcw,
+  Plus,
+  Minus,
+  Sun,
+  Square,
+  Circle,
+  GripHorizontal,
+  ArrowUpDown,
+  Sigma,
+  Sparkles,
+  Loader2,
+  Send,
+  Trash2,
+} from 'lucide-react';
+
+export interface RulerState {
+  x: number;
+  y: number;
+  angle: number; // degrees
+  length: number; // px
+}
+
+export interface ProtractorState {
+  x: number;
+  y: number;
+  angle: number;
+  radius: number;
+}
+
+export interface SetSquareState {
+  x: number;
+  y: number;
+  angle: number;
+  size: number;
+}
+
+/** Converts screen pointer delta into local container delta when CSS-rotated 90deg clockwise. */
+export function mapRotatedDelta(
+  screenDx: number,
+  screenDy: number,
+  forceRotated?: boolean
+): { dx: number; dy: number } {
+  if (!forceRotated) return { dx: screenDx, dy: screenDy };
+  // For CSS rotate(90deg): local +X points to screen +Y, local +Y points to screen -X
+  return { dx: screenDy, dy: -screenDx };
+}
+
+/** Converts viewport clientX/clientY to local element coords respecting optional 90deg clockwise rotation. */
+export function clientToLocalCoords(
+  clientX: number,
+  clientY: number,
+  rect: DOMRect,
+  forceRotated?: boolean
+): { x: number; y: number } {
+  if (!forceRotated) {
+    return { x: clientX - rect.left, y: clientY - rect.top };
+  }
+  // When rotated 90deg clockwise around center:
+  // rect.width is local height, rect.height is local width
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const sx = clientX - cx;
+  const sy = clientY - cy;
+  const localW = rect.height;
+  const localH = rect.width;
+  return {
+    x: sy + localW / 2,
+    y: -sx + localH / 2,
+  };
+}
+
+/**
+ * Snaps a local viewport point onto the top or bottom straight edge of the ruler
+ * if it lies within `threshold` pixels of the edge segment.
+ */
+export function snapLocalPointToRuler(
+  pt: { x: number; y: number },
+  ruler: RulerState,
+  threshold = 24
+): { x: number; y: number; snapped: boolean } {
+  const rad = (ruler.angle * Math.PI) / 180;
+  const ux = Math.cos(rad);
+  const uy = Math.sin(rad);
+  const nx = -uy;
+  const ny = ux;
+  const rulerHeight = 54;
+
+  // Check top edge (offset 0) and bottom edge (offset rulerHeight)
+  const edges = [0, rulerHeight];
+  let bestDist = threshold;
+  let bestPt: { x: number; y: number } | null = null;
+
+  for (const offset of edges) {
+    const ox = ruler.x + nx * offset;
+    const oy = ruler.y + ny * offset;
+    const rx = pt.x - ox;
+    const ry = pt.y - oy;
+    const proj = rx * ux + ry * uy;
+    if (proj < -18 || proj > ruler.length + 18) continue;
+    const clampedProj = Math.max(0, Math.min(ruler.length, proj));
+    const perp = Math.abs(rx * nx + ry * ny);
+    if (perp < bestDist) {
+      bestDist = perp;
+      bestPt = {
+        x: ox + ux * clampedProj,
+        y: oy + uy * clampedProj,
+      };
+    }
+  }
+
+  return bestPt ? { ...bestPt, snapped: true } : { ...pt, snapped: false };
+}
+
+/* ─────────────────────────── Interactive Ruler ─────────────────────────── */
+interface InteractiveRulerProps {
+  state: RulerState;
+  onChange: (next: RulerState) => void;
+  onClose: () => void;
+  forceRotated?: boolean;
+}
+
+export const InteractiveRuler: React.FC<InteractiveRulerProps> = ({
+  state,
+  onChange,
+  onClose,
+  forceRotated,
+}) => {
+  const dragRef = useRef<{
+    mode: 'move' | 'rotate' | 'resize';
+    startX: number;
+    startY: number;
+    orig: RulerState;
+  } | null>(null);
+
+  const handlePointerDown = (
+    e: React.PointerEvent,
+    mode: 'move' | 'rotate' | 'resize'
+  ) => {
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dragRef.current = {
+      mode,
+      startX: e.clientX,
+      startY: e.clientY,
+      orig: { ...state },
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent) => {
+    if (!dragRef.current) return;
+    e.stopPropagation();
+    const { mode, startX, startY, orig } = dragRef.current;
+    const { dx, dy } = mapRotatedDelta(
+      e.clientX - startX,
+      e.clientY - startY,
+      forceRotated
+    );
+
+    if (mode === 'move') {
+      onChange({ ...orig, x: orig.x + dx, y: orig.y + dy });
+    } else if (mode === 'rotate') {
+      const rad = (orig.angle * Math.PI) / 180;
+      const tipX = orig.x + Math.cos(rad) * orig.length + dx;
+      const tipY = orig.y + Math.sin(rad) * orig.length + dy;
+      let nextAngle = (Math.atan2(tipY - orig.y, tipX - orig.x) * 180) / Math.PI;
+      // Soft snap to 0, ±15, ±30, ±45, ±60, ±90, ±180
+      const snapTargets = [-180, -135, -90, -60, -45, -30, 0, 30, 45, 60, 90, 135, 180];
+      for (const target of snapTargets) {
+        if (Math.abs(nextAngle - target) < 2.8) {
+          nextAngle = target;
+          break;
+        }
+      }
+      onChange({ ...orig, angle: Math.round(nextAngle * 10) / 10 });
+    } else if (mode === 'resize') {
+      const rad = (orig.angle * Math.PI) / 180;
+      const deltaLen = dx * Math.cos(rad) + dy * Math.sin(rad);
+      onChange({
+        ...orig,
+        length: Math.max(180, Math.min(900, Math.round(orig.length + deltaLen))),
+      });
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent) => {
+    if (!dragRef.current) return;
+    e.stopPropagation();
+    dragRef.current = null;
+  };
+
+  const cmPx = 38; // 1cm visual tick spacing
+  const totalCm = Math.floor(state.length / cmPx);
+  const displayAngle = ((Math.round(state.angle) % 360) + 360) % 360;
+  const shownAngle = displayAngle > 180 ? displayAngle - 360 : displayAngle;
+
+  return (
+    <div
+      style={{
+        position: 'absolute',
+        left: `${state.x}px`,
+        top: `${state.y}px`,
+        width: `${state.length}px`,
+        height: '54px',
+        transformOrigin: '0 0',
+        transform: `rotate(${state.angle}deg)`,
+        touchAction: 'none',
+      }}
+      className="z-30 select-none pointer-events-auto"
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+    >
+      <div
+        onPointerDown={(e) => handlePointerDown(e, 'move')}
+        className="w-full h-full rounded-md border border-amber-500/70 bg-amber-50/90 shadow-xl cursor-grab active:cursor-grabbing relative overflow-hidden"
+      >
+        {/* Top cm/mm ticks */}
+        <svg
+          width="100%"
+          height="100%"
+          className="absolute inset-0 pointer-events-none"
+        >
+          {Array.from({ length: totalCm * 10 + 1 }).map((_, i) => {
+            const x = i * (cmPx / 10);
+            if (x > state.length - 4) return null;
+            const isCm = i % 10 === 0;
+            const isHalf = i % 5 === 0 && !isCm;
+            const h = isCm ? 14 : isHalf ? 9 : 5;
+            return (
+              <g key={i}>
+                <line
+                  x1={x}
+                  y1={0}
+                  x2={x}
+                  y2={h}
+                  stroke="#78350f"
+                  strokeWidth={isCm ? 1.4 : 0.8}
+                  opacity={isCm ? 0.9 : 0.55}
+                />
+                {isCm && (
+                  <text
+                    x={x + 2}
+                    y={24}
+                    fontSize="9"
+                    fontWeight="700"
+                    fill="#78350f"
+                    fontFamily="ui-monospace, monospace"
+                  >
+                    {i / 10}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+          {/* Bottom subtle edge ticks */}
+          {Array.from({ length: totalCm * 2 + 1 }).map((_, i) => {
+            const x = i * (cmPx / 2);
+            if (x > state.length - 4) return null;
+            const isCm = i % 2 === 0;
+            return (
+              <line
+                key={`b-${i}`}
+                x1={x}
+                y1={54}
+                x2={x}
+                y2={isCm ? 46 : 49}
+                stroke="#92400e"
+                strokeWidth={isCm ? 1.1 : 0.7}
+                opacity={0.45}
+              />
+            );
+          })}
+        </svg>
+
+        {/* Center angle badge & controls */}
+        <div className="absolute inset-x-0 bottom-1 flex items-center justify-center gap-1.5 pointer-events-none">
+          <span className="px-1.5 py-0.5 rounded bg-amber-900/85 text-amber-50 text-[9px] font-bold font-mono tracking-tight">
+            {shownAngle}° • Snap Edge
+          </span>
+        </div>
+
+        {/* Close */}
+        <button
+          type="button"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClose();
+          }}
+          className="absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center shadow hover:bg-rose-700 cursor-pointer"
+          title="Close Ruler"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+
+        {/* Resize Handle */}
+        <button
+          type="button"
+          onPointerDown={(e) => handlePointerDown(e, 'resize')}
+          className="absolute right-8 top-1/2 -translate-y-1/2 w-5 h-6 rounded bg-amber-600/80 text-white flex items-center justify-center cursor-ew-resize hover:bg-amber-700"
+          title="Resize Ruler Length"
+        >
+          <GripHorizontal className="w-3 h-3" />
+        </button>
+      </div>
+
+      {/* Rotate Handle floating past the right edge */}
+      <button
+        type="button"
+        onPointerDown={(e) => handlePointerDown(e, 'rotate')}
+        className="w-7 h-7 rounded-full bg-indigo-600 border-2 border-white text-white shadow-lg flex items-center justify-center cursor-grab active:cursor-grabbing hover:bg-indigo-700"
+        style={{
+          position: 'absolute',
+          right: '-34px',
+          top: '50%',
+          transform: 'translateY(-50%)',
+        }}
+        title="Rotate Ruler (snaps to 30°/45°/60°/90°)"
+      >
+        <RotateCw className="w-3.5 h-3.5" />
+      </button>
+    </div>
+  );
+};
+
+/* ─────────────────────────── Interactive Protractor ─────────────────────────── */
+interface InteractiveProtractorProps {
+  state: ProtractorState;
+  onChange: (next: ProtractorState) => void;
+  onClose: () => void;
+  forceRotated?: boolean;
+}
+
+export const InteractiveProtractor: React.FC<InteractiveProtractorProps> = ({
+  state,
+  onChange,
+  onClose,
+  forceRotated,
+}) => {
+  const dragRef = useRef<{
+    mode: 'move' | 'rotate';
+    startX: number;
+    startY: number;
+    orig: ProtractorState;
+  } | null>(null);
+
+  const handlePointerDown = (e: React.PointerEvent, mode: 'move' | 'rotate') => {
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dragRef.current = { mode, startX: e.clientX, startY: e.clientY, orig: { ...state } };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent) => {
+    if (!dragRef.current) return;
+    e.stopPropagation();
+    const { mode, startX, startY, orig } = dragRef.current;
+    const { dx, dy } = mapRotatedDelta(e.clientX - startX, e.clientY - startY, forceRotated);
+    if (mode === 'move') {
+      onChange({ ...orig, x: orig.x + dx, y: orig.y + dy });
+    } else {
+      const cx = orig.x + orig.radius;
+      const cy = orig.y + orig.radius;
+      const rad = (orig.angle * Math.PI) / 180;
+      const hx = cx + Math.cos(rad) * orig.radius + dx;
+      const hy = cy + Math.sin(rad) * orig.radius + dy;
+      const nextAngle = (Math.atan2(hy - cy, hx - cx) * 180) / Math.PI;
+      onChange({ ...orig, angle: Math.round(nextAngle) });
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent) => {
+    if (!dragRef.current) return;
+    e.stopPropagation();
+    dragRef.current = null;
+  };
+
+  const r = state.radius;
+  const w = r * 2;
+  const h = r + 18;
+
+  return (
+    <div
+      style={{
+        position: 'absolute',
+        left: `${state.x}px`,
+        top: `${state.y}px`,
+        width: `${w}px`,
+        height: `${h}px`,
+        transformOrigin: `${r}px ${r}px`,
+        transform: `rotate(${state.angle}deg)`,
+        touchAction: 'none',
+      }}
+      className="z-30 select-none pointer-events-auto"
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+    >
+      <svg
+        width={w}
+        height={h}
+        viewBox={`0 0 ${w} ${h}`}
+        className="cursor-grab active:cursor-grabbing drop-shadow-xl"
+        onPointerDown={(e) => handlePointerDown(e, 'move')}
+      >
+        {/* Outer Semi-circle */}
+        <path
+          d={`M 0,${r} A ${r},${r} 0 0,1 ${w},${r} L ${w},${r + 12} L 0,${r + 12} Z`}
+          fill="rgba(224, 242, 254, 0.68)"
+          stroke="#0284c7"
+          strokeWidth="2"
+        />
+        {/* Inner cutout arc */}
+        <path
+          d={`M ${r * 0.45},${r} A ${r * 0.55},${r * 0.55} 0 0,1 ${r * 1.55},${r}`}
+          fill="rgba(255,255,255,0.22)"
+          stroke="#0284c7"
+          strokeWidth="1"
+          strokeDasharray="4 3"
+        />
+        {/* Center crosshair */}
+        <line x1={r - 10} y1={r} x2={r + 10} y2={r} stroke="#dc2626" strokeWidth="1.5" />
+        <line x1={r} y1={r - 10} x2={r} y2={r + 10} stroke="#dc2626" strokeWidth="1.5" />
+        <circle cx={r} cy={r} r={3} fill="#dc2626" />
+
+        {/* Degree Ticks */}
+        {Array.from({ length: 181 }).map((_, deg) => {
+          if (deg % 2 !== 0 && deg % 5 !== 0) return null;
+          const rad = ((180 - deg) * Math.PI) / 180;
+          const isTen = deg % 10 === 0;
+          const isFive = deg % 5 === 0 && !isTen;
+          const innerR = r - (isTen ? 16 : isFive ? 11 : 6);
+          const x1 = r + Math.cos(rad) * r;
+          const y1 = r - Math.sin(rad) * r;
+          const x2 = r + Math.cos(rad) * innerR;
+          const y2 = r - Math.sin(rad) * innerR;
+          return (
+            <g key={deg}>
+              <line
+                x1={x1}
+                y1={y1}
+                x2={x2}
+                y2={y2}
+                stroke={isTen ? '#0c4a6e' : '#0369a1'}
+                strokeWidth={isTen ? 1.4 : 0.8}
+              />
+              {isTen && deg % 20 === 0 && (
+                <text
+                  x={r + Math.cos(rad) * (r - 27)}
+                  y={r - Math.sin(rad) * (r - 27) + 3}
+                  textAnchor="middle"
+                  fontSize="9"
+                  fontWeight="700"
+                  fill="#0c4a6e"
+                  fontFamily="ui-monospace, monospace"
+                >
+                  {deg}°
+                </text>
+              )}
+            </g>
+          );
+        })}
+        <text
+          x={r}
+          y={r - r * 0.28}
+          textAnchor="middle"
+          fontSize="10"
+          fontWeight="700"
+          fill="#0369a1"
+        >
+          {state.angle}°
+        </text>
+      </svg>
+
+      {/* Close */}
+      <button
+        type="button"
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          onClose();
+        }}
+        className="absolute left-1/2 -translate-x-1/2 top-1/2 w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center shadow hover:bg-rose-700 cursor-pointer"
+        title="Close Protractor"
+      >
+        <X className="w-3.5 h-3.5" />
+      </button>
+
+      {/* Rotate handle */}
+      <button
+        type="button"
+        onPointerDown={(e) => handlePointerDown(e, 'rotate')}
+        className="w-7 h-7 rounded-full bg-sky-600 border-2 border-white text-white shadow-lg flex items-center justify-center cursor-grab active:cursor-grabbing hover:bg-sky-700"
+        style={{ position: 'absolute', right: '-14px', top: `${r - 14}px` }}
+        title="Rotate Protractor"
+      >
+        <RotateCw className="w-3.5 h-3.5" />
+      </button>
+    </div>
+  );
+};
+
+/* ─────────────────────────── Interactive Set Square ─────────────────────────── */
+interface InteractiveSetSquareProps {
+  state: SetSquareState;
+  onChange: (next: SetSquareState) => void;
+  onClose: () => void;
+  forceRotated?: boolean;
+}
+
+export const InteractiveSetSquare: React.FC<InteractiveSetSquareProps> = ({
+  state,
+  onChange,
+  onClose,
+  forceRotated,
+}) => {
+  const dragRef = useRef<{
+    mode: 'move' | 'rotate';
+    startX: number;
+    startY: number;
+    orig: SetSquareState;
+  } | null>(null);
+
+  const handlePointerDown = (e: React.PointerEvent, mode: 'move' | 'rotate') => {
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    dragRef.current = { mode, startX: e.clientX, startY: e.clientY, orig: { ...state } };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent) => {
+    if (!dragRef.current) return;
+    e.stopPropagation();
+    const { mode, startX, startY, orig } = dragRef.current;
+    const { dx, dy } = mapRotatedDelta(e.clientX - startX, e.clientY - startY, forceRotated);
+    if (mode === 'move') {
+      onChange({ ...orig, x: orig.x + dx, y: orig.y + dy });
+    } else {
+      const nextAngle = orig.angle + dx * 0.45 - dy * 0.25;
+      onChange({ ...orig, angle: Math.round(nextAngle) });
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent) => {
+    if (!dragRef.current) return;
+    e.stopPropagation();
+    dragRef.current = null;
+  };
+
+  const s = state.size;
+  return (
+    <div
+      style={{
+        position: 'absolute',
+        left: `${state.x}px`,
+        top: `${state.y}px`,
+        width: `${s}px`,
+        height: `${s}px`,
+        transformOrigin: `0 ${s}px`,
+        transform: `rotate(${state.angle}deg)`,
+        touchAction: 'none',
+      }}
+      className="z-30 select-none pointer-events-auto"
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+    >
+      <svg
+        width={s}
+        height={s}
+        viewBox={`0 0 ${s} ${s}`}
+        className="cursor-grab active:cursor-grabbing drop-shadow-xl"
+        onPointerDown={(e) => handlePointerDown(e, 'move')}
+      >
+        <polygon
+          points={`0,0 0,${s} ${s},${s}`}
+          fill="rgba(220, 252, 231, 0.62)"
+          stroke="#059669"
+          strokeWidth="2"
+        />
+        <polygon
+          points={`${s * 0.16},${s * 0.42} ${s * 0.16},${s * 0.84} ${s * 0.58},${s * 0.84}`}
+          fill="rgba(255,255,255,0.28)"
+          stroke="#059669"
+          strokeWidth="1.2"
+        />
+        {/* 90 deg square symbol */}
+        <rect
+          x={0}
+          y={s - 18}
+          width={18}
+          height={18}
+          fill="none"
+          stroke="#065f46"
+          strokeWidth="1.4"
+        />
+        <text x={24} y={s - 8} fontSize="10" fontWeight="700" fill="#065f46">90°</text>
+        <text x={8} y={38} fontSize="9" fontWeight="700" fill="#065f46">45°</text>
+        <text x={s - 38} y={s - 8} fontSize="9" fontWeight="700" fill="#065f46">45°</text>
+      </svg>
+
+      <button
+        type="button"
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          onClose();
+        }}
+        className="w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center shadow hover:bg-rose-700 cursor-pointer"
+        style={{ position: 'absolute', left: `${s * 0.28}px`, bottom: `${s * 0.22}px` }}
+        title="Close Set Square"
+      >
+        <X className="w-3.5 h-3.5" />
+      </button>
+      <button
+        type="button"
+        onPointerDown={(e) => handlePointerDown(e, 'rotate')}
+        className="w-7 h-7 rounded-full bg-emerald-600 border-2 border-white text-white shadow-lg flex items-center justify-center cursor-grab active:cursor-grabbing hover:bg-emerald-700"
+        style={{ position: 'absolute', right: '-10px', bottom: '-10px' }}
+        title="Rotate Set Square"
+      >
+        <RotateCw className="w-3.5 h-3.5" />
+      </button>
+    </div>
+  );
+};
+
+/* ─────────────────────────── Spotlight / Focus Mask ─────────────────────────── */
+interface SpotlightMaskProps {
+  onClose: () => void;
+  forceRotated?: boolean;
+}
+
+export const SpotlightMask: React.FC<SpotlightMaskProps> = ({ onClose, forceRotated }) => {
+  const [pos, setPos] = useState({ x: 50, y: 50 }); // percentage
+  const [radius, setRadius] = useState(115);
+  const [shape, setShape] = useState<'circle' | 'band'>('circle');
+  const containerRef = useRef<HTMLDivElement>(null);
+  const draggingRef = useRef(false);
+
+  const updateFromClient = useCallback(
+    (clientX: number, clientY: number) => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const local = clientToLocalCoords(clientX, clientY, rect, forceRotated);
+      const localW = forceRotated ? rect.height : rect.width;
+      const localH = forceRotated ? rect.width : rect.height;
+      setPos({
+        x: Math.max(5, Math.min(95, (local.x / Math.max(1, localW)) * 100)),
+        y: Math.max(5, Math.min(95, (local.y / Math.max(1, localH)) * 100)),
+      });
+    },
+    [forceRotated]
+  );
+
+  return (
+    <div
+      ref={containerRef}
+      className="absolute inset-0 z-25 touch-none cursor-move"
+      style={{
+        background:
+          shape === 'circle'
+            ? `radial-gradient(circle ${radius}px at ${pos.x}% ${pos.y}%, transparent 0%, transparent 94%, rgba(2, 6, 23, 0.78) 100%)`
+            : `linear-gradient(to bottom, rgba(2, 6, 23, 0.8) 0%, rgba(2, 6, 23, 0.8) calc(${pos.y}% - ${radius * 0.55}px), transparent calc(${pos.y}% - ${radius * 0.55}px), transparent calc(${pos.y}% + ${radius * 0.55}px), rgba(2, 6, 23, 0.8) calc(${pos.y}% + ${radius * 0.55}px), rgba(2, 6, 23, 0.8) 100%)`,
+      }}
+      onPointerDown={(e) => {
+        e.stopPropagation();
+        draggingRef.current = true;
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+        updateFromClient(e.clientX, e.clientY);
+      }}
+      onPointerMove={(e) => {
+        if (!draggingRef.current) return;
+        e.stopPropagation();
+        updateFromClient(e.clientX, e.clientY);
+      }}
+      onPointerUp={(e) => {
+        draggingRef.current = false;
+        e.stopPropagation();
+      }}
+    >
+      <div
+        className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-slate-900/95 border border-white/15 rounded-full px-3 py-1.5 shadow-2xl text-white"
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        <Sun className="w-3.5 h-3.5 text-amber-400" />
+        <button
+          type="button"
+          onClick={() => setShape((s) => (s === 'circle' ? 'band' : 'circle'))}
+          className="p-1 rounded-full bg-white/10 hover:bg-white/20 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+          title="Toggle Circle / Reading Band"
+        >
+          {shape === 'circle' ? <Circle className="w-3 h-3" /> : <Square className="w-3 h-3" />}
+          {shape === 'circle' ? 'Circle' : 'Band'}
+        </button>
+        <button
+          type="button"
+          onClick={() => setRadius((r) => Math.max(55, r - 20))}
+          className="p-1 rounded-full bg-white/10 hover:bg-white/20 cursor-pointer"
+        >
+          <Minus className="w-3 h-3" />
+        </button>
+        <span className="text-[10px] font-mono w-8 text-center">{radius}</span>
+        <button
+          type="button"
+          onClick={() => setRadius((r) => Math.min(260, r + 20))}
+          className="p-1 rounded-full bg-white/10 hover:bg-white/20 cursor-pointer"
+        >
+          <Plus className="w-3 h-3" />
+        </button>
+        <button
+          type="button"
+          onClick={onClose}
+          className="p-1 rounded-full bg-rose-600 hover:bg-rose-500 text-white cursor-pointer"
+          title="Close Spotlight"
+        >
+          <X className="w-3 h-3" />
+        </button>
+      </div>
+    </div>
+  );
+};
+
+/* ─────────────────────────── Curtain / Screen Shade ─────────────────────────── */
+interface ScreenShadeCurtainProps {
+  onClose: () => void;
+  forceRotated?: boolean;
+}
+
+export const ScreenShadeCurtain: React.FC<ScreenShadeCurtainProps> = ({
+  onClose,
+  forceRotated,
+}) => {
+  const [revealPct, setRevealPct] = useState(45); // percentage covered from bottom or top
+  const [fromTop, setFromTop] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const draggingRef = useRef(false);
+
+  const handleDrag = (clientX: number, clientY: number) => {
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const local = clientToLocalCoords(clientX, clientY, rect, forceRotated);
+    const localH = forceRotated ? rect.width : rect.height;
+    const yPct = Math.max(8, Math.min(92, (local.y / Math.max(1, localH)) * 100));
+    setRevealPct(fromTop ? yPct : 100 - yPct);
+  };
+
+  return (
+    <div ref={containerRef} className="absolute inset-0 z-25 pointer-events-none">
+      <div
+        className={`absolute inset-x-0 ${fromTop ? 'top-0' : 'bottom-0'} bg-gradient-to-b from-slate-900 to-slate-950/98 border-indigo-400/70 ${fromTop ? 'border-b-4' : 'border-t-4'} pointer-events-auto shadow-2xl flex items-center justify-center`}
+        style={{ height: `${revealPct}%` }}
+      >
+        <div
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            draggingRef.current = true;
+            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            if (!draggingRef.current) return;
+            e.stopPropagation();
+            handleDrag(e.clientX, e.clientY);
+          }}
+          onPointerUp={(e) => {
+            draggingRef.current = false;
+            e.stopPropagation();
+          }}
+          className={`absolute ${fromTop ? 'bottom-0 translate-y-1/2' : 'top-0 -translate-y-1/2'} left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-indigo-600 text-white shadow-xl border border-indigo-300/60 cursor-ns-resize touch-none`}
+        >
+          <GripHorizontal className="w-4 h-4" />
+          <span className="text-[10px] font-bold">Drag Reveal</span>
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => setFromTop((v) => !v)}
+            className="p-0.5 rounded bg-white/15 hover:bg-white/25 cursor-pointer"
+            title="Flip Curtain Side"
+          >
+            <ArrowUpDown className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={onClose}
+            className="p-0.5 rounded bg-rose-500 hover:bg-rose-600 cursor-pointer"
+            title="Close Screen Shade"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+        <span className="text-[11px] font-bold text-slate-400 tracking-wide uppercase select-none">
+          Answer Hidden — Slide Curtain to Reveal
+        </span>
+      </div>
+    </div>
+  );
+};
+
+/* ─────────────────────────── Teaching Countdown Timer ─────────────────────────── */
+interface TeachingTimerProps {
+  onClose: () => void;
+  forceRotated?: boolean;
+}
+
+export const TeachingTimer: React.FC<TeachingTimerProps> = ({ onClose, forceRotated }) => {
+  const [secondsLeft, setSecondsLeft] = useState(120);
+  const [running, setRunning] = useState(false);
+  const [pos, setPos] = useState({ x: 80, y: 64 });
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+
+  useEffect(() => {
+    if (!running) return;
+    const id = window.setInterval(() => {
+      setSecondsLeft((prev) => {
+        if (prev <= 1) {
+          setRunning(false);
+          try {
+            const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+            if (AudioCtx) {
+              const ctx = new AudioCtx();
+              const osc = ctx.createOscillator();
+              const gain = ctx.createGain();
+              osc.frequency.value = 880;
+              gain.gain.value = 0.08;
+              osc.connect(gain);
+              gain.connect(ctx.destination);
+              osc.start();
+              setTimeout(() => {
+                osc.stop();
+                ctx.close().catch(() => {});
+              }, 350);
+            }
+          } catch {
+            // Audio unavailable
+          }
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [running]);
+
+  const mins = Math.floor(secondsLeft / 60);
+  const secs = secondsLeft % 60;
+  const isDone = secondsLeft === 0;
+
+  return (
+    <div
+      style={{ position: 'absolute', left: `${pos.x}px`, top: `${pos.y}px`, touchAction: 'none' }}
+      className={`z-35 rounded-2xl border shadow-2xl p-2.5 select-none min-w-[168px] ${
+        isDone
+          ? 'bg-rose-950/96 border-rose-400 animate-pulse'
+          : 'bg-slate-900/96 border-white/15'
+      } text-white`}
+    >
+      <div
+        className="flex items-center justify-between gap-2 pb-1.5 border-b border-white/10 cursor-grab active:cursor-grabbing"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+          dragRef.current = { startX: e.clientX, startY: e.clientY, origX: pos.x, origY: pos.y };
+        }}
+        onPointerMove={(e) => {
+          if (!dragRef.current) return;
+          e.stopPropagation();
+          const { dx, dy } = mapRotatedDelta(
+            e.clientX - dragRef.current.startX,
+            e.clientY - dragRef.current.startY,
+            forceRotated
+          );
+          setPos({
+            x: Math.max(8, dragRef.current.origX + dx),
+            y: Math.max(8, dragRef.current.origY + dy),
+          });
+        }}
+        onPointerUp={() => {
+          dragRef.current = null;
+        }}
+      >
+        <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-300">
+          Class Timer
+        </span>
+        <button
+          type="button"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={onClose}
+          className="w-5 h-5 rounded-full bg-white/10 hover:bg-rose-500 flex items-center justify-center cursor-pointer"
+        >
+          <X className="w-3 h-3" />
+        </button>
+      </div>
+
+      <div className="text-center font-mono text-2xl font-black tracking-wider py-1.5 text-white">
+        {String(mins).padStart(2, '0')}:{String(secs).padStart(2, '0')}
+      </div>
+
+      <div className="flex items-center justify-center gap-1 mb-1.5">
+        {[60, 120, 300].map((preset) => (
+          <button
+            key={preset}
+            type="button"
+            onClick={() => {
+              setRunning(false);
+              setSecondsLeft(preset);
+            }}
+            className="px-2 py-0.5 rounded bg-white/10 hover:bg-indigo-500 text-[10px] font-bold cursor-pointer"
+          >
+            {preset / 60}m
+          </button>
+        ))}
+        <button
+          type="button"
+          onClick={() => setSecondsLeft((s) => s + 30)}
+          className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold cursor-pointer"
+        >
+          +30s
+        </button>
+      </div>
+
+      <div className="flex items-center justify-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => {
+            if (secondsLeft === 0) setSecondsLeft(60);
+            setRunning((r) => !r);
+          }}
+          className={`flex-1 py-1 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+            running ? 'bg-amber-500 hover:bg-amber-600 text-slate-950' : 'bg-emerald-500 hover:bg-emerald-600 text-white'
+          }`}
+        >
+          {running ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+          {running ? 'Pause' : 'Start'}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setRunning(false);
+            setSecondsLeft(120);
+          }}
+          className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
+          title="Reset Timer"
+        >
+          <RotateCcw className="w-3 h-3" />
+        </button>
+      </div>
+    </div>
+  );
+};
+
+/* ─────────────────────────── Formula & Symbol Stamps ─────────────────────────── */
+export const FORMULA_STAMPS: { label: string; text: string; category: string }[] = [
+  { label: 'Quadratic', text: 'x = (−b ± √(b² − 4ac)) / 2a', category: 'Math' },
+  { label: 'Pythagoras', text: 'a² + b² = c²', category: 'Math' },
+  { label: 'Circle Area', text: 'A = πr²   |   C = 2πr', category: 'Math' },
+  { label: 'Trig Identity', text: 'sin²θ + cos²θ = 1', category: 'Math' },
+  { label: 'Slope', text: 'm = (y₂ − y₁) / (x₂ − x₁)', category: 'Math' },
+  { label: 'Derivative', text: 'd/dx [xⁿ] = n·xⁿ⁻¹', category: 'Calc' },
+  { label: 'Integral', text: '∫ xⁿ dx = xⁿ⁺¹/(n+1) + C', category: 'Calc' },
+  { label: 'Force', text: 'F = m · a', category: 'Physics' },
+  { label: 'Energy', text: 'E = mc²   |   KE = ½mv²', category: 'Physics' },
+  { label: 'Ohm Law', text: 'V = I · R', category: 'Physics' },
+  { label: 'Ideal Gas', text: 'PV = nRT', category: 'Chem' },
+  { label: 'Correct', text: '✓ Correct Answer', category: 'Quick' },
+  { label: 'Important', text: '★ Key Formula — Exam Imp!', category: 'Quick' },
+  { label: 'Hint', text: '💡 Think step by step...', category: 'Quick' },
+];
+
+const AI_FORMULA_QUICK_TOPICS = [
+  'Kinematics',
+  'Quadratic',
+  'Trigonometry',
+  'Thermodynamics',
+  'Electrostatics',
+  'Organic Basics',
+];
+
+interface FormulaStampItem {
+  label: string;
+  text: string;
+  category: string;
+}
+
+interface FormulaStampPickerProps {
+  onInsert: (text: string) => void;
+  onClose: () => void;
+  subject?: string;
+}
+
+export const FormulaStampPicker: React.FC<FormulaStampPickerProps> = ({
+  onInsert,
+  onClose,
+  subject,
+}) => {
+  const [aiQuery, setAiQuery] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiStamps, setAiStamps] = useState<FormulaStampItem[]>([]);
+
+  const handleGenerate = useCallback(
+    async (topicOverride?: string) => {
+      const q = (topicOverride ?? aiQuery).trim();
+      if (!q || aiLoading) return;
+      if (topicOverride) setAiQuery(topicOverride);
+      setAiLoading(true);
+      setAiError(null);
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'x-edunova-role': 'teacher',
+        };
+        try {
+          const token =
+            window.localStorage.getItem('edunova_token') ||
+            window.localStorage.getItem('token');
+          if (token) headers.Authorization = `Bearer ${token}`;
+        } catch {
+          // ignore storage errors
+        }
+        const res = await fetch('/api/notes/formula-ai', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ query: q, subject: subject || 'Science & Math' }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || `Could not generate formulas (${res.status}).`);
+        }
+        if (!Array.isArray(data?.formulas) || data.formulas.length === 0) {
+          throw new Error('No formulas returned for this topic. Try another prompt.');
+        }
+        setAiStamps(data.formulas);
+      } catch (err: any) {
+        setAiError(err?.message || 'AI formula generation failed. Please try again.');
+      } finally {
+        setAiLoading(false);
+      }
+    },
+    [aiQuery, aiLoading, subject]
+  );
+
+  return (
+    <div
+      data-no-autohide
+      className="absolute left-14 top-12 z-40 w-[290px] max-w-[82vw] max-h-[78%] flex flex-col rounded-2xl bg-[#0d1526] border border-white/15 shadow-2xl p-3 text-white select-text"
+      onPointerDown={(e) => e.stopPropagation()}
+      onKeyDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div className="flex items-center justify-between mb-2 shrink-0">
+        <div className="flex items-center gap-1.5">
+          <Sigma className="w-3.5 h-3.5 text-indigo-400" />
+          <span className="text-[11px] font-bold">Formula & AI Stamps</span>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="w-6 h-6 rounded-full bg-white/10 hover:bg-rose-500 flex items-center justify-center cursor-pointer"
+          aria-label="Close formula picker"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      {/* AI Formula Generator Box */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void handleGenerate();
+        }}
+        className="mb-2.5 p-2 rounded-xl bg-indigo-950/60 border border-indigo-400/25 space-y-1.5 shrink-0"
+      >
+        <div className="flex items-center gap-1 text-[10px] font-bold text-indigo-200">
+          <Sparkles className="w-3 h-3 text-amber-400" />
+          <span>AI Generate Formula (Hindi / English)</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <input
+            type="text"
+            dir="ltr"
+            value={aiQuery}
+            onChange={(e) => {
+              setAiQuery(e.target.value);
+              if (aiError) setAiError(null);
+            }}
+            placeholder="e.g. Newton laws, Lens formula..."
+            autoComplete="off"
+            className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#080e1b] border border-white/15 focus:border-indigo-400 outline-none text-[11px] text-white placeholder:text-slate-500 select-text"
+          />
+          <button
+            type="submit"
+            disabled={aiLoading || !aiQuery.trim()}
+            className="h-8 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white text-[10px] font-bold flex items-center justify-center gap-1 shrink-0 cursor-pointer"
+            title="Generate formulas with AI"
+          >
+            {aiLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3 h-3" />}
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-1">
+          {AI_FORMULA_QUICK_TOPICS.map((chip) => (
+            <button
+              key={chip}
+              type="button"
+              disabled={aiLoading}
+              onClick={() => void handleGenerate(chip)}
+              className="px-1.5 py-0.5 rounded-md bg-white/8 hover:bg-indigo-500/40 text-[9px] font-semibold text-indigo-100 border border-white/10 disabled:opacity-40 cursor-pointer"
+            >
+              {chip}
+            </button>
+          ))}
+        </div>
+        {aiError && (
+          <p className="text-[10px] font-semibold text-rose-300 leading-snug">{aiError}</p>
+        )}
+      </form>
+
+      {/* Scrollable Stamps List */}
+      <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pr-0.5">
+        {aiStamps.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[9px] font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1">
+                <Sparkles className="w-2.5 h-2.5" /> AI Generated ({aiStamps.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => setAiStamps([])}
+                className="text-[9px] text-slate-400 hover:text-rose-300 flex items-center gap-0.5 cursor-pointer"
+              >
+                <Trash2 className="w-2.5 h-2.5" /> Clear
+              </button>
+            </div>
+            {aiStamps.map((stamp, idx) => (
+              <button
+                key={`ai-${stamp.label}-${idx}`}
+                type="button"
+                onClick={() => {
+                  onInsert(stamp.text);
+                  onClose();
+                }}
+                className="w-full text-left px-2.5 py-1.5 rounded-xl bg-amber-500/12 hover:bg-amber-500/25 border border-amber-400/30 transition cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-bold text-amber-200 truncate">{stamp.label}</span>
+                  <span className="text-[8px] font-semibold uppercase text-amber-300/80 shrink-0">
+                    {stamp.category}
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono text-white break-words">{stamp.text}</div>
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          {aiStamps.length > 0 && (
+            <span className="block text-[9px] font-bold uppercase tracking-wider text-slate-400 pt-1">
+              Quick Built-in Formulas
+            </span>
+          )}
+          {FORMULA_STAMPS.map((stamp) => (
+            <button
+              key={stamp.label}
+              type="button"
+              onClick={() => {
+                onInsert(stamp.text);
+                onClose();
+              }}
+              className="w-full text-left px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-indigo-600/40 border border-white/10 hover:border-indigo-400/50 transition cursor-pointer"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold text-indigo-300">{stamp.label}</span>
+                <span className="text-[8px] font-semibold uppercase text-slate-400">{stamp.category}</span>
+              </div>
+              <div className="text-[11px] font-mono text-white/95 truncate">{stamp.text}</div>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="mt-2 pt-1.5 border-t border-white/10 flex items-center gap-1 text-[9px] text-slate-400 shrink-0">
+        <Sparkles className="w-3 h-3 text-amber-400" />
+        Tap any formula to stamp on the current board page
+      </div>
+    </div>
+  );
+};
+

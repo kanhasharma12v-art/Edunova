@@ -27,14 +27,14 @@ export const Navbar: React.FC<NavbarProps> = ({
       : null;
 
   return (
-    <header className="sticky top-0 z-40 bg-white/85 dark:bg-[#0b1122]/85 backdrop-blur-xl border-b border-slate-200/70 dark:border-indigo-300/12 transition-colors">
+    <header className="app-chrome-nav sticky top-0 z-40 bg-white/95 dark:bg-[#080f20]/95 backdrop-blur-md transition-colors shadow-[0_1px_0_rgba(148,163,255,0.2)]">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 h-14 flex items-center justify-between gap-4">
-        {/* Clean Brand Lockup */}
+        {/* Clean Crisp Brand Lockup */}
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-lg hero-edunova text-white flex items-center justify-center shrink-0">
+          <div className="w-8 h-8 rounded-xl hero-edunova text-white flex items-center justify-center shrink-0">
             <GraduationCap className="w-4 h-4" />
           </div>
-          <span className="font-bold text-base tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
+          <span className="font-extrabold text-base tracking-tight edunova-gradient-text whitespace-nowrap">
             EduNova
           </span>
           {contextLabel && (
@@ -93,6 +93,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           </button>
         </div>
       </div>
+      <div aria-hidden="true" className="h-[2px] w-full nav-gradient-line opacity-60" />
     </header>
   );
 };

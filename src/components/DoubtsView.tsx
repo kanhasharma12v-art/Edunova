@@ -147,22 +147,22 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
             placeholder="Search doubts by question, chapter, or topic..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full h-10 bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 rounded-xl pl-10 pr-4 text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-600 transition-colors"
+            className="w-full h-11 bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl pl-10 pr-4 text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-400 transition"
           />
         </div>
 
         <div className="flex items-center justify-between flex-wrap gap-2">
           {/* Status Filter */}
-          <div className="flex items-center gap-1 overflow-x-auto pb-1 scrollbar-none text-xs">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none text-xs">
             {(['all', 'pending', 'solving', 'solved'] as const).map((status) => (
               <button
                 key={status}
                 type="button"
                 onClick={() => setStatusFilter(status)}
-                className={`h-8 px-3 rounded-lg font-semibold capitalize whitespace-nowrap transition cursor-pointer tabular-nums ${
+                className={`h-8 px-3 rounded-xl font-bold capitalize whitespace-nowrap transition cursor-pointer tabular-nums ${
                   statusFilter === status
-                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    ? 'bg-gradient-to-r from-sky-500 via-blue-600 to-violet-600 text-white shadow-sm'
+                    : 'bg-white/80 dark:bg-slate-900/80 text-slate-600 dark:text-slate-400 border border-slate-200/70 dark:border-slate-800 hover:text-blue-600 dark:hover:text-sky-300'
                 }`}
               >
                 {status} (
@@ -188,10 +188,10 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
               <>
                 <button
                   onClick={() => setSubjectFilter('all')}
-                  className={`px-3 py-1 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
+                  className={`h-8 px-3 rounded-xl text-xs font-bold whitespace-nowrap transition cursor-pointer ${
                     subjectFilter === 'all'
-                      ? 'bg-indigo-600 text-white font-bold'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      ? 'bg-gradient-to-r from-blue-600 to-violet-600 text-white shadow-sm'
+                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border border-slate-200/80 dark:border-slate-800 hover:border-blue-300 dark:hover:border-sky-500/40'
                   }`}
                 >
                   All Subjects
@@ -200,10 +200,10 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
                   <button
                     key={sub.id}
                     onClick={() => setSubjectFilter(sub.id)}
-                    className={`px-3 py-1 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
+                    className={`h-8 px-3 rounded-xl text-xs font-bold whitespace-nowrap transition cursor-pointer ${
                       subjectFilter === sub.id
-                        ? 'bg-indigo-600 text-white font-bold'
-                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        ? 'bg-gradient-to-r from-blue-600 to-violet-600 text-white shadow-sm'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border border-slate-200/80 dark:border-slate-800 hover:border-blue-300 dark:hover:border-sky-500/40'
                     }`}
                   >
                     {sub.name}

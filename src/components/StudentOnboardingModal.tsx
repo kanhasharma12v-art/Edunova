@@ -118,7 +118,10 @@ export const StudentOnboardingModal: React.FC<StudentOnboardingModalProps> = ({ 
             </div>
             {currentUser?.email && (
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Connected account: <span className="font-semibold text-slate-700 dark:text-slate-200">{currentUser.email}</span>
+                Connected Google account:{' '}
+                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                  {currentUser.email}
+                </span>
               </p>
             )}
           </div>

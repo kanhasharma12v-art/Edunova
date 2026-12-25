@@ -60,6 +60,89 @@ interface Message {
   timestamp: string;
   subject?: string;
   chapter?: string;
+  mode?: string;
+  langHint?: 'hi-IN' | 'en-IN' | 'auto';
+  isTransform?: boolean;
+}
+
+const MODE_LABELS: Record<string, string> = {
+  fast: 'Quick',
+  general: 'Quick',
+  detailed: 'Detailed',
+  summary: 'Summary',
+  summarize: 'Summary',
+  steps: 'Step-by-step',
+  stepwise: 'Step-by-step',
+  calculation: 'Calculation',
+  human_calc: 'Calculation',
+  explain: 'Simple',
+  simple: 'Simple',
+};
+
+function detectClientLangOverride(text: string): 'auto' | 'en' | 'hi' | 'hinglish' {
+  const lower = text.toLowerCase();
+  if (
+    /\b(in english|english mein|english me|english please|explain in english|answer in english|tell in english|reply in english|angrezi|angreji)\b/.test(
+      lower
+    ) ||
+    /इंग्लिश\s*में|अंग्रेजी\s*में|english\s*में/i.test(text)
+  ) {
+    return 'en';
+  }
+  if (
+    /\b(in hindi|hindi mein|hindi me|hindi please|reply in hindi|answer in hindi)\b/.test(lower) ||
+    /हिंदी\s*में|हिन्दी\s*में/.test(text)
+  ) {
+    return 'hi';
+  }
+  if (/\b(in hinglish|hinglish mein|hinglish me)\b/.test(lower)) {
+    return 'hinglish';
+  }
+  return 'auto';
+}
+
+function deriveShortTopic(rawText: string, fallback = 'Study Topic'): string {
+  const clean = String(rawText || '')
+    .replace(/["'“”`]+/g, '')
+    .replace(/^(please|can you|explain|tell me|what is|how to|solve|rewrite this answer[^\n]*)/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return fallback;
+  const firstLine = clean.split(/[\n.?!।]/)[0].trim();
+  const base = firstLine || clean;
+  return base.length > 52 ? `${base.slice(0, 49).trim()}…` : base;
+}
+
+function readSavedMessages(storageKey: string): Message[] {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((m) => m && typeof m.id === 'string' && typeof m.text === 'string' && (m.sender === 'user' || m.sender === 'ai'))
+      .slice(-80);
+  } catch {
+    return [];
+  }
+}
+
+function persistMessages(storageKey: string, list: Message[]): void {
+  try {
+    const trimmed = list.slice(-80).map((m) => {
+      if (m.imageUrl && m.imageUrl.length > 60000) {
+        return { ...m, imageUrl: undefined };
+      }
+      return m;
+    });
+    localStorage.setItem(storageKey, JSON.stringify(trimmed));
+  } catch {
+    // Fallback: save text-only if storage quota is tight
+    try {
+      const textOnly = list.slice(-40).map(({ imageUrl: _img, ...rest }) => rest);
+      localStorage.setItem(storageKey, JSON.stringify(textOnly));
+    } catch {}
+  }
 }
 
 interface AITutorViewProps {
@@ -111,11 +194,12 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   const [lastQuizMistakeCount, setLastQuizMistakeCount] = useState<number>(0);
 
   // ---------------------------------------------------------------------------
-  // TAB 1: AI DOUBT (Conversational Workspace)
+  // TAB 1: AI DOUBT (Persistent Conversational Workspace)
   // ---------------------------------------------------------------------------
-  // Start with empty messages so the clean reference empty state is displayed initially
-  const [messages, setMessages] = useState<Message[]>([]);
+  const chatStorageKey = `edunova_tutor_chat_v1_${currentUserId || 'student-user'}`;
+  const [messages, setMessages] = useState<Message[]>(() => readSavedMessages(chatStorageKey));
   const [inputPrompt, setInputPrompt] = useState<string>(initialQuery);
+  const [confirmClearChat, setConfirmClearChat] = useState<boolean>(false);
 
   const initialMatchingSub = initialSubjectId
     ? SUBJECTS.find(
@@ -136,21 +220,49 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [voiceStatus, setVoiceStatus] = useState<'idle' | 'listening' | 'transcribing'>('idle');
-  const [voiceLocale, setVoiceLocale] = useState<SpeechLocale>('hi-IN');
+  const [voiceLocale, setVoiceLocale] = useState<SpeechLocale>(() => {
+    try {
+      const saved = localStorage.getItem('edunova_voice_locale');
+      return saved === 'hi-IN' ? 'hi-IN' : 'en-IN';
+    } catch {
+      return 'en-IN';
+    }
+  });
   const [interimTranscript, setInterimTranscript] = useState<string>('');
   const [recordingSeconds, setRecordingSeconds] = useState<number>(0);
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [lastFailedRequest, setLastFailedRequest] = useState<{ mode: any; prompt: string } | null>(null);
+  const [lastFailedRequest, setLastFailedRequest] = useState<{ mode: any; prompt: string; language?: 'auto' | 'hinglish' | 'hi' | 'en' } | null>(null);
   const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   const [answerMode, setAnswerMode] = useState<'fast' | 'detailed' | 'steps' | 'summary' | 'calculation'>('fast');
   const [thinkingStage, setThinkingStage] = useState<number>(0);
+  const [activeRequestMode, setActiveRequestMode] = useState<string>('fast');
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const voiceControllerRef = useRef<VoiceSessionController | null>(null);
   const recordingTimerRef = useRef<any>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const loadedKeyRef = useRef<string>(chatStorageKey);
+
+  useEffect(() => {
+    if (loadedKeyRef.current !== chatStorageKey) {
+      loadedKeyRef.current = chatStorageKey;
+      setMessages(readSavedMessages(chatStorageKey));
+    }
+  }, [chatStorageKey]);
+
+  useEffect(() => {
+    if (loadedKeyRef.current === chatStorageKey) {
+      persistMessages(chatStorageKey, messages);
+    }
+  }, [messages, chatStorageKey]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('edunova_voice_locale', voiceLocale);
+    } catch {}
+  }, [voiceLocale]);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -212,14 +324,6 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     }
   }, [messages, isLoading, activeTab]);
 
-  const handleSubjectChange = (subName: string) => {
-    setSelectedSubject(subName);
-    const sub = SUBJECTS.find((s) => s.name === subName);
-    if (sub && sub.chapters.length > 0) {
-      setSelectedChapter(sub.chapters[0]);
-    }
-  };
-
   const handleImageSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
@@ -275,17 +379,22 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
   };
 
-  // Instant, gap-free Audio Readout (TTS) with guaranteed instant Stop
-  const handlePlayTTS = (msgId: string, text: string) => {
-    if (playingAudioId === msgId) {
+  // Instant, reliable Audio Readout (TTS) with guaranteed Stop & language-accurate voice
+  const handlePlayTTS = (msg: Message) => {
+    if (playingAudioId === msg.id) {
       stopSpeaking();
       setPlayingAudioId(null);
       return;
     }
-    setPlayingAudioId(msgId);
-    speakText(text, {
-      onEnd: () => setPlayingAudioId(null),
-      onError: () => setPlayingAudioId(null),
+    setErrorMessage(null);
+    setPlayingAudioId(msg.id);
+    speakText(msg.text, {
+      langHint: msg.langHint || (voiceLocale === 'en-IN' ? 'auto' : 'hi-IN'),
+      onEnd: () => setPlayingAudioId((curr) => (curr === msg.id ? null : curr)),
+      onError: (reason) => {
+        setPlayingAudioId((curr) => (curr === msg.id ? null : curr));
+        if (reason) setErrorMessage(reason);
+      },
     });
   };
 
@@ -305,13 +414,14 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     setIsLoading(false);
   };
 
-  // Submit Doubt Prompt (always auto-detects student language unless explicitly requested below an answer)
+  // Submit Doubt Prompt (preserves conversation history & honors explicit language requests)
   const handleSendPrompt = async (
     mode: 'general' | 'fast' | 'detailed' | 'summary' | 'summarize' | 'steps' | 'stepwise' | 'calculation' | 'human_calc' | 'explain' | 'simple' | 'example' | 'mistakes' = 'fast',
     overridePrompt?: string,
-    languageOverride: 'auto' | 'hinglish' | 'hi' | 'en' = 'auto'
+    languageOverride: 'auto' | 'hinglish' | 'hi' | 'en' = 'auto',
+    options?: { displayText?: string; isTransform?: boolean }
   ) => {
-    const promptToSend = overridePrompt || inputPrompt.trim();
+    const promptToSend = (overridePrompt ?? inputPrompt).trim();
     if (!promptToSend && !imagePreview) return;
 
     // Cancel any previous in-flight request cleanly
@@ -321,22 +431,43 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    // Detect explicit language intent inside the typed/spoken prompt ("in English", "Hindi mein", etc.)
+    const explicitLang = languageOverride !== 'auto' ? languageOverride : detectClientLangOverride(promptToSend);
+    const effectiveLang = explicitLang;
+
+    const recentHistory = messages
+      .filter((m) => m.text && m.text.trim().length > 0 && !m.id.startsWith('ai-stop-'))
+      .slice(-8)
+      .map((m) => ({
+        role: m.sender === 'user' ? ('user' as const) : ('assistant' as const),
+        text: m.text.slice(0, 700),
+      }));
+
     const userMsg: Message = {
       id: `user-${Date.now()}`,
       sender: 'user',
-      text: promptToSend || 'Please analyze this problem diagram in detail.',
-      imageUrl: imagePreview || undefined,
+      text: options?.displayText || promptToSend || 'Please analyze this problem diagram in detail.',
+      imageUrl: overridePrompt ? undefined : imagePreview || undefined,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       subject: selectedSubject,
       chapter: selectedChapter,
+      mode,
+      isTransform: Boolean(options?.isTransform),
     };
 
+    const attachedImage = overridePrompt ? undefined : imagePreview || undefined;
+    const attachedMime = imageFile?.type || 'image/jpeg';
+
     setMessages((prev) => [...prev, userMsg]);
-    setInputPrompt('');
-    setImageFile(null);
-    setImagePreview(null);
+    if (!overridePrompt) {
+      setInputPrompt('');
+      setImageFile(null);
+      setImagePreview(null);
+    }
+    setActiveRequestMode(mode);
     setIsLoading(true);
     setErrorMessage(null);
+    setConfirmClearChat(false);
 
     try {
       setLastFailedRequest(null);
@@ -346,14 +477,24 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
           mode,
           subject: selectedSubject,
           chapter: selectedChapter,
-          imageBase64: userMsg.imageUrl,
-          mimeType: imageFile?.type || 'image/jpeg',
-          language: languageOverride,
+          imageBase64: attachedImage,
+          mimeType: attachedMime,
+          language: effectiveLang,
+          history: recentHistory,
         },
         controller.signal
       );
 
       if (controller.signal.aborted) return;
+
+      const resolvedLangHint: 'hi-IN' | 'en-IN' | 'auto' =
+        effectiveLang === 'en'
+          ? 'en-IN'
+          : effectiveLang === 'hi'
+          ? 'hi-IN'
+          : /[\u0900-\u097F]/.test(responseText)
+          ? 'hi-IN'
+          : 'auto';
 
       const aiMsg: Message = {
         id: `ai-${Date.now()}`,
@@ -362,6 +503,8 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         subject: selectedSubject,
         chapter: selectedChapter,
+        mode,
+        langHint: resolvedLangHint,
       };
 
       setMessages((prev) => [...prev, aiMsg]);
@@ -372,15 +515,16 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
           {
             id: `ai-stop-${Date.now()}`,
             sender: 'ai',
-            text: 'जवाब रोक दिया गया। आप नया सवाल पूछ सकते हैं या दोबारा कोशिश कर सकते हैं।',
+            text: 'Response stopped. You can ask a new question or try again.',
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            langHint: 'en-IN',
           },
         ]);
         return;
       }
-      setLastFailedRequest({ mode, prompt: promptToSend });
+      setLastFailedRequest({ mode, prompt: promptToSend, language: effectiveLang });
       setErrorMessage(
-        err?.message || 'जवाब नहीं मिल सका। कृपया इंटरनेट या Settings > Secrets जाँचकर दोबारा कोशिश करें।'
+        err?.message || 'Could not get an answer right now. Please check your connection or GEMINI_API_KEY in Settings > Secrets.'
       );
     } finally {
       if (abortControllerRef.current === controller) {
@@ -390,44 +534,78 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     }
   };
 
-  // On-demand transformations: detailed, summary, step-wise, explain, calculation
+  // Find the real underlying student question behind any AI answer (skips previous transform meta-prompts)
+  const findSourceUserQuestion = (targetAiMsg: Message): string => {
+    const msgIdx = messages.findIndex((m) => m.id === targetAiMsg.id);
+    if (msgIdx <= 0) return targetAiMsg.text.slice(0, 180);
+    for (let i = msgIdx - 1; i >= 0; i--) {
+      if (messages[i].sender === 'user' && !messages[i].isTransform) {
+        return messages[i].text;
+      }
+    }
+    return messages[msgIdx - 1]?.text || targetAiMsg.text.slice(0, 180);
+  };
+
+  // On-demand transformations: detailed, summary, step-wise, explain, calculation (syncs mode pill too!)
   const handleTransformDoubt = (
     mode: 'detailed' | 'summary' | 'steps' | 'explain' | 'calculation',
     targetAiMsg: Message
   ) => {
-    const msgIdx = messages.findIndex((m) => m.id === targetAiMsg.id);
-    const prevUserMsg = msgIdx > 0 ? messages[msgIdx - 1] : null;
-    const baseTopic = prevUserMsg?.text || targetAiMsg.text.slice(0, 160);
+    const baseTopic = findSourceUserQuestion(targetAiMsg);
+    // Sync the mode selector pill above the input so it matches what the user just clicked
+    if (mode === 'detailed' || mode === 'summary' || mode === 'steps' || mode === 'calculation') {
+      setAnswerMode(mode);
+    }
+
+    const targetLang: 'auto' | 'en' | 'hi' =
+      targetAiMsg.langHint === 'en-IN' ? 'en' : targetAiMsg.langHint === 'hi-IN' ? 'hi' : 'auto';
 
     let promptQuery = '';
+    let displayLabel = '';
     switch (mode) {
       case 'calculation':
         promptQuery = `Perform an authentic HUMAN-STYLE STEP-BY-STEP CALCULATION. 1) Given values & SI unit conversions, 2) Governing formula, 3) Detailed substitution with intermediate arithmetic and cancellations without skipping steps, 4) Highlighted final answer with units, 5) Quick sanity check & exam trap tip for: "${baseTopic}"`;
+        displayLabel = `Step-by-step calculation: ${deriveShortTopic(baseTopic)}`;
         break;
       case 'detailed':
-        promptQuery = `Please provide a detailed, comprehensive in-depth explanation with background theory and thorough breakdown for: "${baseTopic}"`;
+        promptQuery = `Give a genuinely DETAILED, comprehensive, in-depth explanation (NOT a quick summary!) covering definition, full theory, formula/mechanism, real-life example, exam traps, and key recap for: "${baseTopic}"`;
+        displayLabel = `Detailed explanation: ${deriveShortTopic(baseTopic)}`;
         break;
       case 'summary':
         promptQuery = `Provide a concise, high-yield summary of key formulas, takeaways, and revision points for: "${baseTopic}"`;
+        displayLabel = `Summary: ${deriveShortTopic(baseTopic)}`;
         break;
       case 'steps':
         promptQuery = `Show the complete, clear step-by-step calculation and logical working for: "${baseTopic}"`;
+        displayLabel = `Step-by-step: ${deriveShortTopic(baseTopic)}`;
         break;
       case 'explain':
         promptQuery = `Explain this in simple, everyday language using an intuitive analogy: "${baseTopic}"`;
+        displayLabel = `Simple explanation: ${deriveShortTopic(baseTopic)}`;
         break;
     }
 
-    handleSendPrompt(mode, promptQuery);
+    handleSendPrompt(mode, promptQuery, targetLang, { displayText: displayLabel, isTransform: true });
   };
 
   const handleRewriteInLanguage = (targetAiMsg: Message, lang: 'hi' | 'hinglish' | 'en') => {
     const label =
-      lang === 'hi' ? 'सरल हिंदी (देवनागरी)' : lang === 'hinglish' ? 'simple Hinglish (Roman Hindi)' : 'simple English';
+      lang === 'hi' ? 'सरल हिंदी (देवनागरी)' : lang === 'hinglish' ? 'simple Hinglish (Roman Hindi)' : 'clear, fluent English ONLY';
+    const shortDisplay =
+      lang === 'hi' ? 'हिंदी में दोबारा लिखो' : lang === 'hinglish' ? 'Hinglish mein likho' : 'Rewrite in English';
+    const targetMode = (
+      targetAiMsg.mode === 'detailed' ||
+      targetAiMsg.mode === 'steps' ||
+      targetAiMsg.mode === 'calculation' ||
+      targetAiMsg.mode === 'summary'
+        ? targetAiMsg.mode
+        : answerMode
+    ) as 'fast' | 'detailed' | 'steps' | 'calculation' | 'summary';
     handleSendPrompt(
-      'fast',
-      `Rewrite this answer clearly in ${label} while keeping all formulas and accuracy:\n\n${targetAiMsg.text.slice(0, 1200)}`,
-      lang
+      targetMode,
+      `Rewrite this answer clearly in ${label} while keeping the exact same depth, all formulas, and full accuracy:\n\n${targetAiMsg.text.slice(0, 1600)}`,
+      lang,
+      { displayText: shortDisplay, isTransform: true }
     );
   };
 
@@ -436,6 +614,10 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     stopSpeaking();
     setPlayingAudioId(null);
     setMessages([]);
+    setConfirmClearChat(false);
+    try {
+      localStorage.removeItem(chatStorageKey);
+    } catch {}
   };
 
   // ---------------------------------------------------------------------------
@@ -459,20 +641,27 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   });
   const activeCard = filteredFlashcards[fcActiveIndex] || filteredFlashcards[0];
 
-  const handleGenerateFlashcards = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!fcTopic.trim() && !fcNotesText.trim()) return;
+  const [autoFcTopicLabel, setAutoFcTopicLabel] = useState<string>('');
+
+  const runFlashcardSynthesis = async (params: {
+    subject: string;
+    topic: string;
+    notesText: string;
+    count: number;
+    isCalculation: boolean;
+  }) => {
     try {
       setFcLoading(true);
       setFcError(null);
       setFcSuccess(null);
+      setAutoFcTopicLabel(params.topic);
       const generated = await generateAIFlashcards({
-        subject: fcSubject,
-        topic: fcTopic.trim() || (fcIsCalculation ? 'Numerical Problem Solving' : 'Key Concepts'),
-        notesText: fcNotesText.trim(),
-        count: fcCount,
-        type: fcIsCalculation ? 'calculation' : 'concept',
-        isCalculation: fcIsCalculation,
+        subject: params.subject,
+        topic: params.topic || (params.isCalculation ? 'Numerical Problem Solving' : 'Key Concepts'),
+        notesText: params.notesText.trim(),
+        count: params.count,
+        type: params.isCalculation ? 'calculation' : 'concept',
+        isCalculation: params.isCalculation,
       });
 
       if (!generated || generated.length === 0) {
@@ -486,14 +675,14 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
           answer: item.answer,
           concept: item.concept,
           difficulty: item.difficulty,
-          subject: fcSubject,
-          chapter: fcTopic.trim() || (fcIsCalculation ? 'Numerical Calculation' : 'General'),
+          subject: params.subject,
+          chapter: params.topic || (params.isCalculation ? 'Numerical Calculation' : 'General'),
           status: 'review',
-          isCalculation: fcIsCalculation,
+          isCalculation: params.isCalculation,
           stepByStepCalculation: item.stepByStepCalculation,
         });
       }
-      setFcSuccess(`Successfully synthesized ${generated.length} ${fcIsCalculation ? 'human-style calculation' : ''} flashcards!`);
+      setFcSuccess(`Synthesized ${generated.length} flashcards for "${params.topic}"!`);
       setFcTopic('');
       setFcNotesText('');
       setFcFilterSubject('all');
@@ -505,6 +694,41 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     } finally {
       setFcLoading(false);
     }
+  };
+
+  const handleGenerateFlashcards = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fcTopic.trim() && !fcNotesText.trim()) return;
+    await runFlashcardSynthesis({
+      subject: fcSubject,
+      topic: fcTopic.trim() || (fcIsCalculation ? 'Numerical Problem Solving' : 'Key Concepts'),
+      notesText: fcNotesText.trim(),
+      count: fcCount,
+      isCalculation: fcIsCalculation,
+    });
+  };
+
+  // 1-tap auto-synthesize flashcards from an AI Tutor answer and switch straight to Cards view
+  const triggerAutoFlashcards = (msg: Message) => {
+    const sourceQ = findSourceUserQuestion(msg);
+    const derivedTopic = deriveShortTopic(sourceQ, msg.subject || selectedSubject);
+    const isCalc = msg.mode === 'calculation' || msg.mode === 'steps';
+    const targetSub = msg.subject || selectedSubject;
+    setFcSubject(targetSub);
+    setFcTopic(derivedTopic);
+    setFcNotesText(msg.text);
+    setFcIsCalculation(isCalc);
+    setFcFilterSubject('all');
+    setFcActiveIndex(0);
+    setFcIsFlipped(false);
+    setActiveTab('flashcards');
+    void runFlashcardSynthesis({
+      subject: targetSub,
+      topic: derivedTopic,
+      notesText: msg.text,
+      count: fcCount,
+      isCalculation: isCalc,
+    });
   };
 
   const handleShuffleDeck = () => {
@@ -534,19 +758,26 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   const [quizAnswers, setQuizAnswers] = useState<{ [qIdx: number]: number }>({});
   const [quizSubmitted, setQuizSubmitted] = useState<boolean>(false);
 
-  const handleGenerateAndStartQuiz = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!qzTopic.trim()) return;
+  const [autoQzTopicLabel, setAutoQzTopicLabel] = useState<string>('');
 
+  const runQuizSynthesis = async (params: {
+    subject: string;
+    topic: string;
+    notesText?: string;
+    count: number;
+    isCalculation: boolean;
+  }) => {
     try {
       setQzLoading(true);
       setQzError(null);
+      setAutoQzTopicLabel(params.topic);
       const questions = await generateAIQuiz({
-        subject: qzSubject,
-        topic: qzTopic.trim(),
-        count: qzCount,
-        type: qzIsCalculation ? 'calculation' : 'concept',
-        isCalculation: qzIsCalculation,
+        subject: params.subject,
+        topic: params.topic,
+        notesText: params.notesText,
+        count: params.count,
+        type: params.isCalculation ? 'calculation' : 'concept',
+        isCalculation: params.isCalculation,
       });
 
       if (!questions || questions.length === 0) {
@@ -554,11 +785,11 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
       }
 
       const newQuiz: Omit<Quiz, 'id' | 'createdAt'> = {
-        title: `${qzTopic.trim()} ${qzIsCalculation ? 'Calculation Problem Set' : 'Practice Test'}`,
-        subject: qzSubject,
-        chapter: qzTopic.trim(),
+        title: `${params.topic} ${params.isCalculation ? 'Calculation Problem Set' : 'Practice Test'}`,
+        subject: params.subject,
+        chapter: params.topic,
         questions,
-        isCalculation: qzIsCalculation,
+        isCalculation: params.isCalculation,
       };
 
       const saved = await onSaveQuiz(newQuiz);
@@ -573,6 +804,38 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     } finally {
       setQzLoading(false);
     }
+  };
+
+  const handleGenerateAndStartQuiz = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!qzTopic.trim()) return;
+    await runQuizSynthesis({
+      subject: qzSubject,
+      topic: qzTopic.trim(),
+      count: qzCount,
+      isCalculation: qzIsCalculation,
+    });
+  };
+
+  // 1-tap auto-synthesize quiz directly from an AI Tutor answer and open Quiz view immediately
+  const triggerAutoQuiz = (msg: Message) => {
+    const sourceQ = findSourceUserQuestion(msg);
+    const derivedTopic = deriveShortTopic(sourceQ, msg.subject || selectedSubject);
+    const isCalc = msg.mode === 'calculation' || msg.mode === 'steps';
+    const targetSub = msg.subject || selectedSubject;
+    setQzSubject(targetSub);
+    setQzTopic(derivedTopic);
+    setQzIsCalculation(isCalc);
+    setActiveQuizSession(null);
+    setQuizSubmitted(false);
+    setActiveTab('quiz');
+    void runQuizSynthesis({
+      subject: targetSub,
+      topic: derivedTopic,
+      notesText: msg.text,
+      count: qzCount,
+      isCalculation: isCalc,
+    });
   };
 
   const handleQuizSubmit = async () => {
@@ -702,7 +965,7 @@ Please diagnose the student misconception clearly. Explain why this is a common 
 
   return (
     <div className="space-y-4 pb-56 max-w-4xl mx-auto min-h-[82vh] flex flex-col">
-      {/* 1. CLEAN HEADER (auto language detection — zero top language clutter) */}
+      {/* 1. CLEAN HEADER (no redundant subject dropdown) */}
       <header className="space-y-3 pt-1">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -722,23 +985,10 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                 AI Tutor
               </h1>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                Smart study companion · {selectedSubject}
+                Smart study companion · Auto-saved chat
               </p>
             </div>
           </div>
-
-          <select
-            value={selectedSubject}
-            onChange={(e) => handleSubjectChange(e.target.value)}
-            className="h-9 px-3 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-700/80 text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/30 shadow-xs shrink-0"
-            aria-label="Select subject"
-          >
-            {SUBJECTS.map((s) => (
-              <option key={s.id} value={s.name}>
-                {s.name}
-              </option>
-            ))}
-          </select>
         </div>
 
         {/* 2. MODE SWITCHER TABS */}
@@ -822,7 +1072,7 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                 {lastFailedRequest && (
                   <button
                     type="button"
-                    onClick={() => handleSendPrompt(lastFailedRequest.mode, lastFailedRequest.prompt)}
+                    onClick={() => handleSendPrompt(lastFailedRequest.mode, lastFailedRequest.prompt, lastFailedRequest.language || 'auto')}
                     className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-semibold cursor-pointer hover:bg-rose-700 transition whitespace-nowrap"
                   >
                     Retry
@@ -855,28 +1105,8 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                 What would you like to learn?
               </h2>
               <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-md leading-relaxed">
-                Type a doubt, speak using the mic, or attach a question photo.
+                Type a doubt, speak using the mic, or attach a question photo. Your conversation stays saved until you clear it.
               </p>
-
-              {/* Subject selector right in empty state */}
-              <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-                <select
-                  value={selectedSubject}
-                  onChange={(e) => handleSubjectChange(e.target.value)}
-                  className="h-9 px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
-                  aria-label="Select subject"
-                >
-                  {SUBJECTS.map((s) => (
-                    <option key={s.id} value={s.name}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
-                <span className="text-xs text-slate-400">·</span>
-                <span className="text-xs font-medium text-slate-500 dark:text-slate-400 truncate max-w-[200px]">
-                  {selectedChapter || 'All Chapters'}
-                </span>
-              </div>
 
               {/* 3 clean starter prompts */}
               <div className="mt-6 grid sm:grid-cols-3 gap-2.5 w-full max-w-2xl">
@@ -911,23 +1141,44 @@ Please diagnose the student misconception clearly. Explain why this is a common 
           ) : (
             /* Active Conversation Area */
             <div className="space-y-4 pt-2 pb-24">
-              <div className="flex items-center justify-between px-2 text-xs text-slate-400">
+              <div className="flex items-center justify-between px-2 text-xs text-slate-500 dark:text-slate-400">
                 <div className="flex items-center gap-1.5 font-semibold">
-                  <span className="w-2 h-2 rounded-full bg-blue-500" />
-                  <span>Discussion Session</span>
+                  <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                  <span>Saved Conversation ({messages.length})</span>
                 </div>
-                <button
-                  onClick={handleClearChat}
-                  className="p-1 hover:text-rose-500 transition cursor-pointer flex items-center gap-1"
-                  title="Clear conversation"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Clear</span>
-                </button>
+                {confirmClearChat ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleClearChat}
+                      className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer transition"
+                    >
+                      Delete All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearChat(false)}
+                      className="px-2 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-semibold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearChat(true)}
+                    className="p-1 hover:text-rose-500 transition cursor-pointer flex items-center gap-1"
+                    title="Clear saved conversation"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Clear Chat</span>
+                  </button>
+                )}
               </div>
 
               {messages.map((msg) => {
                 const isAi = msg.sender === 'ai';
+                const modeLabel = isAi && msg.mode ? MODE_LABELS[msg.mode] : undefined;
                 return (
                   <div
                     key={msg.id}
@@ -935,6 +1186,11 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                   >
                     <div className="flex items-center gap-1.5 mb-1 px-1 text-xs text-slate-500 dark:text-slate-400 font-medium">
                       <span>{isAi ? 'AI Tutor' : 'You'}</span>
+                      {modeLabel && (
+                        <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-sky-300 text-[10px] font-bold">
+                          {modeLabel}
+                        </span>
+                      )}
                       <span>·</span>
                       <span>{msg.timestamp}</span>
                     </div>
@@ -999,7 +1255,7 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                             </button>
                             <button
                               type="button"
-                              onClick={() => handlePlayTTS(msg.id, msg.text)}
+                              onClick={() => handlePlayTTS(msg)}
                               className={`min-h-[34px] px-2.5 rounded-lg font-semibold text-xs inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
                                 playingAudioId === msg.id
                                   ? 'bg-rose-500 text-white shadow-xs'
@@ -1038,15 +1294,21 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
-                                setFcNotesText(msg.text);
-                                setFcTopic(selectedSubject);
-                                setActiveTab('flashcards');
-                              }}
-                              className="min-h-[34px] px-2.5 rounded-lg bg-purple-50/80 dark:bg-purple-950/40 hover:bg-purple-100 dark:hover:bg-purple-950/70 text-purple-700 dark:text-purple-300 font-semibold text-xs inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap sm:ml-auto"
+                              onClick={() => triggerAutoFlashcards(msg)}
+                              disabled={fcLoading}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-purple-50/80 dark:bg-purple-950/40 hover:bg-purple-100 dark:hover:bg-purple-950/70 disabled:opacity-50 text-purple-700 dark:text-purple-300 font-semibold text-xs inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap sm:ml-auto"
                             >
                               <Layers className="w-3.5 h-3.5" />
                               <span>Flashcards</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => triggerAutoQuiz(msg)}
+                              disabled={qzLoading}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-emerald-50/80 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 disabled:opacity-50 text-emerald-700 dark:text-emerald-300 font-semibold text-xs inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Quiz</span>
                             </button>
                           </div>
 
@@ -1110,7 +1372,7 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                         ][thinkingStage]}
                       </p>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {answerMode === 'fast' ? 'Fast answer mode' : 'Deep reasoning mode'}
+                        {MODE_LABELS[activeRequestMode] ? `${MODE_LABELS[activeRequestMode]} mode` : 'Fast answer mode'}
                       </p>
                     </div>
                   </div>
@@ -1153,8 +1415,13 @@ Please diagnose the student misconception clearly. Explain why this is a common 
               <div className="mb-1.5 px-3 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-medium flex items-center justify-between gap-2 shadow-sm">
                 <span className="truncate">
                   {voiceStatus === 'listening'
-                    ? interimTranscript || `सुन रहा हूँ (${voiceLocale === 'hi-IN' ? 'हिंदी/Hinglish' : 'English'}) · ${recordingSeconds}s`
-                    : 'आवाज़ को टेक्स्ट में बदल रहा हूँ...'}
+                    ? interimTranscript ||
+                      (voiceLocale === 'hi-IN'
+                        ? `सुन रहा हूँ (हिंदी) · ${recordingSeconds}s`
+                        : `Listening (English) · ${recordingSeconds}s`)
+                    : voiceLocale === 'hi-IN'
+                    ? 'आवाज़ को टेक्स्ट में बदल रहा हूँ...'
+                    : 'Converting speech to text...'}
                 </span>
                 <button
                   type="button"
@@ -1209,8 +1476,9 @@ Please diagnose the student misconception clearly. Explain why this is a common 
               <button
                 type="button"
                 onClick={() => setVoiceLocale((prev) => (prev === 'hi-IN' ? 'en-IN' : 'hi-IN'))}
-                className="hidden sm:inline-flex h-8 px-2 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer shrink-0 whitespace-nowrap items-center"
-                title="Switch voice input language"
+                className="inline-flex h-8 px-2 rounded-lg text-[11px] font-bold bg-slate-100/90 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-slate-700 transition cursor-pointer shrink-0 whitespace-nowrap items-center"
+                title={voiceLocale === 'en-IN' ? 'Voice language: English (tap for Hindi)' : 'Voice language: Hindi (tap for English)'}
+                aria-label="Switch voice input language"
               >
                 {voiceLocale === 'hi-IN' ? 'हिं' : 'EN'}
               </button>
@@ -1261,6 +1529,19 @@ Please diagnose the student misconception clearly. Explain why this is a common 
       {/* ===================================================================== */}
       {activeTab === 'flashcards' && (
         <div className="space-y-5 animate-in fade-in duration-300">
+          {/* Auto-Synthesis Status Banner */}
+          {fcLoading && (
+            <div className="rounded-2xl bg-purple-600 text-white px-4 py-3.5 shadow-md flex items-center gap-3 animate-in fade-in">
+              <Loader2 className="w-5 h-5 animate-spin shrink-0" />
+              <div className="min-w-0">
+                <p className="text-sm font-extrabold leading-tight">Synthesizing your flashcards…</p>
+                {autoFcTopicLabel && (
+                  <p className="text-xs text-purple-100 truncate mt-0.5">{autoFcTopicLabel}</p>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Deck Generator Form */}
           <div className="bg-white dark:bg-slate-900 rounded-3xl p-5 border border-slate-200/90 dark:border-slate-800 shadow-xs space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-1 border-b border-slate-100 dark:border-slate-800">
@@ -1518,6 +1799,19 @@ Please diagnose the student misconception clearly. Explain why this is a common 
       {/* ===================================================================== */}
       {activeTab === 'quiz' && (
         <div className="space-y-5 animate-in fade-in duration-300">
+          {/* Auto-Synthesis Status Banner */}
+          {qzLoading && (
+            <div className="rounded-2xl bg-emerald-600 text-white px-4 py-3.5 shadow-md flex items-center gap-3 animate-in fade-in">
+              <Loader2 className="w-5 h-5 animate-spin shrink-0" />
+              <div className="min-w-0">
+                <p className="text-sm font-extrabold leading-tight">Synthesizing your quiz…</p>
+                {autoQzTopicLabel && (
+                  <p className="text-xs text-emerald-100 truncate mt-0.5">{autoQzTopicLabel}</p>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="bg-white dark:bg-slate-900 rounded-3xl p-5 border border-slate-200/90 dark:border-slate-800 shadow-xs space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-1 border-b border-slate-100 dark:border-slate-800">
               <h3 className="font-extrabold text-slate-900 dark:text-white text-sm flex items-center gap-2">

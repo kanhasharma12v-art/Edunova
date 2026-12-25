@@ -16,6 +16,8 @@ import {
   Radio,
   HelpCircle,
   CheckCircle2,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
@@ -27,7 +29,17 @@ interface AuthEntryScreenProps {
 }
 
 export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) => {
-  const { signInWithGoogle, loginWithRoleCode, setupAdminPassword, verifyAssignmentCode, authError, clearAuthError } = useAuth();
+  const {
+    signInWithGoogle,
+    signInWithGoogleRedirect,
+    loginWithRoleCode,
+    setupAdminPassword,
+    verifyAssignmentCode,
+    authError,
+    authErrorCode,
+    canUseRedirectFallback,
+    clearAuthError,
+  } = useAuth();
   const { isDark, toggleTheme } = useTheme();
 
   const [view, setView] = useState<'main' | 'teacher' | 'admin'>('main');
@@ -39,6 +51,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [copiedDomain, setCopiedDomain] = useState(false);
   const [screenError, setScreenError] = useState<string | null>(null);
   const [infoNotice, setInfoNotice] = useState<{ title: string; body: string } | null>(null);
 
@@ -75,6 +88,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
   };
 
   const handleStudentGoogleLogin = async () => {
+    if (googleLoading) return;
     try {
       setGoogleLoading(true);
       setScreenError(null);
@@ -91,6 +105,35 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
       setScreenError(err?.message || 'Failed to authenticate with Google. Please try again.');
     } finally {
       setGoogleLoading(false);
+    }
+  };
+
+  const handleGoogleRedirectLogin = async () => {
+    if (googleLoading) return;
+    try {
+      setGoogleLoading(true);
+      setScreenError(null);
+      clearAuthError();
+      const res = await signInWithGoogleRedirect();
+      if (!res.success && res.error) {
+        setScreenError(res.error);
+        setGoogleLoading(false);
+      }
+    } catch (err: any) {
+      setScreenError(err?.message || 'Redirect sign-in failed.');
+      setGoogleLoading(false);
+    }
+  };
+
+  const handleCopyCurrentDomain = async () => {
+    try {
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+      if (!host) return;
+      await navigator.clipboard.writeText(host);
+      setCopiedDomain(true);
+      setTimeout(() => setCopiedDomain(false), 2000);
+    } catch {
+      // ignore clipboard errors
     }
   };
 
@@ -156,7 +199,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
             src={auth3dImg}
             alt="Floating translucent books, prism, graduation cap and orbital rings"
             referrerPolicy="no-referrer"
-            className="absolute inset-0 w-full h-full object-cover object-center scale-[1.03]"
+            className="absolute inset-0 w-full h-full object-cover object-center"
           />
           {/* Subtle atmospheric bottom scrim for crisp typography */}
           <div
@@ -166,7 +209,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
 
           {/* Top Floating Glass Brand Chip */}
           <div className="relative z-10 p-8 xl:p-10 flex items-center justify-between">
-            <div className="inline-flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-white/18 backdrop-blur-xl border border-white/35 shadow-lg">
+            <div className="inline-flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-[#131d52]/65 backdrop-blur-md border border-white/30 shadow-lg">
               <div className="w-9 h-9 rounded-xl bg-white text-blue-600 flex items-center justify-center shadow-sm">
                 <GraduationCap className="w-5 h-5" />
               </div>
@@ -176,7 +219,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
               </div>
             </div>
 
-            <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/18 backdrop-blur-xl border border-white/30 text-[11px] font-semibold text-white">
+            <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#131d52]/65 backdrop-blur-md border border-white/30 text-[11px] font-semibold text-white">
               <Sparkles className="w-3.5 h-3.5 text-sky-200" />
               <span>Next-Gen Study Hub</span>
             </div>
@@ -203,7 +246,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
                 return (
                   <div
                     key={feat.title}
-                    className="rounded-2xl bg-white/16 backdrop-blur-xl border border-white/28 p-3.5 space-y-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.35)]"
+                    className="rounded-2xl bg-[#111b4d]/60 backdrop-blur-md border border-white/25 p-3.5 space-y-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]"
                   >
                     <div className="w-8 h-8 rounded-xl bg-white/22 flex items-center justify-center">
                       <Icon className="w-4 h-4 text-white" />
@@ -265,7 +308,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
                     </div>
                   </div>
                   <div className="space-y-1">
-                    <h2 className="text-2xl sm:text-[26px] font-extrabold tracking-tight text-slate-900 dark:text-white">
+                    <h2 className="text-2xl sm:text-[26px] font-extrabold tracking-tight edunova-gradient-text">
                       Welcome to EduNova
                     </h2>
                     <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
@@ -274,15 +317,51 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
                   </div>
                 </div>
 
-                {activeError && (
-                  <div className="p-3.5 rounded-2xl bg-rose-50/90 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/70 text-rose-800 dark:text-rose-200 text-xs flex items-start gap-2.5">
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <div className="flex-1 min-w-0">
-                      <p className="font-bold">Sign-in Notice</p>
-                      <p className="mt-0.5 leading-relaxed opacity-90">{activeError}</p>
+                {activeError && (() => {
+                  const isCancelled =
+                    authErrorCode === 'auth/popup-closed-by-user' ||
+                    authErrorCode === 'auth/cancelled-popup-request';
+                  const isUnauthorized = authErrorCode === 'auth/unauthorized-domain';
+                  const isPopupBlocked = authErrorCode === 'auth/popup-blocked';
+                  return (
+                    <div
+                      className={`p-3.5 rounded-2xl border text-xs flex items-start gap-2.5 ${
+                        isCancelled
+                          ? 'bg-amber-50/90 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900/70 text-amber-800 dark:text-amber-200'
+                          : 'bg-rose-50/90 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900/70 text-rose-800 dark:text-rose-200'
+                      }`}
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div className="flex-1 min-w-0 space-y-2">
+                        <div>
+                          <p className="font-bold">{isCancelled ? 'Sign-in Cancelled' : 'Sign-in Notice'}</p>
+                          <p className="mt-0.5 leading-relaxed opacity-95">{activeError}</p>
+                        </div>
+                        {isUnauthorized && (
+                          <button
+                            type="button"
+                            onClick={handleCopyCurrentDomain}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 text-[11px] font-bold text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/60 transition cursor-pointer"
+                          >
+                            {copiedDomain ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                            <span>{copiedDomain ? 'Domain Copied' : 'Copy Domain'}</span>
+                          </button>
+                        )}
+                        {isPopupBlocked && canUseRedirectFallback && (
+                          <button
+                            type="button"
+                            onClick={handleGoogleRedirectLogin}
+                            disabled={googleLoading}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold transition cursor-pointer disabled:opacity-50"
+                          >
+                            <span>Try Redirect Sign-In</span>
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
 
                 <div className="space-y-4">
                   {/* Primary Student Google Button */}

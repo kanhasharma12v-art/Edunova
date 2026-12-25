@@ -14,9 +14,10 @@ export default defineConfig(() => {
     build: {
       outDir: 'dist',
       sourcemap: false,
-      minify: 'esbuild',
+      minify: true,
       cssMinify: true,
       target: 'es2020',
+      chunkSizeWarningLimit: 1200,
       rollupOptions: {
         output: {
           entryFileNames: 'assets/[name]-[hash].js',
@@ -24,8 +25,20 @@ export default defineConfig(() => {
           assetFileNames: 'assets/[name]-[hash].[ext]',
           manualChunks(id) {
             if (id.includes('node_modules')) {
-              if (id.includes('react') || id.includes('react-dom')) {
-                return 'vendor-react';
+              if (id.includes('pdfjs-dist')) {
+                return 'vendor-pdf';
+              }
+              if (id.includes('recharts') || id.includes('d3-')) {
+                return 'vendor-recharts';
+              }
+              if (id.includes('livekit-client')) {
+                return 'vendor-livekit';
+              }
+              if (id.includes('motion') || id.includes('framer-motion')) {
+                return 'vendor-motion';
+              }
+              if (id.includes('@supabase')) {
+                return 'vendor-supabase';
               }
               if (id.includes('firebase')) {
                 return 'vendor-firebase';
@@ -35,6 +48,13 @@ export default defineConfig(() => {
               }
               if (id.includes('lucide-react')) {
                 return 'vendor-icons';
+              }
+              if (
+                id.includes('/react/') ||
+                id.includes('/react-dom/') ||
+                id.includes('scheduler')
+              ) {
+                return 'vendor-react';
               }
               return 'vendor';
             }

@@ -269,6 +269,12 @@ export interface LiveClass {
   hideStudentNameInQuestion?: boolean;
   chatMutedUserIds?: string[];
   presentedQuestion?: LiveQuestion | null;
+  spotlightUserId?: string | null;
+  spotlightUserName?: string | null;
+  spotlightPhotoURL?: string | null;
+  stageAllowedUserIds?: string[];
+  allowStudentCamera?: boolean;
+  allowStudentMic?: boolean;
   notesText?: string;
   createdAt: string;
   updatedAt: string;
@@ -279,21 +285,38 @@ export type VideoQualityPreset = 'auto' | 'audio-board' | '720p' | '480p' | '360
 export type TeachingMode = 'camera' | 'whiteboard' | 'screen' | 'presentation' | 'audio-only';
 
 export type WhiteboardTool =
+  | 'select'
   | 'pen'
   | 'pencil'
+  | 'calligraphy'
   | 'highlighter'
   | 'eraser'
   | 'laser'
+  | 'eyedropper'
+  | 'compass'
   | 'line'
+  | 'dashedLine'
   | 'arrow'
+  | 'doubleArrow'
   | 'rect'
   | 'circle'
   | 'triangle'
+  | 'rightTriangle'
+  | 'diamond'
+  | 'axes'
   | 'text'
   | 'note'
   | 'pan';
 
-export type WhiteboardBackground = 'blank' | 'grid' | 'dotted' | 'graph' | 'ruled' | 'chalk';
+export type WhiteboardBackground =
+  | 'blank'
+  | 'grid'
+  | 'dotted'
+  | 'graph'
+  | 'ruled'
+  | 'chalk'
+  | 'greenboard'
+  | 'isometric';
 
 export interface WhiteboardPoint {
   x: number;
@@ -302,11 +325,14 @@ export interface WhiteboardPoint {
 
 export interface WhiteboardElement {
   id: string;
-  tool: Exclude<WhiteboardTool, 'pan' | 'laser'> | 'image';
+  tool: Exclude<WhiteboardTool, 'pan' | 'laser' | 'select' | 'eyedropper'> | 'image';
   color: string;
   width: number;
+  opacity?: number;
   filled?: boolean;
   noteColor?: string;
+  frameBg?: string;
+  pageLabel?: string;
   points?: WhiteboardPoint[];
   x1?: number;
   y1?: number;
@@ -315,6 +341,8 @@ export interface WhiteboardElement {
   text?: string;
   fontSize?: number;
   imageUrl?: string;
+  fitMode?: 'contain' | 'cover';
+  locked?: boolean;
   createdAt: number;
 }
 
@@ -401,6 +429,9 @@ export interface LiveParticipant {
   removed?: boolean;
   muteRequestedAt?: string | null;
   handAcceptedAt?: string | null;
+  isOnStage?: boolean;
+  cameraAllowed?: boolean;
+  micAllowed?: boolean;
   lastReaction?: {
     id: string;
     emoji: string;

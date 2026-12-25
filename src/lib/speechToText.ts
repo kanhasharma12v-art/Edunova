@@ -47,77 +47,158 @@ export function hasBrowserSpeechRecognition(): boolean {
 export async function startVoiceToTextSession(
   callbacks: VoiceSessionCallbacks
 ): Promise<VoiceSessionController> {
-  const locale: SpeechLocale = callbacks.locale || 'hi-IN';
+  const locale: SpeechLocale = callbacks.locale || 'en-IN';
   const SpeechRecognitionCtor = getSpeechRecognitionConstructor();
 
-  // Engine 1: Instant Browser Web Speech Recognition
+  // Engine 1: Instant Browser Web Speech Recognition (resilient continuous mode for Android/iOS/Desktop)
   if (SpeechRecognitionCtor) {
     let cancelled = false;
-    let finalBuffer = '';
-    const recognition = new SpeechRecognitionCtor();
-    recognition.lang = locale;
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.maxAlternatives = 1;
+    let userStopped = false;
+    let restartTimer: ReturnType<typeof setTimeout> | null = null;
+    let restartCount = 0;
+    let lastEmittedFinal = '';
+    let activeRecognition: any = null;
+    let hadFatalError = false;
 
-    recognition.onstart = () => {
-      callbacks.onStatusChange?.('listening');
+    const clearRestart = () => {
+      if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = null;
+      }
     };
 
-    recognition.onresult = (event: any) => {
-      if (cancelled) return;
-      let interim = '';
-      let newFinal = '';
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const transcript = event.results[i][0]?.transcript || '';
-        if (event.results[i].isFinal) {
-          newFinal += `${transcript} `;
-        } else {
-          interim += transcript;
+    const createAndStart = () => {
+      if (cancelled || userStopped || hadFatalError) return;
+      const recognition = new SpeechRecognitionCtor();
+      activeRecognition = recognition;
+      recognition.lang = locale;
+      // Single-shot + clean auto-restart is far more reliable on Android Chrome than continuous=true
+      // which frequently repeats phrases or stops mid-sentence.
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+
+      let sessionFinalSent = false;
+
+      recognition.onstart = () => {
+        if (cancelled || userStopped) return;
+        callbacks.onStatusChange?.('listening');
+      };
+
+      recognition.onresult = (event: any) => {
+        if (cancelled || userStopped) return;
+        let interim = '';
+        let finalChunk = '';
+
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const result = event.results[i];
+          const transcript = String(result?.[0]?.transcript || '').trim();
+          if (!transcript) continue;
+          if (result.isFinal) {
+            finalChunk = finalChunk ? `${finalChunk} ${transcript}` : transcript;
+          } else {
+            interim = interim ? `${interim} ${transcript}` : transcript;
+          }
         }
-      }
-      if (newFinal.trim()) {
-        finalBuffer = `${finalBuffer} ${newFinal.trim()}`.trim();
-        callbacks.onFinal(newFinal.trim());
-      }
-      callbacks.onInterim?.(interim.trim());
-    };
 
-    recognition.onerror = (event: any) => {
-      if (cancelled) return;
-      const code = event?.error;
-      if (code === 'not-allowed' || code === 'service-not-allowed') {
-        callbacks.onError('माइक्रोफ़ोन की अनुमति दें (Allow microphone access) ताकि आवाज़ से लिख सकें।');
-      } else if (code === 'no-speech') {
-        callbacks.onError('कोई आवाज़ नहीं सुनी गई — दोबारा बोलकर कोशिश करें।');
-      } else if (code === 'network') {
-        callbacks.onError('वॉइस पहचान के लिए इंटरनेट कनेक्शन जाँचें।');
-      } else if (code !== 'aborted') {
-        callbacks.onError('आवाज़ समझने में दिक्कत आई — कृपया दोबारा कोशिश करें या टाइप करें।');
-      }
-      callbacks.onStatusChange?.('idle');
-    };
+        if (finalChunk && finalChunk !== lastEmittedFinal) {
+          lastEmittedFinal = finalChunk;
+          sessionFinalSent = true;
+          restartCount = 0; // Reset restart budget on successful speech
+          callbacks.onFinal(finalChunk);
+          callbacks.onInterim?.('');
+        } else if (interim) {
+          callbacks.onInterim?.(interim);
+        }
+      };
 
-    recognition.onend = () => {
-      callbacks.onInterim?.('');
-      callbacks.onStatusChange?.('idle');
+      recognition.onerror = (event: any) => {
+        if (cancelled || userStopped) return;
+        const code = event?.error;
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          hadFatalError = true;
+          callbacks.onError(
+            locale === 'hi-IN'
+              ? 'माइक्रोफ़ोन की अनुमति दें (Allow microphone access) ताकि आवाज़ से लिख सकें।'
+              : 'Please allow microphone access to use voice input.'
+          );
+          callbacks.onStatusChange?.('idle');
+        } else if (code === 'network') {
+          hadFatalError = true;
+          callbacks.onError(
+            locale === 'hi-IN'
+              ? 'वॉइस पहचान के लिए इंटरनेट कनेक्शन जाँचें।'
+              : 'Check your internet connection for voice recognition.'
+          );
+          callbacks.onStatusChange?.('idle');
+        } else if (code === 'no-speech') {
+          // Benign pause — let onend restart silently unless we retried too many times
+          if (restartCount >= 3) {
+            hadFatalError = true;
+            callbacks.onError(
+              locale === 'hi-IN'
+                ? 'कोई आवाज़ नहीं सुनी गई — दोबारा माइक दबाकर बोलें।'
+                : 'No speech detected — tap the mic and try again.'
+            );
+            callbacks.onStatusChange?.('idle');
+          }
+        } else if (code !== 'aborted') {
+          hadFatalError = true;
+          callbacks.onError(
+            locale === 'hi-IN'
+              ? 'आवाज़ समझने में दिक्कत आई — कृपया दोबारा कोशिश करें।'
+              : 'Could not recognize speech — please try again.'
+          );
+          callbacks.onStatusChange?.('idle');
+        }
+      };
+
+      recognition.onend = () => {
+        callbacks.onInterim?.('');
+        if (cancelled || userStopped || hadFatalError) {
+          callbacks.onStatusChange?.('idle');
+          return;
+        }
+        // Automatically resume listening smoothly so users don't get cut off mid-sentence
+        if (restartCount < 8) {
+          restartCount += sessionFinalSent ? 0 : 1;
+          clearRestart();
+          restartTimer = setTimeout(() => {
+            try {
+              createAndStart();
+            } catch {
+              callbacks.onStatusChange?.('idle');
+            }
+          }, 160);
+        } else {
+          callbacks.onStatusChange?.('idle');
+        }
+      };
+
+      recognition.start();
     };
 
     try {
-      recognition.start();
+      createAndStart();
       return {
         engine: 'browser',
         stop: () => {
+          userStopped = true;
+          clearRestart();
           try {
-            recognition.stop();
+            activeRecognition?.stop();
           } catch {
             callbacks.onStatusChange?.('idle');
           }
+          callbacks.onInterim?.('');
+          callbacks.onStatusChange?.('idle');
         },
         cancel: () => {
           cancelled = true;
+          userStopped = true;
+          clearRestart();
           try {
-            recognition.abort();
+            activeRecognition?.abort();
           } catch {
             // ignore
           }
@@ -126,6 +207,7 @@ export async function startVoiceToTextSession(
         },
       };
     } catch {
+      clearRestart();
       // Fall through to MediaRecorder fallback
     }
   }

@@ -27,7 +27,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
   ];
 
   return (
-    <div className="fixed bottom-2 left-2.5 right-2.5 z-40 pointer-events-none pb-safe flex justify-center">
+    <div className="app-chrome-nav fixed bottom-2 left-2.5 right-2.5 z-40 pointer-events-none pb-safe flex justify-center">
       <nav
         aria-label="Primary navigation"
         className="pointer-events-auto glass-dock w-full max-w-2xl rounded-2xl px-1.5 sm:px-2.5 py-1 transition-all"
@@ -41,16 +41,16 @@ export const BottomNav: React.FC<BottomNavProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => onSelectTab(tab.id)}
-                className={`relative min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-all duration-150 cursor-pointer select-none whitespace-nowrap active:scale-95 ${
+                className={`relative min-h-[48px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-[11px] font-bold transition-colors duration-150 cursor-pointer select-none whitespace-nowrap ${
                   isActive
-                    ? 'bg-blue-50/90 dark:bg-sky-500/15 text-blue-700 dark:text-sky-300'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    ? 'bg-gradient-to-br from-sky-500 via-blue-600 to-violet-600 text-white shadow-[0_6px_14px_-4px_rgba(59,91,219,0.55)]'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-blue-600 dark:hover:text-sky-300 hover:bg-blue-50/70 dark:hover:bg-slate-800/70'
                 }`}
               >
                 <div className="relative">
                   <Icon
-                    className={`w-[18px] h-[18px] transition-transform duration-150 ${
-                      isActive ? 'stroke-[2.25]' : 'stroke-[1.75]'
+                    className={`w-[18px] h-[18px] ${
+                      isActive ? 'stroke-[2.25]' : 'stroke-[1.9]'
                     }`}
                   />
 

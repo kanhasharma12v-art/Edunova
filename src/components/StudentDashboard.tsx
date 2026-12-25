@@ -18,6 +18,11 @@ import { Doubt, MistakeItem, LiveClass } from '../types';
 import { KnowledgeUniverse3D } from './KnowledgeUniverse3D';
 import { WeeklyStudySummary } from './WeeklyStudySummary';
 import heroAtom3d from '../assets/images/edunova_hero_3d_1797853635538.jpg';
+import iconAiTutor from '../assets/images/icon_ai_tutor_1798131024417.jpg';
+import iconDoubts from '../assets/images/icon_doubts_chat_1798131027090.jpg';
+import iconTests from '../assets/images/icon_tests_quiz_1798131027283.jpg';
+import iconNotes from '../assets/images/icon_notes_book_1798131027575.jpg';
+import defaultAvatar3d from '../assets/images/student_avatar_3d_1798131028699.jpg';
 
 interface StudentDashboardProps {
   onOpenAskDoubt: (mode?: 'type' | 'upload') => void;
@@ -154,7 +159,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       .slice(0, 3);
   }, [studentDoubts]);
 
-  const avatarSrc = userProfile?.photoURL || '/assets/ui/student_avatar.png';
+  const avatarSrc = userProfile?.photoURL || defaultAvatar3d;
   const heroProgress = activeLiveClass ? 100 : recentDoubt ? Math.max(18, resolutionPercent) : goalPercent;
 
   return (
@@ -165,7 +170,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           <button
             type="button"
             onClick={() => onNavigateTab('profile')}
-            className="w-11 h-11 sm:w-12 sm:h-12 rounded-full p-[2px] bg-gradient-to-tr from-sky-400 via-blue-500 to-violet-500 shrink-0 cursor-pointer hover:scale-105 active:scale-95 transition-transform"
+            className="w-11 h-11 sm:w-12 sm:h-12 rounded-full p-[2px] bg-gradient-to-tr from-cyan-400 via-blue-500 to-violet-600 shrink-0 cursor-pointer transition-shadow hover:shadow-[0_0_0_4px_rgba(59,130,246,0.18)]"
             title="View Profile"
           >
             <div className="w-full h-full rounded-full overflow-hidden bg-white dark:bg-slate-900">
@@ -173,16 +178,14 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 src={avatarSrc}
                 alt={firstName}
                 referrerPolicy="no-referrer"
-                className={`w-full h-full object-cover ${
-                  userProfile?.photoURL ? '' : 'scale-[1.22]'
-                }`}
+                className="w-full h-full object-cover object-top"
               />
             </div>
           </button>
 
           <div className="min-w-0">
-            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight truncate leading-tight">
-              Hello, {firstName}
+            <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight truncate leading-tight">
+              Hello, <span className="edunova-gradient-text">{firstName}</span>
             </h1>
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 font-medium truncate">
               {getTimeGreeting()}
@@ -202,8 +205,17 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </button>
       </header>
 
-      {/* 2. FOCUSED HERO CARD (Compact on mobile so Quick Actions fit above the fold) */}
-      <section className="relative overflow-hidden rounded-3xl hero-edunova text-white p-5 sm:p-7 transition-all">
+      {/* 2. FOCUSED GRADIENT HERO CARD */}
+      <section className="relative overflow-hidden rounded-3xl hero-edunova text-white p-5 sm:p-7">
+        {/* Crisp decorative diagonal light sheen */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-24 -right-16 w-72 h-72 rounded-full bg-cyan-300/20"
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -bottom-28 -left-16 w-64 h-64 rounded-full bg-fuchsia-400/20"
+        />
         <div className="relative z-10 grid md:grid-cols-12 items-center gap-5">
           <div className="md:col-span-8 space-y-2.5">
             <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-white/90">
@@ -310,14 +322,14 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             </div>
           </div>
 
-          {/* Floating 3D Atom + Notebook Visual (compact on phones, full on desktop) */}
+          {/* Razor-Sharp 3D Atom + Notebook Visual (zero rotation/blur distortion) */}
           <div className="hidden sm:flex md:col-span-4 justify-end">
-            <div className="relative w-44 md:w-52 lg:w-60 rounded-2xl overflow-hidden shadow-[0_20px_40px_-14px_rgba(37,43,140,0.45)] border border-white/30 animate-float-slow">
+            <div className="relative w-44 md:w-52 lg:w-60 aspect-[4/3] rounded-2xl overflow-hidden shadow-[0_18px_36px_-12px_rgba(15,23,42,0.45)] ring-1 ring-white/35 transition-transform duration-200 hover:-translate-y-1">
               <img
                 src={heroAtom3d}
                 alt="Study notebook and atom orbit"
                 referrerPolicy="no-referrer"
-                className="w-full h-auto object-cover"
+                className="w-full h-full object-cover"
               />
             </div>
           </div>
@@ -350,45 +362,53 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </section>
       )}
 
-      {/* 4. QUICK ACTIONS — Using User's Signature 3D Clay Icons (cleanly cropped, zero white edges!) */}
+      {/* 4. QUICK ACTIONS — Crisp 1024px 3D Glassmorphic Tiles (Zero pixelation or zoom crop) */}
       <section className="space-y-3.5">
         <div className="flex items-center justify-between px-0.5">
           <h3 className="text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
             Quick Actions
           </h3>
-          <span className="text-xs font-semibold text-slate-400 dark:text-slate-500">
+          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
             Instant study tools
           </span>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-3.5">
           {[
             {
               title: 'AI Tutor',
               subtitle: 'Smart companion',
-              img: '/assets/ui/action_ai_tutor.png',
-              glow: 'group-hover:text-violet-600 dark:group-hover:text-violet-400',
+              img: iconAiTutor,
+              ring: 'ring-violet-200/80 dark:ring-violet-500/30',
+              tint: 'hover:bg-gradient-to-br hover:from-white hover:to-violet-50/80 dark:hover:from-slate-900 dark:hover:to-violet-950/40',
+              glow: 'group-hover:text-violet-600 dark:group-hover:text-violet-300',
               onClick: () => onNavigateTab('ai'),
             },
             {
               title: 'Doubts',
               subtitle: 'Ask faculty live',
-              img: '/assets/ui/action_doubts.png',
-              glow: 'group-hover:text-blue-600 dark:group-hover:text-sky-400',
+              img: iconDoubts,
+              ring: 'ring-sky-200/80 dark:ring-sky-500/30',
+              tint: 'hover:bg-gradient-to-br hover:from-white hover:to-sky-50/80 dark:hover:from-slate-900 dark:hover:to-sky-950/40',
+              glow: 'group-hover:text-blue-600 dark:group-hover:text-sky-300',
               onClick: () => onNavigateTab('doubts'),
             },
             {
               title: 'Tests',
               subtitle: 'Practice quizzes',
-              img: '/assets/ui/action_tests.png',
-              glow: 'group-hover:text-indigo-600 dark:group-hover:text-indigo-400',
+              img: iconTests,
+              ring: 'ring-indigo-200/80 dark:ring-indigo-500/30',
+              tint: 'hover:bg-gradient-to-br hover:from-white hover:to-indigo-50/80 dark:hover:from-slate-900 dark:hover:to-indigo-950/40',
+              glow: 'group-hover:text-indigo-600 dark:group-hover:text-indigo-300',
               onClick: () => onOpenAITutor(undefined, 'quiz'),
             },
             {
               title: 'Notes',
               subtitle: 'Study library',
-              img: '/assets/ui/action_notes.png',
-              glow: 'group-hover:text-amber-600 dark:group-hover:text-amber-400',
+              img: iconNotes,
+              ring: 'ring-amber-200/80 dark:ring-amber-500/30',
+              tint: 'hover:bg-gradient-to-br hover:from-white hover:to-amber-50/70 dark:hover:from-slate-900 dark:hover:to-amber-950/30',
+              glow: 'group-hover:text-amber-600 dark:group-hover:text-amber-300',
               onClick: () => onNavigateTab('learn'),
             },
           ].map((item) => (
@@ -396,13 +416,13 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               key={item.title}
               type="button"
               onClick={item.onClick}
-              className="group glass-panel card-3d-hover rounded-[24px] p-3.5 sm:p-4 flex items-center gap-3.5 text-left cursor-pointer"
+              className={`group glass-panel card-3d-hover rounded-2xl p-3 sm:p-4 flex items-center gap-3 text-left cursor-pointer ${item.tint}`}
             >
-              <div className="w-13 h-13 sm:w-14 sm:h-14 rounded-2xl overflow-hidden bg-[#dce9fb] dark:bg-slate-800 shrink-0 shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_6px_14px_-6px_rgba(78,118,229,0.28)]">
+              <div className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl overflow-hidden shrink-0 ring-1 shadow-sm ${item.ring}`}>
                 <img
                   src={item.img}
                   alt={item.title}
-                  className="w-full h-full object-cover scale-[1.34] translate-y-[7%] group-hover:scale-[1.42] transition-transform duration-300"
+                  className="w-full h-full object-cover"
                 />
               </div>
               <div className="min-w-0 flex-1">
@@ -413,7 +433,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   {item.subtitle}
                 </p>
               </div>
-              <ChevronRight className="w-4 h-4 text-slate-300 dark:text-slate-600 group-hover:text-blue-500 dark:group-hover:text-sky-400 group-hover:translate-x-0.5 transition-all shrink-0 hidden sm:block" />
+              <ChevronRight className="w-4 h-4 text-slate-300 dark:text-slate-600 group-hover:text-blue-500 dark:group-hover:text-sky-400 group-hover:translate-x-0.5 transition-transform shrink-0 hidden sm:block" />
             </button>
           ))}
         </div>
@@ -617,9 +637,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   />
                   <defs>
                     <linearGradient id="edunovaRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                      <stop offset="0%" stopColor="#38bdf8" />
-                      <stop offset="50%" stopColor="#4f7df8" />
-                      <stop offset="100%" stopColor="#8b5cf6" />
+                      <stop offset="0%" stopColor="#06b6d4" />
+                      <stop offset="45%" stopColor="#3b82f6" />
+                      <stop offset="80%" stopColor="#7c3aed" />
+                      <stop offset="100%" stopColor="#c026d3" />
                     </linearGradient>
                   </defs>
                 </svg>

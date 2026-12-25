@@ -23,6 +23,7 @@ export interface TutorRequest {
   imageBase64?: string;
   mimeType?: string;
   language?: 'auto' | 'en' | 'hi' | 'hinglish';
+  history?: Array<{ role: 'user' | 'assistant'; text: string }>;
 }
 
 export interface FlashcardGenerationRequest {
@@ -48,6 +49,7 @@ export interface QuizGenerationRequest {
   subject: string;
   chapter?: string;
   count?: number;
+  notesText?: string;
   type?: 'concept' | 'calculation';
   isCalculation?: boolean;
 }
@@ -163,18 +165,21 @@ export async function transcribeAudio(audioBase64: string, mimeType = 'audio/web
 }
 
 // ============================================================================
-// INSTANT, CHUNKED, ZERO-STUTTER SPEECH PLAYER WITH RELIABLE STOP CONTROL
+// RELIABLE, CHUNKED, ZERO-CUTOFF SPEECH PLAYER (Android/Chrome/Safari safe)
 // ============================================================================
 
 let activeSpeechToken = 0;
 let activeAudioEl: HTMLAudioElement | null = null;
 let activeAbortCtrl: AbortController | null = null;
-let activeKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
+// Keep a strong module-level reference so Chrome never garbage-collects active utterances
+let activeUtteranceRef: SpeechSynthesisUtterance | null = null;
+let activeSpeakTimer: ReturnType<typeof setTimeout> | null = null;
+let voicesCacheReady = false;
 
 function cleanTextForSpeech(raw: string): string {
   return humanizeAIText(raw)
     // Remove decorative emojis that make TTS stutter or read long names
-    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, ' ')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, ' ')
     // Make common math symbols spoken naturally
     .replace(/×/g, ' times ')
     .replace(/÷/g, ' divided by ')
@@ -190,7 +195,7 @@ function cleanTextForSpeech(raw: string): string {
     .trim();
 }
 
-function splitIntoSpeechChunks(text: string, maxLen = 170): string[] {
+function splitIntoSpeechChunks(text: string, maxLen = 140): string[] {
   if (!text) return [];
   const rawParts = text
     .split(/(?<=[.!?।\n])\s+/)
@@ -231,40 +236,90 @@ function splitIntoSpeechChunks(text: string, maxLen = 170): string[] {
   return chunks;
 }
 
-function detectSpeechLang(text: string): 'hi-IN' | 'en-IN' {
+function detectSpeechLang(text: string, langHint?: 'hi-IN' | 'en-IN' | 'auto'): 'hi-IN' | 'en-IN' {
+  if (langHint === 'hi-IN' || langHint === 'en-IN') {
+    // Still honor Devanagari text directly if present
+    if (/[\u0900-\u097F]/.test(text)) return 'hi-IN';
+    return langHint;
+  }
   // If Devanagari characters are present, use Hindi voice
   if (/[\u0900-\u097F]/.test(text)) return 'hi-IN';
-  // If common Hinglish words appear heavily, use hi-IN / en-IN voice smoothly
-  const hinglishHints = /\b(hai|hain|ko|ke|ki|ka|mein|aur|nahi|kya|kaise|kyun|matlab|samjhao|hoti|hota|liye|se|par|toh|bhi)\b/gi;
+  // Only switch to hi-IN for strong Hinglish density (so English answers stay crisp English!)
+  const hinglishHints = /\b(hai|hain|mein|nahi|kya|kaise|kyun|matlab|samjhao|hoti|hota|liye|toh|bhi|apna|aap|yaani)\b/gi;
   const matches = text.match(hinglishHints);
-  if (matches && matches.length >= 2) return 'hi-IN';
+  const wordsCount = Math.max(1, text.split(/\s+/).length);
+  if (matches && matches.length >= 4 && matches.length / wordsCount > 0.08) return 'hi-IN';
   return 'en-IN';
 }
 
-function pickBestVoice(lang: 'hi-IN' | 'en-IN'): SpeechSynthesisVoice | null {
-  if (typeof window === 'undefined' || !window.speechSynthesis) return null;
-  const voices = window.speechSynthesis.getVoices();
-  if (!voices.length) return null;
+function waitForVoices(synth: SpeechSynthesis, maxWaitMs = 300): Promise<SpeechSynthesisVoice[]> {
+  const existing = synth.getVoices();
+  if (existing && existing.length > 0) {
+    voicesCacheReady = true;
+    return Promise.resolve(existing);
+  }
+  if (voicesCacheReady) return Promise.resolve([]);
 
-  const exact = voices.find((v) => v.lang.toLowerCase() === lang.toLowerCase());
-  if (exact) return exact;
-  const prefix = lang.split('-')[0].toLowerCase();
-  const sameLang = voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
-  if (sameLang) return sameLang;
-  const enIndia = voices.find((v) => v.lang.toLowerCase().startsWith('en-in'));
-  if (enIndia) return enIndia;
-  return voices.find((v) => v.lang.toLowerCase().startsWith('en')) || voices[0] || null;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      synth.onvoiceschanged = null;
+      const list = synth.getVoices() || [];
+      if (list.length > 0) voicesCacheReady = true;
+      resolve(list);
+    };
+    const timer = setTimeout(finish, maxWaitMs);
+    const prevHandler = synth.onvoiceschanged;
+    synth.onvoiceschanged = (ev) => {
+      clearTimeout(timer);
+      if (typeof prevHandler === 'function') {
+        try {
+          prevHandler.call(synth, ev);
+        } catch {}
+      }
+      finish();
+    };
+  });
+}
+
+function pickBestVoice(voices: SpeechSynthesisVoice[], lang: 'hi-IN' | 'en-IN'): SpeechSynthesisVoice | null {
+  if (!voices.length) return null;
+  const target = lang.toLowerCase();
+  const prefix = target.split('-')[0];
+
+  // Prefer local/offline voices first on Android/Chrome because remote voices frequently stall/stop
+  const localExact = voices.find((v) => v.localService && v.lang.toLowerCase() === target);
+  if (localExact) return localExact;
+  const anyExact = voices.find((v) => v.lang.toLowerCase() === target);
+  if (anyExact) return anyExact;
+
+  const localPrefix = voices.find((v) => v.localService && v.lang.toLowerCase().startsWith(prefix));
+  if (localPrefix) return localPrefix;
+  const anyPrefix = voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+  if (anyPrefix) return anyPrefix;
+
+  if (lang === 'en-IN') {
+    const localEn = voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('en'));
+    if (localEn) return localEn;
+    const anyEn = voices.find((v) => v.lang.toLowerCase().startsWith('en'));
+    if (anyEn) return anyEn;
+  }
+
+  return null; // Let the browser pick its reliable default voice rather than forcing an incompatible one
 }
 
 export function stopSpeaking(): void {
   activeSpeechToken += 1;
+  if (activeSpeakTimer) {
+    clearTimeout(activeSpeakTimer);
+    activeSpeakTimer = null;
+  }
+  activeUtteranceRef = null;
   if (activeAbortCtrl) {
     activeAbortCtrl.abort();
     activeAbortCtrl = null;
-  }
-  if (activeKeepaliveTimer) {
-    clearInterval(activeKeepaliveTimer);
-    activeKeepaliveTimer = null;
   }
   if (activeAudioEl) {
     try {
@@ -286,14 +341,17 @@ export function stopSpeaking(): void {
 export interface SpeechCallbacks {
   onStart?: () => void;
   onEnd?: () => void;
-  onError?: () => void;
+  onError?: (reason?: string) => void;
+  langHint?: 'hi-IN' | 'en-IN' | 'auto';
 }
 
 /**
- * Starts instant, gap-free, full-length speech readout using chunked Web Speech Synthesis
- * (starts in <150ms, never cuts off mid-sentence on Chrome/Android, stops instantaneously).
+ * Starts instant, reliable, full-length speech readout using chunked Web Speech Synthesis.
+ * Fixes Chrome GC cutoff, Android pause/resume kill bug, and remote-voice instant-stop failures.
  */
 export function speakText(rawText: string, callbacks: SpeechCallbacks = {}): { stop: () => void } {
+  const synth = typeof window !== 'undefined' ? window.speechSynthesis : null;
+  const wasBusy = Boolean(synth && (synth.speaking || synth.pending));
   stopSpeaking();
   const myToken = activeSpeechToken;
 
@@ -303,92 +361,116 @@ export function speakText(rawText: string, callbacks: SpeechCallbacks = {}): { s
     return { stop: stopSpeaking };
   }
 
-  if (typeof window === 'undefined' || !window.speechSynthesis) {
-    callbacks.onError?.();
+  if (!synth || typeof SpeechSynthesisUtterance === 'undefined') {
+    callbacks.onError?.('Speech playback is not supported in this browser.');
     return { stop: stopSpeaking };
   }
 
-  const synth = window.speechSynthesis;
-  const chunks = splitIntoSpeechChunks(cleaned, 165);
-  const lang = detectSpeechLang(cleaned);
-  const voice = pickBestVoice(lang);
+  const chunks = splitIntoSpeechChunks(cleaned, 140);
+  const lang = detectSpeechLang(cleaned, callbacks.langHint);
   let idx = 0;
   let started = false;
+  let triedDefaultVoiceFallback = false;
 
-  // Keep Chrome/Android speech engine awake on long answers
-  activeKeepaliveTimer = setInterval(() => {
-    if (myToken !== activeSpeechToken) {
-      if (activeKeepaliveTimer) clearInterval(activeKeepaliveTimer);
-      return;
-    }
-    try {
-      if (synth.speaking && !synth.paused) {
-        synth.pause();
-        synth.resume();
-      }
-    } catch {}
-  }, 10000);
-
-  const finish = (errored = false) => {
+  const finish = (errored = false, reason?: string) => {
     if (myToken !== activeSpeechToken) return;
-    if (activeKeepaliveTimer) {
-      clearInterval(activeKeepaliveTimer);
-      activeKeepaliveTimer = null;
+    if (activeSpeakTimer) {
+      clearTimeout(activeSpeakTimer);
+      activeSpeakTimer = null;
     }
-    if (errored) callbacks.onError?.();
+    activeUtteranceRef = null;
+    if (errored) callbacks.onError?.(reason);
     else callbacks.onEnd?.();
   };
 
-  const speakNext = () => {
+  const startPlayback = async () => {
     if (myToken !== activeSpeechToken) return;
-    if (idx >= chunks.length) {
-      finish(false);
-      return;
-    }
-
-    const utterance = new SpeechSynthesisUtterance(chunks[idx]);
-    utterance.lang = voice?.lang || lang;
-    if (voice) utterance.voice = voice;
-    utterance.rate = lang === 'hi-IN' ? 0.98 : 1.02;
-    utterance.pitch = 1.0;
-
-    utterance.onstart = () => {
-      if (myToken !== activeSpeechToken) return;
-      if (!started) {
-        started = true;
-        callbacks.onStart?.();
-      }
-    };
-
-    utterance.onend = () => {
-      if (myToken !== activeSpeechToken) return;
-      idx += 1;
-      // Tiny gap prevents Chrome from swallowing the start of the next chunk
-      setTimeout(speakNext, 40);
-    };
-
-    utterance.onerror = (ev) => {
-      if (myToken !== activeSpeechToken) return;
-      // Ignore intentional cancel/interrupted errors
-      if (ev.error === 'canceled' || ev.error === 'interrupted') return;
-      // Skip a bad chunk rather than dying silently mid-answer
-      idx += 1;
-      if (idx < chunks.length) {
-        setTimeout(speakNext, 60);
-      } else {
-        finish(true);
-      }
-    };
+    const voices = await waitForVoices(synth, 300);
+    if (myToken !== activeSpeechToken) return;
+    const preferredVoice = pickBestVoice(voices, lang);
 
     try {
-      synth.speak(utterance);
-    } catch {
-      finish(true);
-    }
+      if (synth.paused) synth.resume();
+    } catch {}
+
+    const speakChunk = (useVoice: SpeechSynthesisVoice | null) => {
+      if (myToken !== activeSpeechToken) return;
+      if (idx >= chunks.length) {
+        finish(false);
+        return;
+      }
+
+      const chunkText = chunks[idx];
+      const utterance = new SpeechSynthesisUtterance(chunkText);
+      activeUtteranceRef = utterance;
+      utterance.lang = useVoice?.lang || lang;
+      if (useVoice) utterance.voice = useVoice;
+      utterance.rate = lang === 'hi-IN' ? 0.96 : 1.0;
+      utterance.pitch = 1.0;
+      utterance.volume = 1.0;
+
+      let chunkStartedAt = 0;
+      let chunkSettled = false;
+
+      utterance.onstart = () => {
+        if (myToken !== activeSpeechToken || chunkSettled) return;
+        chunkStartedAt = Date.now();
+        if (!started) {
+          started = true;
+          callbacks.onStart?.();
+        }
+      };
+
+      utterance.onend = () => {
+        if (myToken !== activeSpeechToken || chunkSettled) return;
+        chunkSettled = true;
+        // Guard against voices that fire onend instantaneously (<80ms) without speaking
+        if (!chunkStartedAt && !triedDefaultVoiceFallback && useVoice !== null && chunkText.length > 8) {
+          triedDefaultVoiceFallback = true;
+          activeSpeakTimer = setTimeout(() => speakChunk(null), 60);
+          return;
+        }
+        idx += 1;
+        activeSpeakTimer = setTimeout(() => speakChunk(useVoice), 60);
+      };
+
+      utterance.onerror = (ev) => {
+        if (myToken !== activeSpeechToken || chunkSettled) return;
+        chunkSettled = true;
+        if (ev.error === 'canceled' || ev.error === 'interrupted') return;
+        // If custom voice failed, immediately retry the same chunk with browser default voice
+        if (!triedDefaultVoiceFallback && useVoice !== null) {
+          triedDefaultVoiceFallback = true;
+          activeSpeakTimer = setTimeout(() => speakChunk(null), 80);
+          return;
+        }
+        idx += 1;
+        if (idx < chunks.length) {
+          activeSpeakTimer = setTimeout(() => speakChunk(null), 80);
+        } else {
+          finish(true, 'Unable to play voice on this device. Check system TTS / media volume.');
+        }
+      };
+
+      try {
+        synth.speak(utterance);
+      } catch {
+        if (!triedDefaultVoiceFallback && useVoice !== null) {
+          triedDefaultVoiceFallback = true;
+          activeSpeakTimer = setTimeout(() => speakChunk(null), 80);
+        } else {
+          finish(true, 'Unable to play voice on this device.');
+        }
+      }
+    };
+
+    speakChunk(preferredVoice);
   };
 
-  // Start immediately (tiny tick after cancel() prevents silent first word on Chrome)
-  setTimeout(speakNext, 25);
+  // Delay slightly longer only if we just cancelled active speech (prevents Android instant-abort race)
+  activeSpeakTimer = setTimeout(() => {
+    void startPlayback();
+  }, wasBusy ? 140 : 20);
 
   return {
     stop: () => {

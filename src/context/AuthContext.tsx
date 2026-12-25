@@ -1,7 +1,17 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { User, onAuthStateChanged } from 'firebase/auth';
-import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
-import { auth, db, loginWithGoogle, logoutUser, handleFirestoreError, OperationType } from '../lib/firebase';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
+import {
+  auth,
+  db,
+  ensureAuthPersistence,
+  isInIframe,
+  loginWithGoogle,
+  loginWithGoogleRedirect,
+  checkGoogleRedirectResult,
+  formatGoogleAuthError,
+  logoutUser,
+} from '../lib/firebase';
 import { UserProfile, UserRole, TeacherAssignment } from '../types';
 
 export type TeacherPermissionStatus = 'active' | 'unassigned' | 'suspended' | 'revoked' | 'expired';
@@ -14,6 +24,8 @@ interface AuthContextType {
   isAuthenticated: boolean;
   needsOnboarding: boolean;
   authError: string | null;
+  authErrorCode: string | null;
+  canUseRedirectFallback: boolean;
   sessionToken: string | null;
   teacherAssignments: TeacherAssignment[];
   activeAssignment: TeacherAssignment | null;
@@ -21,7 +33,8 @@ interface AuthContextType {
   hasSelectedClass: boolean;
   openClassPicker: () => void;
   clearAuthError: () => void;
-  signInWithGoogle: () => Promise<{ success: boolean; needsOnboarding?: boolean; error?: string }>;
+  signInWithGoogle: () => Promise<{ success: boolean; needsOnboarding?: boolean; error?: string; code?: string }>;
+  signInWithGoogleRedirect: () => Promise<{ success: boolean; error?: string; code?: string }>;
   completeStudentOnboarding: (data: {
     displayName: string;
     grade: string;
@@ -143,6 +156,24 @@ async function fetchWithRetry(
   throw lastError;
 }
 
+function withTimeout<T>(promise: Promise<T>, ms = 4500, label = 'operation'): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+    promise.then(
+      (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
@@ -150,19 +181,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [loading, setLoading] = useState(true);
   const [needsOnboarding, setNeedsOnboarding] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authErrorCode, setAuthErrorCode] = useState<string | null>(null);
   const [sessionToken, setSessionToken] = useState<string | null>(() => safeStorageGet(SESSION_TOKEN_KEY));
   const [teacherAssignments, setTeacherAssignments] = useState<TeacherAssignment[]>([]);
   const [activeAssignment, setActiveAssignment] = useState<TeacherAssignment | null>(null);
   const [permissionStatus, setPermissionStatus] = useState<TeacherPermissionStatus>('unassigned');
   const [hasSelectedClass, setHasSelectedClass] = useState<boolean>(() => safeSessionGet(SESSION_CLASS_PICKED_KEY) === '1');
   const roleLoginInProgressRef = useRef(false);
+  const googleLoginInProgressRef = useRef(false);
+  const canUseRedirectFallback = !isInIframe();
 
   const openClassPicker = () => {
     setHasSelectedClass(false);
     safeSessionRemove(SESSION_CLASS_PICKED_KEY);
   };
 
-  const clearAuthError = () => setAuthError(null);
+  const clearAuthError = () => {
+    setAuthError(null);
+    setAuthErrorCode(null);
+  };
 
   const applyAssignmentSnapshot = (
     assignmentsList: TeacherAssignment[] | undefined,
@@ -245,33 +282,62 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         initialResolved = true;
         setLoading(false);
       }
-    }, 5000);
+    }, 6500);
+
+    // Check if returning from a Google redirect sign-in flow
+    let persistenceSettled = false;
+    ensureAuthPersistence()
+      .then(() => {
+        if (!isInIframe()) {
+          return checkGoogleRedirectResult();
+        }
+        return null;
+      })
+      .finally(() => {
+        persistenceSettled = true;
+      });
 
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (!initialResolved) {
         setLoading(true);
       }
 
+      if (!firebaseUser && !persistenceSettled) {
+        // Wait briefly for persisted IndexedDB/localStorage auth session to hydrate after refresh
+        await ensureAuthPersistence();
+        if (auth.currentUser) {
+          firebaseUser = auth.currentUser;
+        }
+      }
+
       if (firebaseUser) {
         if (!isMounted) return;
+        // Avoid racing while Google login is actively resolving profile/onboarding
+        if (googleLoginInProgressRef.current) {
+          initialResolved = true;
+          return;
+        }
         setCurrentUser(firebaseUser);
 
         // First check local cache for instantaneous restoration without flicker
-        const cachedRaw = localStorage.getItem(`edunova_cached_profile_${firebaseUser.uid}`);
+        const cachedRaw = safeStorageGet(`edunova_cached_profile_${firebaseUser.uid}`);
+        let cachedProfile: UserProfile | null = null;
         if (cachedRaw) {
           try {
-            const cached = JSON.parse(cachedRaw) as UserProfile;
-            setUserProfile(cached);
+            cachedProfile = JSON.parse(cachedRaw) as UserProfile;
+            setUserProfile(cachedProfile);
             setRole('student');
-            setNeedsOnboarding(!cached.onboarded);
+            setNeedsOnboarding(!cachedProfile.onboarded);
           } catch {
-            // ignore cache parse error
+            cachedProfile = null;
           }
         }
 
         try {
           const userRef = doc(db, 'users', firebaseUser.uid);
-          const snap = await getDoc(userRef);
+          const snap = await withTimeout(getDoc(userRef), 4500, 'Firestore profile lookup');
+
+          if (!isMounted || googleLoginInProgressRef.current) return;
 
           if (snap.exists()) {
             const data = snap.data() as UserProfile;
@@ -279,7 +345,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               setUserProfile(data);
               setRole('student');
               setNeedsOnboarding(false);
-              localStorage.setItem(`edunova_cached_profile_${firebaseUser.uid}`, JSON.stringify(data));
+              safeStorageSet(`edunova_cached_profile_${firebaseUser.uid}`, JSON.stringify(data));
             } else {
               // Exists in Firestore but incomplete onboarding
               const partial: UserProfile = {
@@ -295,6 +361,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               setRole('student');
               setNeedsOnboarding(true);
             }
+          } else if (cachedProfile?.onboarded) {
+            setUserProfile(cachedProfile);
+            setRole('student');
+            setNeedsOnboarding(false);
           } else {
             // New student user - profile does not exist yet in Firestore
             const initial: UserProfile = {
@@ -312,7 +382,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
         } catch (err: any) {
           console.warn('Failed to load student profile from Firestore, using fallback:', err);
-          if (!cachedRaw) {
+          if (!cachedProfile) {
             setUserProfile({
               id: firebaseUser.uid,
               email: firebaseUser.email || '',
@@ -435,28 +505,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [role, sessionToken]);
 
-  // Google Student Authentication
-  const handleGoogleSignIn = async (): Promise<{
+  // Student Google Sign-In (Popup with optional Redirect fallback on top-level windows)
+  const signInWithGoogle = async (): Promise<{
     success: boolean;
     needsOnboarding?: boolean;
     error?: string;
+    code?: string;
   }> => {
+    if (googleLoginInProgressRef.current) {
+      return { success: false, error: 'Google Sign-In is already in progress.' };
+    }
+    googleLoginInProgressRef.current = true;
     try {
       setAuthError(null);
+      setAuthErrorCode(null);
 
       const user = await loginWithGoogle();
-      if (!user) {
-        return { success: false, error: 'Google sign-in was not completed.' };
-      }
 
-      // Clear any previous teacher/admin session tokens only after Google auth succeeds
-      localStorage.removeItem(SESSION_TOKEN_KEY);
-      localStorage.removeItem(SESSION_ROLE_KEY);
-
+      safeStorageRemove(SESSION_TOKEN_KEY);
+      safeStorageRemove(SESSION_ROLE_KEY);
+      setSessionToken(null);
       setCurrentUser(user);
 
-      // Check Firestore doc using user.uid (never duplicate), resilient to offline/permission errors
-      const cachedRaw = localStorage.getItem(`edunova_cached_profile_${user.uid}`);
+      const cachedRaw = safeStorageGet(`edunova_cached_profile_${user.uid}`);
       let cachedProfile: UserProfile | null = null;
       if (cachedRaw) {
         try {
@@ -468,14 +539,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       try {
         const userRef = doc(db, 'users', user.uid);
-        const snap = await getDoc(userRef);
-
+        const snap = await withTimeout(getDoc(userRef), 4500, 'Firestore profile lookup');
         if (snap.exists() && (snap.data() as UserProfile).onboarded) {
           const existingProfile = snap.data() as UserProfile;
-          localStorage.setItem(`edunova_cached_profile_${user.uid}`, JSON.stringify(existingProfile));
+          safeStorageSet(`edunova_cached_profile_${user.uid}`, JSON.stringify(existingProfile));
           setUserProfile(existingProfile);
           setRole('student');
           setNeedsOnboarding(false);
+          setLoading(false);
           return { success: true, needsOnboarding: false };
         }
       } catch (firestoreErr) {
@@ -484,15 +555,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setUserProfile(cachedProfile);
           setRole('student');
           setNeedsOnboarding(false);
+          setLoading(false);
           return { success: true, needsOnboarding: false };
         }
       }
 
-      // Needs onboarding (or fallback if new user / offline)
       const initialProfile: UserProfile = {
         id: user.uid,
         email: user.email || '',
-        displayName: user.displayName || cachedProfile?.displayName || 'Student',
+        displayName: user.displayName || cachedProfile?.displayName || '',
         ...(user.photoURL || cachedProfile?.photoURL
           ? { photoURL: user.photoURL || cachedProfile?.photoURL }
           : {}),
@@ -503,32 +574,35 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUserProfile(initialProfile);
       setRole('student');
       setNeedsOnboarding(true);
+      setLoading(false);
       return { success: true, needsOnboarding: true };
     } catch (err: any) {
-      const code = err?.code as string | undefined;
+      const formatted = formatGoogleAuthError(err);
+      console.warn('Google Sign-In error:', formatted.code, err);
+      setAuthError(formatted.message);
+      setAuthErrorCode(formatted.code);
+      return { success: false, error: formatted.message, code: formatted.code };
+    } finally {
+      googleLoginInProgressRef.current = false;
+    }
+  };
 
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        const msg = 'Google sign-in was cancelled. Tap "Continue with Google" whenever you are ready.';
-        setAuthError(msg);
-        return { success: false, error: msg };
-      }
-
-      console.error('Google sign-in error:', err);
-      let errMsg = 'Authentication failed. Please try again.';
-
-      if (code === 'auth/popup-blocked') {
-        errMsg = 'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.';
-      } else if (code === 'auth/unauthorized-domain') {
-        const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
-        errMsg = `Domain "${host}" is not authorized in Firebase Authentication. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains, then try again.`;
-      } else if (code === 'auth/network-request-failed') {
-        errMsg = 'Network error while connecting to Google. Please check your connection and try again.';
-      } else if (err?.message) {
-        errMsg = err.message;
-      }
-
-      setAuthError(errMsg);
-      return { success: false, error: errMsg };
+  const signInWithGoogleRedirect = async (): Promise<{ success: boolean; error?: string; code?: string }> => {
+    if (!canUseRedirectFallback) {
+      const msg = 'Redirect sign-in is only supported outside embedded preview frames. Please open EduNova directly in a browser tab.';
+      setAuthError(msg);
+      return { success: false, error: msg };
+    }
+    try {
+      setAuthError(null);
+      setAuthErrorCode(null);
+      await loginWithGoogleRedirect();
+      return { success: true };
+    } catch (err: any) {
+      const formatted = formatGoogleAuthError(err);
+      setAuthError(formatted.message);
+      setAuthErrorCode(formatted.code);
+      return { success: false, error: formatted.message, code: formatted.code };
     }
   };
 
@@ -540,11 +614,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     photoURL?: string;
   }): Promise<{ success: boolean; error?: string }> => {
     if (!currentUser) {
-      return { success: false, error: 'No active Google account found. Please sign in.' };
+      return { success: false, error: 'No active signed-in account found. Please sign in.' };
     }
 
     try {
-      setLoading(true);
       const resolvedPhoto = data.photoURL || currentUser.photoURL || '';
       const studentProfile: UserProfile = {
         id: currentUser.uid,
@@ -559,11 +632,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
 
       // Cache locally first so reloads never trap the student in onboarding
-      localStorage.setItem(`edunova_cached_profile_${currentUser.uid}`, JSON.stringify(studentProfile));
+      safeStorageSet(`edunova_cached_profile_${currentUser.uid}`, JSON.stringify(studentProfile));
 
-      // Persist to Firestore (no undefined fields)
-      const userRef = doc(db, 'users', currentUser.uid);
-      await setDoc(userRef, studentProfile, { merge: true });
+      // Persist to Firestore with timeout so network hiccups never freeze onboarding
+      try {
+        const userRef = doc(db, 'users', currentUser.uid);
+        await withTimeout(setDoc(userRef, studentProfile, { merge: true }), 6000, 'Save student profile');
+      } catch (firestoreErr: any) {
+        console.warn('Firestore onboarding save notice (cached locally):', firestoreErr?.message || firestoreErr);
+      }
 
       setUserProfile(studentProfile);
       setRole('student');
@@ -575,8 +652,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const message = err?.message || 'Failed to save student profile. Please try again.';
       setAuthError(message);
       return { success: false, error: message };
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -608,10 +683,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (!okJson || !data) {
         let errMsg = 'Authentication server returned an unexpected response. Please try again.';
-        if (res.status === 404 || res.status === 405) {
-          errMsg = 'Backend API (/api) is not running on this host. Deploy the Node backend (server.ts) or use the hosted app URL to log in as Admin.';
+        if (res.status === 404 || res.status === 405 || res.status === 302) {
+          errMsg =
+            'Admin code login needs the published full-stack app URL (preview links do not run the passcode server). Please sign in with Google or open the published app URL.';
         } else if (res.status === 502 || res.status === 503 || res.status === 504) {
           errMsg = 'Authentication server is restarting. Please wait a moment and try again.';
+        } else {
+          errMsg =
+            'Could not reach the passcode verification server on this link. Please use Google Sign-In or open the published app URL.';
         }
         console.error('Role code verification non-JSON response:', res.status);
         setAuthError(errMsg);
@@ -777,9 +856,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const { okJson, data } = await safeReadJson(res);
       if (!okJson || !data) {
         const msg =
-          res.status === 404 || res.status === 405
-            ? 'Backend API (/api) is not running on this host. Deploy the Node backend (server.ts) or use the hosted app URL to log in as Teacher.'
-            : 'Verification server returned an unexpected response. Please try again.';
+          res.status === 404 || res.status === 405 || res.status === 302
+            ? 'Teacher code login needs the published full-stack app URL (preview links do not run the passcode server). Use Google Sign-In or open the published app URL.'
+            : 'Could not reach the teacher verification server on this link. Please use Google Sign-In or try again on the published URL.';
         setAuthError(msg);
         return { success: false, error: msg };
       }
@@ -859,7 +938,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setLoading(true);
 
       // Invalidate server session if token exists
-      const token = localStorage.getItem(SESSION_TOKEN_KEY);
+      const token = safeStorageGet(SESSION_TOKEN_KEY);
       if (token) {
         try {
           await fetch('/api/auth/logout', {
@@ -880,11 +959,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await logoutUser();
       }
 
-      // Clear storage
-      localStorage.removeItem(SESSION_TOKEN_KEY);
-      localStorage.removeItem(SESSION_ROLE_KEY);
-      localStorage.removeItem('studyflow_persona');
-      localStorage.removeItem('studyflow_auth_entered');
+      // Clear storage safely
+      safeStorageRemove(SESSION_TOKEN_KEY);
+      safeStorageRemove(SESSION_ROLE_KEY);
+      safeStorageRemove('studyflow_persona');
+      safeStorageRemove('studyflow_auth_entered');
       safeSessionRemove(SESSION_CLASS_PICKED_KEY);
 
       // Reset state
@@ -894,6 +973,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setRole(null);
       setNeedsOnboarding(false);
       setAuthError(null);
+      setAuthErrorCode(null);
       setTeacherAssignments([]);
       setActiveAssignment(null);
       setPermissionStatus('unassigned');
@@ -913,6 +993,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isAuthenticated: (!!currentUser && !!role) || (!!userProfile && (role === 'teacher' || role === 'admin')),
         needsOnboarding,
         authError,
+        authErrorCode,
+        canUseRedirectFallback,
         sessionToken,
         teacherAssignments,
         activeAssignment,
@@ -920,7 +1002,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         hasSelectedClass,
         openClassPicker,
         clearAuthError,
-        signInWithGoogle: handleGoogleSignIn,
+        signInWithGoogle,
+        signInWithGoogleRedirect,
         completeStudentOnboarding,
         loginWithRoleCode,
         setupAdminPassword,

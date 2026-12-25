@@ -1,11 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import {
   X,
-  Play,
   Download,
   CheckCircle2,
-  Clock,
-  Calendar,
   Users,
   BarChart2,
   HelpCircle,
@@ -14,7 +11,6 @@ import {
   FileText,
   AlertCircle,
   Video,
-  Send,
   Loader2,
   Sparkles,
   Upload,
@@ -158,20 +154,94 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
     try {
       setPublishing(true);
       setHubError(null);
+      const publishedAt = new Date().toISOString();
       await setDoc(
         doc(db, 'liveClasses', liveClass.id),
         {
           recordingStatus: 'PUBLISHED',
           status: 'AVAILABLE',
-          publishedAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
+          publishedAt,
+          updatedAt: publishedAt,
         },
         { merge: true }
       );
+      const token = localStorage.getItem('edunova_session_token') || '';
+      fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/recording`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-edunova-role': role || 'teacher',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          recordingStatus: 'PUBLISHED',
+          recordingUrl: currentClass.recordingUrl,
+          recordingDurationSeconds: currentClass.recordingDurationSeconds,
+          status: 'AVAILABLE',
+          publishedAt,
+        }),
+      }).catch(() => {});
+      setUploadSuccess('Recording published! Students can now watch the replay.');
+      setTimeout(() => setUploadSuccess(null), 5000);
     } catch (err: any) {
       setHubError('Failed to publish recording: ' + (err?.message || 'Unknown error'));
     } finally {
       setPublishing(false);
+    }
+  };
+
+  // Manual recording upload fallback (e.g. if browser recording was interrupted)
+  const handleUploadRecordingFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !isTeacher) return;
+    setUploadingFile(true);
+    setHubError(null);
+    setUploadSuccess(null);
+    try {
+      const token = localStorage.getItem('edunova_session_token') || '';
+      const res = await fetch('/api/upload/media-binary?folder=live_recordings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': file.type || 'video/webm',
+          'x-edunova-role': role || 'teacher',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: file,
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData?.error || `Upload failed (${res.status})`);
+      }
+      const data = await res.json();
+      if (!data?.url) throw new Error('Server did not return a video URL.');
+      const nowIso = new Date().toISOString();
+      await setDoc(
+        doc(db, 'liveClasses', liveClass.id),
+        {
+          recordingStatus: 'READY',
+          recordingUrl: data.url,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+      fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/recording`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-edunova-role': role || 'teacher',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          recordingStatus: 'READY',
+          recordingUrl: data.url,
+        }),
+      }).catch(() => {});
+      setUploadSuccess('Recording uploaded and ready to preview & publish!');
+    } catch (err: any) {
+      setHubError(err?.message || 'Could not upload recording file.');
+    } finally {
+      setUploadingFile(false);
     }
   };
 
@@ -461,6 +531,62 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
             </div>
           ) : null}
 
+          {uploadSuccess && activeTab !== 'resources' ? (
+            <div className="mb-4 p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{uploadSuccess}</span>
+            </div>
+          ) : null}
+
+          {/* Prominent Publish Recording CTA immediately after a live class ends */}
+          {isTeacher &&
+            currentClass.recordingStatus !== 'PUBLISHED' &&
+            (currentClass.recordingUrl ||
+              currentClass.recordingStatus === 'READY' ||
+              currentClass.recordingStatus === 'PROCESSING') && (
+              <div className="mb-4 p-4 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center shrink-0">
+                    {currentClass.recordingStatus === 'PROCESSING' && !currentClass.recordingUrl ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                    ) : (
+                      <Video className="w-5 h-5" />
+                    )}
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-extrabold">
+                      {currentClass.recordingUrl || currentClass.recordingStatus === 'READY'
+                        ? 'Class Recording Ready to Publish!'
+                        : 'Finalizing Auto-Recording...'}
+                    </h4>
+                    <p className="text-xs text-white/85">
+                      {currentClass.recordingUrl || currentClass.recordingStatus === 'READY'
+                        ? 'Publish now so students can watch this replay and revise anytime.'
+                        : 'Your recording stopped automatically when the class ended. Publish unlocks in a moment.'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handlePublishRecording}
+                  disabled={publishing || (!currentClass.recordingUrl && currentClass.recordingStatus !== 'READY')}
+                  className="px-4 py-2.5 rounded-xl bg-white text-blue-700 hover:bg-sky-50 disabled:opacity-60 font-bold text-xs flex items-center justify-center gap-2 shrink-0 cursor-pointer shadow-md"
+                >
+                  {publishing ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Publishing...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span>Publish Recording</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
           {/* TAB: AI LECTURE NOTES */}
           {activeTab === 'notes' && (
             <div className="space-y-4">
@@ -728,38 +854,56 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
                     <Video className="w-7 h-7" />
                   </div>
                   <h4 className="font-bold text-slate-800 dark:text-slate-200 text-base">
-                    Recording In Processing
+                    {currentClass.recordingStatus === 'FAILED'
+                      ? 'Recording Upload Needs Retry'
+                      : 'Recording In Processing'}
                   </h4>
                   <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
                     {currentClass.recordingPreference === 'no_record'
                       ? 'This session was scheduled as a live-only lecture without automated recording.'
-                      : 'The video stream is currently finalizing and will be published once encoding is complete.'}
+                      : currentClass.recordingStatus === 'FAILED'
+                      ? 'Automatic recording could not finish uploading. You can upload a video recording manually below.'
+                      : 'The video stream is finalizing. If it takes too long, you can also upload a recorded video file directly.'}
                   </p>
                   {isTeacher && (
-                    <button
-                      type="button"
-                      onClick={() => fileUploadInputRef.current?.click()}
-                      disabled={uploadingFile}
-                      className="mt-2 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      {uploadingFile ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImagePlus className="w-3.5 h-3.5" />}
-                      <span>{uploadingFile ? 'Uploading...' : 'Attach Notes / Images'}</span>
-                    </button>
+                    <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+                      <label className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{uploadingFile ? 'Uploading...' : 'Upload Recording Video'}</span>
+                        <input
+                          type="file"
+                          accept="video/*"
+                          className="hidden"
+                          disabled={uploadingFile}
+                          onChange={handleUploadRecordingFile}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => fileUploadInputRef.current?.click()}
+                        disabled={uploadingFile}
+                        className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {uploadingFile ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ImagePlus className="w-3.5 h-3.5" />}
+                        <span>Attach Notes / Images</span>
+                      </button>
+                    </div>
                   )}
                 </div>
               )}
 
-              {/* Hidden shared file input for teachers */}
-              {isTeacher && (
-                <input
-                  ref={fileUploadInputRef}
-                  type="file"
-                  accept="image/*,.pdf,.doc,.docx,.ppt,.pptx,.txt,.csv"
-                  className="hidden"
-                  onChange={handleUploadAttachment}
-                />
-              )}
             </div>
+          )}
+
+          {/* Single shared hidden file input for teachers */}
+          {isTeacher && (
+            <input
+              ref={fileUploadInputRef}
+              type="file"
+              accept="image/*,.pdf,.doc,.docx,.ppt,.pptx,.txt,.csv"
+              className="hidden"
+              onChange={handleUploadAttachment}
+            />
           )}
 
           {/* TAB 2: RESOURCES & IMAGES */}
@@ -818,13 +962,6 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
                       </button>
                     </form>
                   )}
-                  <input
-                    ref={fileUploadInputRef}
-                    type="file"
-                    accept="image/*,.pdf,.doc,.docx,.ppt,.pptx,.txt,.csv"
-                    className="hidden"
-                    onChange={handleUploadAttachment}
-                  />
                 </div>
               )}
 
