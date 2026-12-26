@@ -307,6 +307,7 @@ export interface RegisterTeacherAssignmentDeps {
   activeSessions: Map<string, ServerSessionRef>;
   serverLiveClasses: LiveClass[];
   sessionTtlMs: number;
+  onLiveClassesMutated?: () => void;
 }
 
 export interface TeacherAssignmentService {
@@ -325,7 +326,7 @@ export interface TeacherAssignmentService {
 }
 
 export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentDeps): TeacherAssignmentService {
-  const { app, dataDir, activeSessions, serverLiveClasses, sessionTtlMs } = deps;
+  const { app, dataDir, activeSessions, serverLiveClasses, sessionTtlMs, onLiveClassesMutated } = deps;
 
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -2052,6 +2053,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
     });
 
     saveStore();
+    onLiveClassesMutated?.();
     return res.json({ success: true, liveClass: cls });
   });
 

@@ -66,6 +66,8 @@ interface AuthContextType {
   ) => Promise<{ success: boolean; error?: string; message?: string; assignment?: TeacherAssignment; codeStatus?: string }>;
   selectAssignment: (assignmentId: string) => Promise<{ success: boolean; error?: string }>;
   refreshAssignments: () => Promise<void>;
+  createAppHandoffCode: () => Promise<{ success: boolean; code?: string; expiresInSeconds?: number; error?: string }>;
+  redeemAppHandoffCode: (code: string) => Promise<{ success: boolean; error?: string }>;
   signOut: () => Promise<void>;
 }
 
@@ -1137,6 +1139,92 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const createAppHandoffCode = async (): Promise<{
+    success: boolean;
+    code?: string;
+    expiresInSeconds?: number;
+    error?: string;
+  }> => {
+    try {
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const tok = sessionToken || safeStorageGet(SESSION_TOKEN_KEY);
+      if (tok) headers.Authorization = `Bearer ${tok}`;
+      const res = await fetch('/api/auth/app-handoff', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          idToken: idToken || undefined,
+          displayName: userProfile?.displayName || auth.currentUser?.displayName || undefined,
+          photoURL: userProfile?.photoURL || auth.currentUser?.photoURL || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.code) {
+        return { success: false, error: data?.error || 'Could not generate app sync code.' };
+      }
+      return { success: true, code: data.code, expiresInSeconds: data.expiresInSeconds };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Could not reach server.' };
+    }
+  };
+
+  const redeemAppHandoffCode = async (code: string): Promise<{ success: boolean; error?: string }> => {
+    const clean = String(code || '').replace(/\D/g, '').slice(0, 6);
+    if (clean.length !== 6) {
+      return { success: false, error: 'Please enter the 6-digit app sync code.' };
+    }
+    try {
+      const res = await fetch('/api/auth/app-handoff/redeem', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: clean }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.token || !data?.user) {
+        return { success: false, error: data?.error || 'Sync code invalid or expired.' };
+      }
+      safeStorageSet(SESSION_TOKEN_KEY, data.token);
+      safeStorageSet(SESSION_ROLE_KEY, data.user.role || 'student');
+      setSessionToken(data.token);
+      const syncedProfile: UserProfile = {
+        id: data.user.uid,
+        email: data.user.email || '',
+        displayName: data.user.displayName || 'Student',
+        ...(data.user.photoURL ? { photoURL: data.user.photoURL } : {}),
+        role: data.user.role || 'student',
+        onboarded: true,
+        createdAt: new Date().toISOString(),
+      };
+      setUserProfile(syncedProfile);
+      setRole(syncedProfile.role);
+      setNeedsOnboarding(false);
+      setAuthError(null);
+      setAuthErrorCode(null);
+      setLoading(false);
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to redeem app sync code.' };
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const code = params.get('app_handoff');
+      if (code && /^\d{6}$/.test(code.trim())) {
+        params.delete('app_handoff');
+        const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+        void redeemAppHandoffCode(code.trim());
+      }
+    } catch {
+      // ignore URL parsing errors
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   return (
     <AuthContext.Provider
       value={{
@@ -1144,7 +1232,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         userProfile,
         loading,
         role,
-        isAuthenticated: (!!currentUser && !!role) || (!!userProfile && (role === 'teacher' || role === 'admin')),
+        isAuthenticated: (!!currentUser && !!role) || (!!userProfile && !!role && !!sessionToken),
         needsOnboarding,
         authError,
         authErrorCode,
@@ -1167,6 +1255,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         verifyAssignmentCode,
         selectAssignment,
         refreshAssignments,
+        createAppHandoffCode,
+        redeemAppHandoffCode,
         signOut: handleSignOut,
       }}
     >

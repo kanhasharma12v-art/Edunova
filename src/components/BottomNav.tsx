@@ -1,5 +1,5 @@
 import React from 'react';
-import { Home, BookOpen, HelpCircle, Sparkles, User, Radio } from 'lucide-react';
+import { Home, BookOpen, HelpCircle, Sparkles, User, Radio, MessageSquare } from 'lucide-react';
 import { TabType } from '../types';
 
 export type { TabType };
@@ -22,6 +22,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
     { id: 'live', label: 'Live', icon: Radio, badge: liveClassesCount, isLive: liveClassesCount > 0 },
     { id: 'learn', label: 'Learn', icon: BookOpen },
     { id: 'doubts', label: 'Doubts', icon: HelpCircle, badge: pendingDoubtsCount },
+    { id: 'community', label: 'Groups', icon: MessageSquare },
     { id: 'ai', label: 'AI Tutor', icon: Sparkles },
     { id: 'profile', label: 'Profile', icon: User },
   ];
@@ -32,7 +33,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
         aria-label="Primary navigation"
         className="pointer-events-auto glass-dock w-full max-w-2xl rounded-2xl px-1.5 sm:px-2.5 py-1 transition-all"
       >
-        <div className="grid grid-cols-6 gap-0.5 sm:gap-1">
+        <div className="grid grid-cols-7 gap-0.5 sm:gap-1">
           {tabs.map((tab) => {
             const Icon = tab.icon;
             const isActive = currentTab === tab.id;

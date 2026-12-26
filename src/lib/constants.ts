@@ -65,10 +65,11 @@ export function normalizeClassLevel(value?: string | null): string {
 export function matchesStudentClass(
   classLevels: string[] | undefined | null,
   studentClass: string | undefined | null,
-  options?: { allowUnscoped?: boolean }
+  options?: { allowUnscoped?: boolean; requireTargetClass?: boolean }
 ): boolean {
   const target = normalizeClassLevel(studentClass);
-  if (!target || target === 'all') return true;
+  if (!target) return !options?.requireTargetClass;
+  if (target === 'all') return true;
   if (!Array.isArray(classLevels) || classLevels.length === 0) {
     return Boolean(options?.allowUnscoped);
   }

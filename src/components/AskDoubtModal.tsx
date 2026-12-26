@@ -6,7 +6,6 @@ import {
   Loader2,
   Sparkles,
   CheckCircle2,
-  Bot,
   GraduationCap,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -29,7 +28,6 @@ interface AskDoubtModalProps {
     questionText: string;
     questionImageUrl: string | null;
   }) => Promise<void>;
-  onAskAI?: (question: string, subjectName: string) => void;
   subjectFolders?: SubjectFolder[];
   chapterFolders?: ChapterFolder[];
   initialMode?: 'type' | 'upload';
@@ -45,7 +43,6 @@ export const AskDoubtModal: React.FC<AskDoubtModalProps> = ({
   isOpen,
   onClose,
   onSubmitDoubt,
-  onAskAI,
   subjectFolders = [],
   chapterFolders = [],
 }) => {
@@ -53,7 +50,6 @@ export const AskDoubtModal: React.FC<AskDoubtModalProps> = ({
   const isStudent = role === 'student';
   const defaultClass = userProfile?.grade || 'Class 11';
 
-  const [targetMode, setTargetMode] = useState<'teacher' | 'ai'>('teacher');
   const [subjectInput, setSubjectInput] = useState<string>('');
   const [classLevel, setClassLevel] = useState<string>(defaultClass);
   const [stream, setStream] = useState<string>(String(userProfile?.stream || 'PCM'));
@@ -152,22 +148,7 @@ export const AskDoubtModal: React.FC<AskDoubtModalProps> = ({
     e.preventDefault();
     setErrorMessage(null);
 
-    if (targetMode === 'ai') {
-      if (!questionText.trim()) {
-        setErrorMessage('Please type your question so the AI Tutor can answer it instantly.');
-        return;
-      }
-      if (onAskAI) {
-        onAskAI(questionText.trim(), matchedSubject?.name || subjectInput.trim());
-        setQuestionText('');
-        setImageFile(null);
-        setImagePreview(null);
-        onClose();
-      }
-      return;
-    }
-
-    // Personal doubt routed strictly to faculty teacher
+    // Personal doubt routed strictly to authenticated faculty teacher
     if (!subjectInput.trim()) {
       setErrorMessage('Please type the subject name.');
       return;
@@ -229,13 +210,11 @@ export const AskDoubtModal: React.FC<AskDoubtModalProps> = ({
             <h2 className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
               <span>Ask a Doubt</span>
               <span className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                {targetMode === 'teacher' ? 'Faculty' : 'AI Tutor'}
+                Faculty
               </span>
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              {targetMode === 'teacher'
-                ? 'Sent privately to your subject teacher (not answered by AI)'
-                : 'Get an instant step-by-step answer from EduNova AI Tutor'}
+              Sent directly to your verified subject teacher
             </p>
           </div>
           <button
@@ -248,38 +227,10 @@ export const AskDoubtModal: React.FC<AskDoubtModalProps> = ({
           </button>
         </div>
 
-        {/* Mode Switcher: Personal Faculty Doubt vs Instant AI Tutor */}
-        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-100 dark:bg-slate-800 border border-slate-200/70 dark:border-slate-700">
-          <button
-            type="button"
-            onClick={() => {
-              setTargetMode('teacher');
-              setErrorMessage(null);
-            }}
-            className={`h-10 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
-              targetMode === 'teacher'
-                ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-            }`}
-          >
-            <GraduationCap className="w-4 h-4" />
-            <span>Personal Doubt (Teacher)</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setTargetMode('ai');
-              setErrorMessage(null);
-            }}
-            className={`h-10 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
-              targetMode === 'ai'
-                ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-sky-300 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-            }`}
-          >
-            <Bot className="w-4 h-4" />
-            <span>Ask AI Tutor</span>
-          </button>
+        {/* Verified Teacher Doubt Notice */}
+        <div className="px-3.5 py-2.5 rounded-2xl bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200/70 dark:border-indigo-800/60 flex items-center gap-2 text-xs text-indigo-800 dark:text-indigo-200">
+          <GraduationCap className="w-4 h-4 shrink-0" />
+          <span>Teacher-verified doubts only. For instant AI help, open the AI Tutor section.</span>
         </div>
 
         {errorMessage && (
@@ -294,7 +245,7 @@ export const AskDoubtModal: React.FC<AskDoubtModalProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                Subject Name {targetMode === 'teacher' ? '*' : '(Optional)'}
+                Subject Name *
               </label>
               <input
                 type="text"
@@ -305,14 +256,14 @@ export const AskDoubtModal: React.FC<AskDoubtModalProps> = ({
                 }}
                 placeholder="Type subject (e.g. Physics)"
                 className={`w-full bg-slate-50 dark:bg-slate-800 border rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 transition ${
-                  targetMode === 'teacher' && isSubjectInvalid
+                  isSubjectInvalid
                     ? 'border-rose-400 dark:border-rose-600 focus:ring-rose-500'
                     : matchedSubject
                     ? 'border-emerald-400 dark:border-emerald-600 focus:ring-emerald-500'
                     : 'border-slate-200 dark:border-slate-700 focus:ring-indigo-500'
                 }`}
               />
-              {targetMode === 'teacher' && isSubjectInvalid && (
+              {isSubjectInvalid && (
                 <p className="mt-1 text-[11px] font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1">
                   <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                   <span>Subject not available</span>
@@ -326,157 +277,145 @@ export const AskDoubtModal: React.FC<AskDoubtModalProps> = ({
               )}
             </div>
 
-            {targetMode === 'teacher' && (
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Syllabus Chapter</label>
-                {matchedSubject && matchedSubject.chapters.length > 0 ? (
-                  <select
-                    value={chapterTitle}
-                    onChange={(e) => setChapterTitle(e.target.value)}
-                    className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 truncate"
-                  >
-                    <option value="">Select chapter...</option>
-                    {matchedSubject.chapters.map((chap) => (
-                      <option key={chap} value={chap}>
-                        {chap}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    type="text"
-                    value={chapterTitle}
-                    onChange={(e) => setChapterTitle(e.target.value)}
-                    placeholder="Enter chapter name..."
-                    className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
-                )}
-              </div>
-            )}
-          </div>
-
-          {targetMode === 'teacher' && (
-            <>
-              {/* Class, Stream & Batch routing metadata */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Class</label>
-                  {isStudent ? (
-                    <div className="w-full bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200">
-                      {classLevel}
-                    </div>
-                  ) : (
-                    <select
-                      value={classLevel}
-                      onChange={(e) => setClassLevel(e.target.value)}
-                      className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white"
-                    >
-                      <option value="Class 9">Class 9</option>
-                      <option value="Class 10">Class 10</option>
-                      <option value="Class 11">Class 11</option>
-                      <option value="Class 12">Class 12</option>
-                    </select>
-                  )}
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Stream</label>
-                  <select
-                    value={stream}
-                    onChange={(e) => setStream(e.target.value)}
-                    className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white"
-                  >
-                    <option value="PCM">PCM</option>
-                    <option value="PCB">PCB</option>
-                    <option value="PCMB">PCMB</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Batch</label>
-                  <input
-                    type="text"
-                    value={batchId}
-                    onChange={(e) => setBatchId(e.target.value)}
-                    placeholder="e.g. JEE 2027"
-                    className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white"
-                  />
-                </div>
-              </div>
-
-              {/* Optional Sub-Topic / Specific Exercise */}
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Specific Concept / Exercise <span className="text-slate-400 font-normal">(Optional)</span>
-                </label>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Syllabus Chapter</label>
+              {matchedSubject && matchedSubject.chapters.length > 0 ? (
+                <select
+                  value={chapterTitle}
+                  onChange={(e) => setChapterTitle(e.target.value)}
+                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 truncate"
+                >
+                  <option value="">Select chapter...</option>
+                  {matchedSubject.chapters.map((chap) => (
+                    <option key={chap} value={chap}>
+                      {chap}
+                    </option>
+                  ))}
+                </select>
+              ) : (
                 <input
                   type="text"
-                  placeholder="e.g. Kirchhoff's Second Law, Exercise 3.12, Question 4"
-                  value={topicTitle}
-                  onChange={(e) => setTopicTitle(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 placeholder:text-slate-400"
+                  value={chapterTitle}
+                  onChange={(e) => setChapterTitle(e.target.value)}
+                  placeholder="Enter chapter name..."
+                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
-              </div>
-            </>
-          )}
+              )}
+            </div>
+          </div>
+
+          {/* Class, Stream & Batch routing metadata */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Class</label>
+              {isStudent ? (
+                <div className="w-full bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200">
+                  {classLevel}
+                </div>
+              ) : (
+                <select
+                  value={classLevel}
+                  onChange={(e) => setClassLevel(e.target.value)}
+                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white"
+                >
+                  <option value="Class 9">Class 9</option>
+                  <option value="Class 10">Class 10</option>
+                  <option value="Class 11">Class 11</option>
+                  <option value="Class 12">Class 12</option>
+                </select>
+              )}
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Stream</label>
+              <select
+                value={stream}
+                onChange={(e) => setStream(e.target.value)}
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white"
+              >
+                <option value="PCM">PCM</option>
+                <option value="PCB">PCB</option>
+                <option value="PCMB">PCMB</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Batch</label>
+              <input
+                type="text"
+                value={batchId}
+                onChange={(e) => setBatchId(e.target.value)}
+                placeholder="e.g. JEE 2027"
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white"
+              />
+            </div>
+          </div>
+
+          {/* Optional Sub-Topic / Specific Exercise */}
+          <div>
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+              Specific Concept / Exercise <span className="text-slate-400 font-normal">(Optional)</span>
+            </label>
+            <input
+              type="text"
+              placeholder="e.g. Kirchhoff's Second Law, Exercise 3.12, Question 4"
+              value={topicTitle}
+              onChange={(e) => setTopicTitle(e.target.value)}
+              className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 placeholder:text-slate-400"
+            />
+          </div>
 
           {/* Question Text */}
           <div>
             <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-              {targetMode === 'ai' ? 'Your Question for AI Tutor' : 'Problem Description / Question'}
+              Problem Description / Question
             </label>
             <textarea
               rows={4}
-              placeholder={
-                targetMode === 'ai'
-                  ? 'Ask any concept, numerical, or derivation to get an instant answer...'
-                  : 'Describe what you are trying to solve, state where you got stuck, or transcribe the problem text...'
-              }
+              placeholder="Describe what you are trying to solve, state where you got stuck, or transcribe the problem text..."
               value={questionText}
               onChange={(e) => setQuestionText(e.target.value)}
               className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl p-3.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 placeholder:text-slate-400 resize-none font-sans leading-relaxed"
             />
           </div>
 
-          {/* Question Photo Attachment (for Personal Faculty Doubt) */}
-          {targetMode === 'teacher' && (
-            <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5 flex items-center justify-between">
-                <span>Question Photo / Schematic Diagram</span>
-                <span className="text-[10px] text-slate-400 font-normal">JPG, PNG, WEBP up to 15MB</span>
-              </label>
+          {/* Question Photo Attachment */}
+          <div>
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5 flex items-center justify-between">
+              <span>Question Photo / Schematic Diagram</span>
+              <span className="text-[10px] text-slate-400 font-normal">JPG, PNG, WEBP up to 15MB</span>
+            </label>
 
-              {imagePreview ? (
-                <div className="relative rounded-2xl overflow-hidden border border-indigo-300 dark:border-indigo-700 bg-slate-900/5 dark:bg-slate-950/50 group">
-                  <img
-                    src={imagePreview}
-                    alt="Question Preview"
-                    className="w-full max-h-52 object-contain rounded-2xl"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleRemoveImage}
-                    className="absolute top-2 right-2 p-1.5 bg-rose-600 text-white rounded-full shadow hover:bg-rose-700 transition cursor-pointer"
-                    title="Remove Image"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
+            {imagePreview ? (
+              <div className="relative rounded-2xl overflow-hidden border border-indigo-300 dark:border-indigo-700 bg-slate-900/5 dark:bg-slate-950/50 group">
+                <img
+                  src={imagePreview}
+                  alt="Question Preview"
+                  className="w-full max-h-52 object-contain rounded-2xl"
+                />
+                <button
+                  type="button"
+                  onClick={handleRemoveImage}
+                  className="absolute top-2 right-2 p-1.5 bg-rose-600 text-white rounded-full shadow hover:bg-rose-700 transition cursor-pointer"
+                  title="Remove Image"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            ) : (
+              <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-indigo-500 rounded-2xl p-5 bg-slate-50 dark:bg-slate-800/60 hover:bg-indigo-50/20 dark:hover:bg-indigo-950/20 cursor-pointer transition">
+                <div className="w-10 h-10 rounded-2xl bg-indigo-100 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mb-1.5 shadow-2xs">
+                  <Camera className="w-5 h-5" />
                 </div>
-              ) : (
-                <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-indigo-500 rounded-2xl p-5 bg-slate-50 dark:bg-slate-800/60 hover:bg-indigo-50/20 dark:hover:bg-indigo-950/20 cursor-pointer transition">
-                  <div className="w-10 h-10 rounded-2xl bg-indigo-100 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mb-1.5 shadow-2xs">
-                    <Camera className="w-5 h-5" />
-                  </div>
-                  <span className="text-xs font-bold text-slate-900 dark:text-white">Upload or Snap Question Diagram</span>
-                  <span className="text-[10px] text-slate-400 mt-0.5">High clarity diagram enables faster video solutions</span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    onChange={handleImageSelect}
-                    className="hidden"
-                  />
-                </label>
-              )}
-            </div>
-          )}
+                <span className="text-xs font-bold text-slate-900 dark:text-white">Upload or Snap Question Diagram</span>
+                <span className="text-[10px] text-slate-400 mt-0.5">High clarity diagram enables faster video solutions</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={handleImageSelect}
+                  className="hidden"
+                />
+              </label>
+            )}
+          </div>
 
           {/* Upload Progress Bar if submitting media */}
           {isSubmitting && uploadProgress > 0 && uploadProgress < 100 && (
@@ -506,26 +445,13 @@ export const AskDoubtModal: React.FC<AskDoubtModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={
-                targetMode === 'teacher'
-                  ? isSubmitting || !matchedSubject || (!questionText.trim() && !imageFile)
-                  : !questionText.trim()
-              }
-              className={`px-5 py-2.5 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white font-bold text-xs rounded-xl shadow-md transition flex items-center gap-1.5 cursor-pointer ${
-                targetMode === 'ai'
-                  ? 'bg-blue-600 hover:bg-blue-700 shadow-blue-600/20'
-                  : 'bg-indigo-600 hover:bg-indigo-700 shadow-indigo-600/20'
-              }`}
+              disabled={isSubmitting || !matchedSubject || (!questionText.trim() && !imageFile)}
+              className="px-5 py-2.5 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white font-bold text-xs rounded-xl shadow-md transition flex items-center gap-1.5 cursor-pointer bg-indigo-600 hover:bg-indigo-700 shadow-indigo-600/20"
             >
               {isSubmitting ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   <span>Submitting...</span>
-                </>
-              ) : targetMode === 'ai' ? (
-                <>
-                  <Bot className="w-3.5 h-3.5" />
-                  <span>Get AI Answer</span>
                 </>
               ) : (
                 <>

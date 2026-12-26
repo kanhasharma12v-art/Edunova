@@ -69,6 +69,8 @@ import {
   updateDoc,
   addDoc,
   deleteDoc,
+  query,
+  limit,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import {
@@ -278,9 +280,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem('edunova_live_sidebar_w'));
-      if (Number.isFinite(saved) && saved >= 280 && saved <= 720) return saved;
+      if (Number.isFinite(saved) && saved >= 360 && saved <= 780) return saved;
     } catch {}
-    return 380;
+    return 480;
   });
   const [chatSearchQuery, setChatSearchQuery] = useState('');
   const [replyingTo, setReplyingTo] = useState<LiveMessage | null>(null);
@@ -292,11 +294,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       e.preventDefault();
       const startX = e.clientX;
       const startW = sidebarWidth;
-      const maxW = Math.min(720, Math.round(window.innerWidth * 0.56));
+      const maxW = Math.min(780, Math.round(window.innerWidth * 0.72));
       let latest = startW;
       const onMove = (ev: PointerEvent) => {
         const delta = startX - ev.clientX;
-        latest = Math.max(290, Math.min(maxW, startW + delta));
+        latest = Math.max(340, Math.min(maxW, startW + delta));
         setSidebarWidth(latest);
       };
       const onUp = () => {
@@ -451,12 +453,19 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       const tag = el.tagName;
       return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
     };
+    const pendingTimers: number[] = [];
     const updateLayout = (forceOrientationEvent = false) => {
       // Ignore keyboard-triggered resizes while user is typing in poll/chat/formula inputs
       if (!forceOrientationEvent && isInputFocused()) {
         return;
       }
-      let portrait = window.innerHeight > window.innerWidth;
+      const vvW = window.visualViewport?.width;
+      const vvH = window.visualViewport?.height;
+      const rawW = Math.round(vvW && vvW > 0 ? vvW : window.innerWidth);
+      const rawH = Math.round(vvH && vvH > 0 ? vvH : window.innerHeight);
+      if (rawW <= 0 || rawH <= 0) return;
+
+      let portrait = rawH > rawW;
       try {
         if (window.screen?.orientation?.type) {
           portrait = window.screen.orientation.type.startsWith('portrait');
@@ -465,19 +474,33 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         }
       } catch {}
       setIsForcedLandscape(portrait);
-      setViewportDims({ w: window.innerWidth, h: window.innerHeight });
+      setViewportDims({ w: rawW, h: rawH });
       setIsSideDrawerLayout(true);
+    };
+    const scheduleSettledLayout = () => {
+      updateLayout(true);
+      [90, 240, 480].forEach((ms) => {
+        const id = window.setTimeout(() => updateLayout(true), ms);
+        pendingTimers.push(id);
+      });
     };
     updateLayout(true);
     const onResize = () => updateLayout(false);
-    const onOrientationChange = () => {
-      window.setTimeout(() => updateLayout(true), 80);
-    };
+    const onOrientationChange = () => scheduleSettledLayout();
     window.addEventListener('resize', onResize);
     window.addEventListener('orientationchange', onOrientationChange);
+    window.visualViewport?.addEventListener('resize', onResize);
+    try {
+      window.screen?.orientation?.addEventListener?.('change', onOrientationChange);
+    } catch {}
     return () => {
+      pendingTimers.forEach((id) => window.clearTimeout(id));
       window.removeEventListener('resize', onResize);
       window.removeEventListener('orientationchange', onOrientationChange);
+      window.visualViewport?.removeEventListener('resize', onResize);
+      try {
+        window.screen?.orientation?.removeEventListener?.('change', onOrientationChange);
+      } catch {}
     };
   }, []);
 
@@ -829,7 +852,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     );
 
     const unsubMsgs = onSnapshot(
-      collection(db, 'liveClasses', liveClass.id, 'messages'),
+      query(collection(db, 'liveClasses', liveClass.id, 'messages'), limit(200)),
       (snap) => {
         const list = snap.docs
           .map((d) => ({ id: d.id, ...d.data() } as LiveMessage))
@@ -864,7 +887,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       .catch(() => {});
 
     const unsubQs = onSnapshot(
-      collection(db, 'liveClasses', liveClass.id, 'questions'),
+      query(collection(db, 'liveClasses', liveClass.id, 'questions'), limit(120)),
       (snap) => {
         const list = snap.docs
           .map((d) => ({ id: d.id, ...d.data() } as LiveQuestion))
@@ -875,7 +898,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     );
 
     const unsubPolls = onSnapshot(
-      collection(db, 'liveClasses', liveClass.id, 'polls'),
+      query(collection(db, 'liveClasses', liveClass.id, 'polls'), limit(60)),
       (snap) => {
         const list = snap.docs
           .map((d) => ({ id: d.id, ...d.data() } as LivePoll))
@@ -886,7 +909,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     );
 
     const unsubRes = onSnapshot(
-      collection(db, 'liveClasses', liveClass.id, 'resources'),
+      query(collection(db, 'liveClasses', liveClass.id, 'resources'), limit(60)),
       (snap) => {
         const list = snap.docs
           .map((d) => ({ id: d.id, ...d.data() } as LiveResource))
@@ -897,7 +920,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     );
 
     const unsubParts = onSnapshot(
-      collection(db, 'liveClasses', liveClass.id, 'participants'),
+      query(collection(db, 'liveClasses', liveClass.id, 'participants'), limit(250)),
       (snap) => {
         const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as LiveParticipant));
         setParticipants(list);
@@ -4511,15 +4534,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           ? {
               top: '50%',
               left: '50%',
-              width: `${viewportDims.h}px`,
-              height: `${viewportDims.w}px`,
+              width: `${Math.max(320, Math.max(viewportDims.w, viewportDims.h))}px`,
+              height: `${Math.max(320, Math.min(viewportDims.w, viewportDims.h))}px`,
               transform: 'translate(-50%, -50%) rotate(90deg)',
               transformOrigin: 'center center',
             }
           : {
               inset: 0,
-              width: '100vw',
-              height: '100vh',
+              width: '100dvw',
+              height: '100dvh',
             }
       }
     >
@@ -5143,10 +5166,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             data-no-autohide
             style={{
               width: chatExpanded
-                ? `min(58vw, ${Math.max(540, sidebarWidth + 160)}px)`
-                : `${sidebarWidth}px`,
+                ? `min(74vw, ${Math.max(640, sidebarWidth + 160)}px)`
+                : `min(66vw, ${sidebarWidth}px)`,
             }}
-            className="relative h-full shrink-0 max-w-[58vw] bg-[#0a1120] border-l border-white/12 shadow-2xl z-30 flex flex-col overflow-hidden"
+            className="relative h-full shrink-0 min-w-[320px] max-w-[74vw] bg-[#0a1120] border-l border-white/12 shadow-2xl z-30 flex flex-col overflow-hidden"
           >
             {/* Left-edge drag resize handle */}
             <div

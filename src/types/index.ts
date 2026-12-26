@@ -258,7 +258,114 @@ export interface TopicItem {
   createdAt: string;
 }
 
-export type TabType = 'home' | 'live' | 'learn' | 'doubts' | 'ai' | 'profile';
+export type TabType = 'home' | 'live' | 'learn' | 'doubts' | 'community' | 'ai' | 'profile';
+
+export interface CommunityBlockedMember {
+  userId: string;
+  userName: string;
+  reason: string;
+  blockedBy: string;
+  blockedAt: string;
+  autoTerminated: boolean;
+}
+
+export interface CommunityGroup {
+  id: string;
+  name: string;
+  description: string;
+  classLevel: string; // 'All Classes' | 'Class 9' | ...
+  termsAndConditions: string;
+  chatEnabled: boolean;
+  repliesEnabled: boolean;
+  bannedKeywords: string[];
+  createdBy: string;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+  blockedMembers: CommunityBlockedMember[];
+  acceptedTermsBy: string[];
+  messageCount?: number;
+  postCount?: number;
+  timetableCount?: number;
+  violationCount?: number;
+  isBlockedForMe?: boolean;
+  blockedReasonForMe?: string | null;
+  hasAcceptedTermsForMe?: boolean;
+}
+
+export interface CommunityMessage {
+  id: string;
+  groupId: string;
+  userId: string;
+  userName: string;
+  userRole: UserRole;
+  userPhoto?: string | null;
+  text: string;
+  replyToId?: string | null;
+  replyToName?: string | null;
+  replyToText?: string | null;
+  createdAt: string;
+}
+
+export type CommunityFontStyle = 'normal' | 'serif_italic' | 'bold' | 'mono';
+
+export interface CommunityComment {
+  id: string;
+  userId: string;
+  userName: string;
+  userRole: UserRole;
+  userPhoto?: string | null;
+  text: string;
+  replyToId?: string | null;
+  replyToName?: string | null;
+  likes: string[];
+  reportedBy: string[];
+  createdAt: string;
+}
+
+export interface CommunityPost {
+  id: string;
+  groupId: string;
+  userId: string;
+  userName: string;
+  userRole: UserRole;
+  userPhoto?: string | null;
+  subject: string;
+  studyingNow: string;
+  details: string;
+  fontStyle?: CommunityFontStyle;
+  photos?: string[];
+  reactions?: Record<string, string[]>;
+  views?: number;
+  comments?: CommunityComment[];
+  reportedBy?: string[];
+  createdAt: string;
+}
+
+export interface CommunityTimetableEntry {
+  id: string;
+  groupId: string;
+  userId: string;
+  userName: string;
+  day: string;
+  startTime: string;
+  endTime: string;
+  subject: string;
+  topic: string;
+  createdAt: string;
+}
+
+export interface CommunityViolation {
+  id: string;
+  groupId: string;
+  userId: string;
+  userName: string;
+  userRole: UserRole;
+  excerpt: string;
+  matchedTerm: string;
+  actionTaken: 'auto_blocked';
+  createdAt: string;
+}
 
 export interface MistakeItem {
   id: string;

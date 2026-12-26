@@ -283,6 +283,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <img
                 src={userProfile.photoURL}
                 alt={userProfile.displayName || 'Profile'}
+                referrerPolicy="no-referrer"
+                loading="lazy"
+                decoding="async"
+                onError={(e) => {
+                  e.currentTarget.style.display = 'none';
+                }}
                 className="w-16 h-16 rounded-2xl object-cover border-2 border-white dark:border-slate-700 shadow-md shrink-0"
               />
             ) : (

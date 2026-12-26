@@ -24,6 +24,8 @@ import { TeacherAccessGatePage } from './components/TeacherAccessGatePage';
 import { TeacherClassPickerPage } from './components/TeacherClassPickerPage';
 import { AdminDashboard } from './components/AdminDashboard';
 import { DoubtsView } from './components/DoubtsView';
+import { CommunityChatView } from './components/CommunityChatView';
+import { GoToAppBanner } from './components/GoToAppBanner';
 import { AITutorView } from './components/AITutorView';
 import { MaterialsView } from './components/MaterialsView';
 import { ProfileView } from './components/ProfileView';
@@ -557,7 +559,69 @@ function MainApp() {
       (err) => console.warn('Notifications realtime notice:', err)
     );
 
-    // 7. Live Classes listener
+    // 7. Live Classes listener merged with persisted server store (prevents disappearing scheduled classes on refresh)
+    let latestFsLive: LiveClass[] = [];
+    let latestSrvLive: LiveClass[] = [];
+    const mergeLiveLists = (fsList: LiveClass[], srvList: LiveClass[]): LiveClass[] => {
+      const rank = (s?: string) => {
+        switch (s) {
+          case 'CANCELLED': return 5;
+          case 'AVAILABLE': return 4;
+          case 'ENDED':
+          case 'PROCESSING': return 3;
+          case 'LIVE': return 2;
+          default: return 1;
+        }
+      };
+      const map = new Map<string, LiveClass>();
+      for (const item of srvList) {
+        if (item?.id) map.set(item.id, item);
+      }
+      for (const item of fsList) {
+        if (!item?.id) continue;
+        const prev = map.get(item.id);
+        if (!prev) {
+          map.set(item.id, item);
+        } else {
+          const tA = new Date(prev.updatedAt || prev.actualEndedAt || prev.actualStartedAt || prev.createdAt || 0).getTime();
+          const tB = new Date(item.updatedAt || item.actualEndedAt || item.actualStartedAt || item.createdAt || 0).getTime();
+          const rA = rank(prev.status);
+          const rB = rank(item.status);
+          if (rA !== rB && Math.abs(tA - tB) < 10 * 60 * 1000) {
+            map.set(item.id, rA > rB ? { ...item, ...prev } : { ...prev, ...item });
+          } else {
+            map.set(item.id, tB >= tA ? { ...prev, ...item } : { ...item, ...prev });
+          }
+        }
+      }
+      const merged = Array.from(map.values());
+      merged.sort((a, b) => {
+        if (a.status === 'LIVE' && b.status !== 'LIVE') return -1;
+        if (b.status === 'LIVE' && a.status !== 'LIVE') return 1;
+        return new Date(b.scheduledStartAt || b.createdAt || 0).getTime() - new Date(a.scheduledStartAt || a.createdAt || 0).getTime();
+      });
+      return merged;
+    };
+
+    const syncLiveClassesFromServer = async () => {
+      try {
+        const res = await fetch('/api/live/classes', {
+          cache: 'no-store',
+          headers: { Accept: 'application/json' },
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) return;
+        const data = await res.json();
+        if (cancelledSync) return;
+        latestSrvLive = Array.isArray(data?.liveClasses) ? data.liveClasses : [];
+        if (latestFsLive.length > 0 || latestSrvLive.length > 0) {
+          setLiveClasses(mergeLiveLists(latestFsLive, latestSrvLive));
+        }
+      } catch {}
+    };
+    void syncLiveClassesFromServer();
+    const liveSyncTimer = setInterval(syncLiveClassesFromServer, 20000);
+
     const liveUnsub = onSnapshot(
       collection(db, 'liveClasses'),
       (snapshot) => {
@@ -565,9 +629,15 @@ function MainApp() {
         snapshot.forEach((docSnap) => {
           loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
         });
-        setLiveClasses(loaded);
+        latestFsLive = loaded;
+        if (latestFsLive.length > 0 || latestSrvLive.length > 0) {
+          setLiveClasses(mergeLiveLists(latestFsLive, latestSrvLive));
+        }
       },
-      (err) => console.warn('LiveClasses realtime notice:', err)
+      (err) => {
+        console.warn('LiveClasses realtime notice:', err);
+        void syncLiveClassesFromServer();
+      }
     );
 
     // 8. Hierarchical Subject & Chapter Folders listeners (merged with server + local cache)
@@ -607,6 +677,7 @@ function MainApp() {
       cancelledSync = true;
       clearInterval(syncTimer);
       clearInterval(libSyncTimer);
+      clearInterval(liveSyncTimer);
       doubtsUnsub();
       solUnsub();
       fcUnsub();
@@ -1613,7 +1684,12 @@ function MainApp() {
             normalizeClassLevel(c.classLevel) === normalizeClassLevel(activeClassLevelLower)
         )
       : role === 'student'
-      ? liveClasses.filter((c) => matchesStudentClass(c.classLevel ? [c.classLevel] : [], studentGrade, { allowUnscoped: false }))
+      ? liveClasses.filter((c) =>
+          matchesStudentClass(c.classLevel ? [c.classLevel] : [], studentGrade, {
+            allowUnscoped: false,
+            requireTargetClass: true,
+          })
+        )
       : liveClasses;
 
   const scopedSubjectFoldersForRole =
@@ -1755,10 +1831,12 @@ function MainApp() {
   const hideAppChrome =
     (isLiveClassroomOpen && currentTab === 'live') ||
     currentTab === 'ai' ||
+    currentTab === 'community' ||
     (isLibraryFullScreen && currentTab === 'learn');
 
   return (
     <div className="min-h-dvh edunova-canvas text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200">
+      <GoToAppBanner />
       {/* 1. Header Navbar (hidden in fullscreen live classroom) */}
       {!hideAppChrome && (
         <Navbar
@@ -1824,7 +1902,7 @@ function MainApp() {
               onOpenNotifications={() => setIsNotificationsOpen(true)}
               onOpenLiveClass={() => setCurrentTab('live')}
               doubts={doubts}
-              liveClasses={liveClasses}
+              liveClasses={scopedLiveClassesForRole}
               stats={stats}
             />
           ))}
@@ -1832,6 +1910,7 @@ function MainApp() {
         {currentTab === 'live' && (
           <LiveClassesView
             onLiveSessionChange={setIsLiveClassroomOpen}
+            onLiveClassesSync={setLiveClasses}
             subjectFolders={subjectFolders}
             chapterFolders={chapterFolders}
           />
@@ -1875,6 +1954,10 @@ function MainApp() {
             onSolveDoubt={handleSolveDoubt}
             onDeleteDoubt={handleDeleteDoubt}
           />
+        )}
+
+        {currentTab === 'community' && (
+          <CommunityChatView onClose={() => setCurrentTab('home')} />
         )}
 
         {/* Dedicated Full Page AI Tutor matching reference design */}
@@ -1935,7 +2018,7 @@ function MainApp() {
             setCurrentTab(tab);
           }}
           pendingDoubtsCount={pendingDoubtsCount}
-          liveClassesCount={liveClasses.filter((c) => c.status === 'LIVE' || (c.status as string) === 'live' || Boolean((c as any).isLive)).length}
+          liveClassesCount={scopedLiveClassesForRole.filter((c) => c.status === 'LIVE' || (c.status as string) === 'live' || Boolean((c as any).isLive)).length}
         />
       )}
 
@@ -1944,12 +2027,6 @@ function MainApp() {
         isOpen={isAskDoubtOpen}
         onClose={() => setIsAskDoubtOpen(false)}
         onSubmitDoubt={handleSubmitDoubt}
-        onAskAI={(question, subjectName) => {
-          const prompt = subjectName ? `[${subjectName}] ${question}` : question;
-          setAiInitialQuery(prompt);
-          setAiInitialTab('doubt');
-          setCurrentTab('ai');
-        }}
         subjectFolders={scopedSubjectFoldersForRole}
         chapterFolders={scopedChapterFoldersForRole}
         initialMode={askDoubtMode}

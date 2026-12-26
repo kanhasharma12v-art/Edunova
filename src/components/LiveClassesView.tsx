@@ -21,6 +21,7 @@ import { db } from '../lib/firebase';
 import { LiveClass, LiveClassStatus, SubjectFolder, ChapterFolder } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { useDebounce } from '../hooks/useDebounce';
+import { matchesStudentClass, normalizeClassLevel } from '../lib/constants';
 import { PaginationControls } from './ui/ProductionUI';
 import { CreateLiveClassModal, type PreClassAttachmentDraft } from './CreateLiveClassModal';
 import { LiveWaitingRoomModal } from './LiveWaitingRoomModal';
@@ -33,12 +34,33 @@ import {
 
 interface LiveClassesViewProps {
   onLiveSessionChange?: (isActive: boolean) => void;
+  onLiveClassesSync?: (classes: LiveClass[]) => void;
   subjectFolders?: SubjectFolder[];
   chapterFolders?: ChapterFolder[];
 }
 
+const LIVE_CLASSES_CACHE_KEY = 'edunova_live_classes_v1';
+
+function readCachedLiveClasses(): LiveClass[] {
+  try {
+    const raw = localStorage.getItem(LIVE_CLASSES_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedLiveClasses(list: LiveClass[]) {
+  try {
+    localStorage.setItem(LIVE_CLASSES_CACHE_KEY, JSON.stringify(list.slice(0, 150)));
+  } catch {}
+}
+
 export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
   onLiveSessionChange,
+  onLiveClassesSync,
   subjectFolders = [],
   chapterFolders = [],
 }) => {
@@ -47,8 +69,8 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
   const lockedAssignment = role === 'teacher' ? activeAssignment : null;
   const canSchedule = role === 'admin' || (role === 'teacher' && Boolean(activeAssignment?.permissions.canScheduleClasses));
 
-  // Live classes list from Firestore
-  const [liveClasses, setLiveClasses] = useState<LiveClass[]>([]);
+  // Live classes list merged from local cache, server store, and Firestore
+  const [liveClasses, setLiveClasses] = useState<LiveClass[]>(() => readCachedLiveClasses());
   const [filterTab, setFilterTab] = useState<'all' | 'live' | 'upcoming' | 'recordings' | 'analytics'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const debouncedSearch = useDebounce(searchQuery, 200);
@@ -123,27 +145,40 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
     return merged;
   };
 
-  // Real-time Firestore subscription to liveClasses + Server sync
+  // Real-time Firestore subscription to liveClasses + Server sync (no stale HTTP cache)
   useEffect(() => {
     let isSubscribed = true;
     let latestFirestore: LiveClass[] = [];
     let latestServer: LiveClass[] = [];
 
+    const commitMerged = (fsList: LiveClass[], srvList: LiveClass[]) => {
+      if (!isSubscribed) return;
+      const merged = mergeClassLists(fsList, srvList);
+      writeCachedLiveClasses(merged);
+      setLiveClasses(merged);
+      onLiveClassesSync?.(merged);
+    };
+
     const safeFetchServerClasses = async () => {
       try {
-        const res = await fetch('/api/live/classes', { headers: { Accept: 'application/json' } });
+        const res = await fetch('/api/live/classes', {
+          cache: 'no-store',
+          headers: { Accept: 'application/json' },
+        });
         const ct = res.headers.get('content-type') || '';
         if (!res.ok || !ct.includes('application/json')) return;
         const data = await res.json();
         if (!isSubscribed) return;
         latestServer = Array.isArray(data?.liveClasses) ? data.liveClasses : [];
-        setLiveClasses((prev) => mergeClassLists(latestFirestore.length ? latestFirestore : prev, latestServer));
+        if (latestFirestore.length > 0 || latestServer.length > 0) {
+          commitMerged(latestFirestore, latestServer);
+        }
       } catch {
         // Safe when running on static preview hosts without /api
       }
     };
 
-    // Fetch persisted server list immediately on mount so LIVE classes appear right after refresh
+    // Fetch persisted server list immediately on mount so scheduled & LIVE classes appear right after refresh
     void safeFetchServerClasses();
 
     const unsub = onSnapshot(
@@ -154,9 +189,8 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
           loaded.push({ id: snap.id, ...(snap.data() as any) });
         });
         latestFirestore = loaded;
-
-        if (isSubscribed) {
-          setLiveClasses(mergeClassLists(latestFirestore, latestServer));
+        if (latestFirestore.length > 0 || latestServer.length > 0) {
+          commitMerged(latestFirestore, latestServer);
         }
       },
       (err) => {
@@ -165,18 +199,33 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
       }
     );
 
+    const refreshTimer = window.setInterval(() => {
+      void safeFetchServerClasses();
+    }, 20000);
+
     return () => {
       isSubscribed = false;
+      window.clearInterval(refreshTimer);
       unsub();
     };
-  }, []);
+  }, [onLiveClassesSync]);
 
-  // Filtered classes (teachers strictly see ONLY their active assigned subject & class)
+  // Strict class-level filtering:
+  // - Teachers see ONLY their active assigned subject & normalized classLevel
+  // - Students see ONLY classes matching their enrolled class (Class 11 never sees Class 12 and vice versa)
+  // - Admins see all classes
   const visibleClasses = lockedAssignment
     ? liveClasses.filter(
         (c) =>
-          c.subjectId.toLowerCase() === lockedAssignment.subjectId.toLowerCase() &&
-          c.classLevel.toLowerCase() === lockedAssignment.classLevel.toLowerCase()
+          (c.subjectId || '').toLowerCase() === (lockedAssignment.subjectId || '').toLowerCase() &&
+          normalizeClassLevel(c.classLevel) === normalizeClassLevel(lockedAssignment.classLevel)
+      )
+    : role === 'student'
+    ? liveClasses.filter((c) =>
+        matchesStudentClass(c.classLevel ? [c.classLevel] : [], userProfile?.grade, {
+          allowUnscoped: false,
+          requireTargetClass: true,
+        })
       )
     : liveClasses;
 
@@ -184,9 +233,10 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
     const q = debouncedSearch.trim().toLowerCase();
     const matchesSearch =
       !q ||
-      c.title.toLowerCase().includes(q) ||
-      c.subjectName.toLowerCase().includes(q) ||
-      c.teacherName.toLowerCase().includes(q);
+      (c.title || '').toLowerCase().includes(q) ||
+      (c.subjectName || '').toLowerCase().includes(q) ||
+      (c.teacherName || '').toLowerCase().includes(q) ||
+      (c.classLevel || '').toLowerCase().includes(q);
 
     if (!matchesSearch) return false;
 
@@ -277,7 +327,12 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
       if (v !== undefined) sanitizedForFirestore[k] = v;
     }
 
-    setLiveClasses((prev) => [authoritativeClass!, ...prev.filter((c) => c.id !== authoritativeClass!.id)]);
+    setLiveClasses((prev) => {
+      const next = [authoritativeClass!, ...prev.filter((c) => c.id !== authoritativeClass!.id)];
+      writeCachedLiveClasses(next);
+      onLiveClassesSync?.(next);
+      return next;
+    });
 
     // AWAIT Firestore write so joined users always find the class immediately
     if (authoritativeClass.id) {
@@ -356,7 +411,12 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
     }
 
     // Open classroom immediately so user experiences instant fullscreen landscape transition
-    setLiveClasses((prev) => prev.map((c) => (c.id === cls.id ? updatedCls : c)));
+    setLiveClasses((prev) => {
+      const next = prev.map((c) => (c.id === cls.id ? updatedCls : c));
+      writeCachedLiveClasses(next);
+      onLiveClassesSync?.(next);
+      return next;
+    });
     setSelectedClassForRoom(updatedCls);
 
     try {
@@ -508,15 +568,15 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
         </div>
       </div>
 
-      {/* 3. Live Now Banner (Prominent Alert Card if class is active) */}
-      {liveClasses.some((c) => c.status === 'LIVE') && (
+      {/* 3. Live Now Banner (Strictly scoped to visibleClasses so Class 11 never sees Class 12) */}
+      {visibleClasses.some((c) => c.status === 'LIVE') && (
         <div className="space-y-3">
           <div className="flex items-center gap-2 text-xs font-black text-rose-600 uppercase tracking-wider">
             <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
             <span>Classroom Active In Session</span>
           </div>
 
-          {liveClasses
+          {visibleClasses
             .filter((c) => c.status === 'LIVE')
             .map((cls) => (
               <div

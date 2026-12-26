@@ -9,6 +9,7 @@ import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
 import { GoogleGenAI } from '@google/genai';
 import { humanizeAIText } from './src/lib/humanizeText.ts';
 import { registerTeacherAssignmentSystem } from './server/teacherAssignments.ts';
+import { registerCommunityChatRoutes } from './server/communityChat.ts';
 import { getSupabaseHealth, uploadBufferToSupabaseStorage } from './server/supabase.ts';
 
 import crypto from 'crypto';
@@ -25,6 +26,7 @@ import {
   injectionGuardMiddleware,
   securityHeadersMiddleware,
   setSecureSessionCookie,
+  verifyAnyFirebaseIdToken,
   verifyFirebaseOwnerIdToken,
   verifyPasswordWithUpgrade,
 } from './server/ops/security.ts';
@@ -82,8 +84,16 @@ app.use(express.json({ limit: '75mb' }));
 app.use(express.urlencoded({ extended: true, limit: '75mb' }));
 app.use('/api', injectionGuardMiddleware);
 
-// Serve public/uploads statically with immutable caching for generated asset filenames
-app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '7d', etag: true }));
+// Serve public/uploads statically with cross-origin headers so WebViews & iframes always load images
+app.use(
+  '/uploads',
+  (_req: Request, res: Response, next) => {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    next();
+  },
+  express.static(UPLOADS_DIR, { maxAge: '7d', etag: true })
+);
 
 // Rate Limiting & Lockout Tracker
 interface RateLimitRecord {
@@ -171,6 +181,17 @@ interface ServerSession {
 }
 
 const activeSessions = new Map<string, ServerSession>();
+interface StudentHandoffSession {
+  token: string;
+  role: 'student';
+  displayName: string;
+  email: string;
+  photoURL?: string;
+  uid: string;
+  createdAt: number;
+  expiresAt: number;
+}
+const studentHandoffSessions = new Map<string, StudentHandoffSession>();
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const serverLiveClasses: any[] = [];
 const DATA_DIR = path.resolve(__dirname, 'data');
@@ -232,6 +253,13 @@ const teacherAssignmentService = registerTeacherAssignmentSystem({
   activeSessions,
   serverLiveClasses,
   sessionTtlMs: SESSION_TTL_MS,
+  onLiveClassesMutated: savePersistedLiveClasses,
+});
+
+registerCommunityChatRoutes({
+  app,
+  dataDir: DATA_DIR,
+  resolveRequesterRole,
 });
 
 // Admin Credential Management:
@@ -538,7 +566,31 @@ app.post('/api/auth/verify-session', (req: Request, res: Response) => {
 
   const session = activeSessions.get(token);
   if (!session) {
-    return res.status(401).json({ valid: false, error: 'Invalid or expired session.' });
+    const studentSession = studentHandoffSessions.get(token);
+    if (!studentSession) {
+      return res.status(401).json({ valid: false, error: 'Invalid or expired session.' });
+    }
+    if (studentSession.expiresAt < Date.now()) {
+      studentHandoffSessions.delete(token);
+      return res.status(401).json({ valid: false, error: 'Session has expired. Please log in again.' });
+    }
+    return res.json({
+      valid: true,
+      role: 'student',
+      assignments: [],
+      activeAssignmentId: null,
+      permissionStatus: 'active',
+      permissionVersion: 1,
+      userProfile: {
+        id: studentSession.uid,
+        email: studentSession.email,
+        displayName: studentSession.displayName,
+        photoURL: studentSession.photoURL || '',
+        role: 'student',
+        createdAt: new Date(studentSession.createdAt).toISOString(),
+        onboarded: true,
+      },
+    });
   }
 
   if (session.expiresAt < Date.now()) {
@@ -591,10 +643,154 @@ app.post('/api/auth/logout', (req: Request, res: Response) => {
 
   if (token) {
     activeSessions.delete(token);
+    studentHandoffSessions.delete(token);
   }
   clearSecureSessionCookie(res);
 
   return res.json({ success: true, message: 'Logged out successfully.' });
+});
+
+// Single-use App Handoff Codes (lets users who signed in on Chrome jump straight into Web2APK with the same account)
+interface AppHandoffRecord {
+  code: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL?: string;
+  role: 'student' | 'teacher' | 'admin';
+  expiresAt: number;
+}
+const appHandoffCodes = new Map<string, AppHandoffRecord>();
+const APP_HANDOFF_TTL_MS = 5 * 60 * 1000;
+
+function pruneExpiredAppHandoffs() {
+  const now = Date.now();
+  for (const [k, v] of appHandoffCodes.entries()) {
+    if (v.expiresAt <= now) appHandoffCodes.delete(k);
+  }
+}
+
+app.post('/api/auth/app-handoff', async (req: Request, res: Response) => {
+  pruneExpiredAppHandoffs();
+  try {
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    const { token } = extractSessionToken(req);
+
+    let uid = '';
+    let email = '';
+    let displayName = 'Student';
+    let photoURL: string | undefined;
+    let role: 'student' | 'teacher' | 'admin' = 'student';
+
+    if (idToken) {
+      const verified = await verifyAnyFirebaseIdToken(idToken, getFirebaseProjectId());
+      if (!verified.valid || !verified.uid || !verified.email) {
+        return res.status(401).json({ error: 'Invalid or expired sign-in token.' });
+      }
+      uid = verified.uid;
+      email = verified.email;
+      displayName =
+        (typeof req.body?.displayName === 'string' && req.body.displayName.trim().slice(0, 60)) ||
+        verified.name ||
+        email.split('@')[0];
+      photoURL =
+        (typeof req.body?.photoURL === 'string' && /^https?:\/\//i.test(req.body.photoURL)
+          ? req.body.photoURL.slice(0, 400)
+          : verified.picture) || undefined;
+      role = 'student';
+    } else if (token && activeSessions.has(token)) {
+      const sess = activeSessions.get(token)!;
+      if (sess.expiresAt <= Date.now()) {
+        activeSessions.delete(token);
+        return res.status(401).json({ error: 'Session expired.' });
+      }
+      uid = sess.uid;
+      email = sess.email || `${sess.uid}@edunova.local`;
+      displayName = sess.displayName || 'Member';
+      role = sess.role;
+    } else if (token && studentHandoffSessions.has(token)) {
+      const sess = studentHandoffSessions.get(token)!;
+      if (sess.expiresAt <= Date.now()) {
+        studentHandoffSessions.delete(token);
+        return res.status(401).json({ error: 'Session expired.' });
+      }
+      uid = sess.uid;
+      email = sess.email;
+      displayName = sess.displayName || 'Student';
+      photoURL = sess.photoURL;
+      role = 'student';
+    } else {
+      return res.status(401).json({ error: 'Please sign in first to generate an app sync code.' });
+    }
+
+    let code = '';
+    for (let i = 0; i < 8; i++) {
+      const candidate = String(crypto.randomInt(100000, 1000000));
+      if (!appHandoffCodes.has(candidate)) {
+        code = candidate;
+        break;
+      }
+    }
+    if (!code) code = String(crypto.randomInt(100000, 1000000));
+
+    const expiresAt = Date.now() + APP_HANDOFF_TTL_MS;
+    appHandoffCodes.set(code, { code, uid, email, displayName, photoURL, role, expiresAt });
+    return res.json({ code, expiresAt, expiresInSeconds: Math.round(APP_HANDOFF_TTL_MS / 1000) });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Could not create app sync code.' });
+  }
+});
+
+app.post('/api/auth/app-handoff/redeem', (req: Request, res: Response) => {
+  pruneExpiredAppHandoffs();
+  const code = String(req.body?.code || '').replace(/\D/g, '').slice(0, 6);
+  if (code.length !== 6) {
+    return res.status(400).json({ error: 'Enter a valid 6-digit app sync code.' });
+  }
+  const rec = appHandoffCodes.get(code);
+  if (!rec || rec.expiresAt <= Date.now()) {
+    appHandoffCodes.delete(code);
+    return res.status(404).json({ error: 'Sync code expired or already used. Please sign in on browser again.' });
+  }
+  appHandoffCodes.delete(code); // single-use
+
+  const newToken = crypto.randomBytes(24).toString('hex');
+  const now = Date.now();
+  if (rec.role === 'teacher' || rec.role === 'admin') {
+    activeSessions.set(newToken, {
+      token: newToken,
+      uid: rec.uid,
+      email: rec.email,
+      role: rec.role,
+      displayName: rec.displayName,
+      createdAt: now,
+      expiresAt: now + SESSION_TTL_MS,
+    });
+  } else {
+    studentHandoffSessions.set(newToken, {
+      token: newToken,
+      uid: rec.uid,
+      email: rec.email,
+      photoURL: rec.photoURL,
+      role: 'student',
+      displayName: rec.displayName,
+      createdAt: now,
+      expiresAt: now + SESSION_TTL_MS,
+    });
+  }
+  setSecureSessionCookie(res, newToken);
+
+  return res.json({
+    success: true,
+    token: newToken,
+    user: {
+      uid: rec.uid,
+      email: rec.email,
+      displayName: rec.displayName,
+      photoURL: rec.photoURL || '',
+      role: rec.role,
+    },
+  });
 });
 
 // Persistent Media Upload Endpoint (Guarantees video/image persistence across refreshes)
@@ -608,7 +804,7 @@ app.post('/api/upload/media', async (req: Request, res: Response) => {
     }
 
     const safeFolderRaw = String(folder || 'videos').replace(/[^a-zA-Z0-9_-]/g, '');
-    const allowedFolders = ['videos', 'materials', 'whiteboard_images', 'live_recordings', 'images', 'audio'];
+    const allowedFolders = ['videos', 'materials', 'whiteboard_images', 'live_recordings', 'images', 'audio', 'community'];
     const safeFolder = allowedFolders.includes(safeFolderRaw) ? safeFolderRaw : 'materials';
     const targetFolder = path.resolve(UPLOADS_DIR, safeFolder);
     if (!targetFolder.startsWith(UPLOADS_DIR + path.sep)) {
@@ -1942,6 +2138,7 @@ app.post('/api/live/classes/schedule', (req: Request, res: Response) => {
 });
 
 app.get('/api/live/classes', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const pageParams = parsePagination(req.query as Record<string, unknown>, 25, 100);
   const cacheKey = `live:classes:${pageParams.page}:${pageParams.limit}:${pageParams.requested ? 'p' : 'all'}`;
   const { value, hit } = await cacheService.getOrSet(cacheKey, 15, () => {
@@ -2765,6 +2962,13 @@ function resolveRequesterRole(req: Request): { role: 'admin' | 'teacher' | 'stud
       return { role: sess.role, uid: sess.uid, name: sess.displayName };
     }
     activeSessions.delete(token);
+  }
+  if (token && studentHandoffSessions.has(token)) {
+    const sess = studentHandoffSessions.get(token)!;
+    if (sess.expiresAt > Date.now()) {
+      return { role: 'student', uid: sess.uid, name: sess.displayName };
+    }
+    studentHandoffSessions.delete(token);
   }
   // Never trust client-supplied role headers or body fields for privilege elevation
   return {

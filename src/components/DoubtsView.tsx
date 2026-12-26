@@ -370,6 +370,10 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
                       alt="Question preview"
                       loading="lazy"
                       decoding="async"
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        e.currentTarget.style.display = 'none';
+                      }}
                       className="h-14 w-14 rounded-xl object-cover border border-slate-300 dark:border-slate-700"
                     />
                     <span className="text-[11px] text-slate-600 dark:text-slate-400 font-medium">Question diagram attached for teacher review</span>

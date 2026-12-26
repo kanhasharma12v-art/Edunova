@@ -1,4 +1,4 @@
-import React, { useState, useRef, useMemo } from 'react';
+import React, { useState, useRef, useMemo, useEffect } from 'react';
 import {
   X,
   Radio,
@@ -98,6 +98,26 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
   const [linkName, setLinkName] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setFormError(null);
+    if (!existingDraft) {
+      setTitle('');
+      setDescription('');
+      setClassLevel(lockedAssignment?.classLevel || 'Class 11');
+      setStream((lockedAssignment?.stream as 'PCM' | 'PCB' | 'PCMB') || 'PCM');
+      setBatchId(lockedAssignment?.batchId || 'Batch 2026 - Academic Scholars');
+      setSubjectId(lockedAssignment?.subjectId || 'physics');
+      setSubjectFolderId('');
+      setChapterFolderId('');
+      setChapterTitle('');
+      const nextDay = new Date();
+      nextDay.setDate(nextDay.getDate() + 1);
+      setScheduledDate(nextDay.toISOString().split('T')[0]);
+      setPreClassResources([]);
+    }
+  }, [isOpen, lockedAssignment?.id, lockedAssignment?.classLevel, lockedAssignment?.stream, lockedAssignment?.batchId, lockedAssignment?.subjectId, existingDraft]);
 
   const selectedSubjectFolder = useMemo(
     () => subjectFolders.find((f) => f.id === subjectFolderId) || null,

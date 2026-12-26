@@ -14,6 +14,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { Doubt, LiveClass, TeacherAssignment } from '../types';
+import { normalizeClassLevel } from '../lib/constants';
 
 const ALL_CLASSES = ['Class 9', 'Class 10', 'Class 11', 'Class 12'] as const;
 
@@ -151,13 +152,13 @@ export const TeacherClassPickerPage: React.FC<TeacherClassPickerPageProps> = ({
             const pendingCount = doubts.filter(
               (d) =>
                 d.status === 'pending' &&
-                (!d.classLevel || d.classLevel.toLowerCase() === classLabel.toLowerCase()) &&
+                (!d.classLevel || normalizeClassLevel(d.classLevel) === normalizeClassLevel(classLabel)) &&
                 list.some((a) => (a.subjectId || '').toLowerCase() === (d.subjectId || '').toLowerCase())
             ).length;
             const activeClassesCount = liveClasses.filter(
               (c) =>
                 (c.status === 'SCHEDULED' || c.status === 'LIVE') &&
-                (c.classLevel || '').toLowerCase() === classLabel.toLowerCase() &&
+                normalizeClassLevel(c.classLevel) === normalizeClassLevel(classLabel) &&
                 list.some((a) => (a.subjectId || '').toLowerCase() === (c.subjectId || '').toLowerCase())
             ).length;
 

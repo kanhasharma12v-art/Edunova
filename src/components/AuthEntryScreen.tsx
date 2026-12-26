@@ -38,6 +38,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
     authErrorCode,
     canUseRedirectFallback,
     isAndroidWebView,
+    redeemAppHandoffCode,
     clearAuthError,
   } = useAuth();
   const { isDark, toggleTheme } = useTheme();
@@ -52,6 +53,9 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
   const [copiedDomain, setCopiedDomain] = useState(false);
   const [screenError, setScreenError] = useState<string | null>(null);
   const [infoNotice, setInfoNotice] = useState<{ title: string; body: string } | null>(null);
+  const [showSyncCodeBox, setShowSyncCodeBox] = useState(false);
+  const [syncCodeInput, setSyncCodeInput] = useState('');
+  const [redeemingSync, setRedeemingSync] = useState(false);
 
   const checkAdminStatus = async () => {
     setAdminStatusLoading(true);
@@ -412,6 +416,47 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
                       <span>Fast Redirect Sign-In (Recommended for APK)</span>
                       <ArrowRight className="w-3.5 h-3.5" />
                     </button>
+                  )}
+
+                  {/* Sync same Google session from browser into Android App */}
+                  {!showSyncCodeBox ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowSyncCodeBox(true)}
+                      className="w-full text-center text-[11px] font-bold text-indigo-600 dark:text-sky-400 hover:underline py-1 cursor-pointer"
+                    >
+                      Signed in on Chrome? Use 6-digit Go to App code
+                    </button>
+                  ) : (
+                    <div className="rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 p-2.5 flex items-center gap-2">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={syncCodeInput}
+                        onChange={(e) => setSyncCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="6-digit code"
+                        className="flex-1 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-700 px-3 py-1.5 text-sm font-bold tracking-widest text-center text-slate-900 dark:text-white focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={redeemingSync || syncCodeInput.length !== 6}
+                        onClick={async () => {
+                          setRedeemingSync(true);
+                          setScreenError(null);
+                          const res = await redeemAppHandoffCode(syncCodeInput);
+                          setRedeemingSync(false);
+                          if (res.success) {
+                            onSuccess('student');
+                          } else {
+                            setScreenError(res.error || 'Could not redeem sync code.');
+                          }
+                        }}
+                        className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer shrink-0"
+                      >
+                        {redeemingSync ? '...' : 'Sign In'}
+                      </button>
+                    </div>
                   )}
 
                   {/* Divider */}

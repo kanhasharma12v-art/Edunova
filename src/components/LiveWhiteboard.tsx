@@ -1607,6 +1607,10 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   const dragPreviewElRef = useRef<WhiteboardElement | null>(null);
   const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeRafRef = useRef<number | null>(null);
+  const selectionBoxRef = useRef<HTMLDivElement | null>(null);
+  const importedResourceIdsRef = useRef<Set<string>>(new Set());
+  const importingResourceRef = useRef<boolean>(false);
+  const [boardHydratedTick, setBoardHydratedTick] = useState(0);
   const viewStateRef = useRef({ panX: 0, panY: 0, zoom: 1, laserColor: '#f43f5e', laserGlowSize: 16, laserStyle: 'trail' as LaserStyle, symmetryMode: 'off' as SymmetryMode, eraserWidth: 24, eraserMode: 'object' as EraserMode, isTeacher, tool: 'pen' as WhiteboardTool });
   const boardSummaryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1722,13 +1726,24 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       (snap) => {
         if (!snap.exists()) {
           hasHydratedRemoteRef.current = true;
+          setBoardHydratedTick((v) => v + 1);
           return;
         }
         const data = snap.data() as {
           pages?: WhiteboardPage[];
           activePageIndex?: number;
+          importedResourceIds?: string[];
         };
-        if (!Array.isArray(data.pages) || data.pages.length === 0) return;
+        if (Array.isArray(data.importedResourceIds)) {
+          data.importedResourceIds.forEach((rid) => {
+            if (typeof rid === 'string' && rid) importedResourceIdsRef.current.add(rid);
+          });
+        }
+        if (!Array.isArray(data.pages) || data.pages.length === 0) {
+          hasHydratedRemoteRef.current = true;
+          setBoardHydratedTick((v) => v + 1);
+          return;
+        }
 
         if (isTeacher) {
           const recentlyEdited = Date.now() - lastLocalEditAtRef.current < 4000;
@@ -1737,9 +1752,11 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
           }
           if (!hasHydratedRemoteRef.current && lastLocalEditAtRef.current > 0) {
             hasHydratedRemoteRef.current = true;
+            setBoardHydratedTick((v) => v + 1);
             return;
           }
           hasHydratedRemoteRef.current = true;
+          setBoardHydratedTick((v) => v + 1);
         }
 
         const idx = Math.min(data.pages.length - 1, Math.max(0, Number(data.activePageIndex) || 0));
@@ -1815,6 +1832,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
             {
               pages: trimmedPages,
               activePageIndex: clampedIdx,
+              importedResourceIds: Array.from(importedResourceIdsRef.current),
               updatedAt: new Date().toISOString(),
             },
             { merge: true }
@@ -2140,12 +2158,20 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   }, [renderCanvas]);
 
   useEffect(() => {
+    const timers: number[] = [];
     const onResize = () => {
       renderCanvas();
       scheduleActiveOverlay();
     };
+    const onRotateSettled = () => {
+      onResize();
+      [80, 200, 420].forEach((ms) => {
+        timers.push(window.setTimeout(onResize, ms));
+      });
+    };
     window.addEventListener('resize', onResize);
-    window.addEventListener('orientationchange', onResize);
+    window.addEventListener('orientationchange', onRotateSettled);
+    onRotateSettled();
     const el = containerRef.current;
     let ro: ResizeObserver | null = null;
     if (el && typeof ResizeObserver !== 'undefined') {
@@ -2153,11 +2179,12 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       ro.observe(el);
     }
     return () => {
+      timers.forEach((id) => window.clearTimeout(id));
       window.removeEventListener('resize', onResize);
-      window.removeEventListener('orientationchange', onResize);
+      window.removeEventListener('orientationchange', onRotateSettled);
       ro?.disconnect();
     };
-  }, [renderCanvas, scheduleActiveOverlay]);
+  }, [renderCanvas, scheduleActiveOverlay, forceRotated]);
 
   const toLocalViewportPoint = (e: React.PointerEvent<HTMLElement>): { x: number; y: number } => {
     const rect = canvasRef.current?.getBoundingClientRect() || e.currentTarget.getBoundingClientRect();
@@ -2400,20 +2427,75 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     }
   };
 
+  const syncSelectionBoxDom = useCallback(
+    (box: BBox | null) => {
+      const node = selectionBoxRef.current;
+      if (!node || !box) return;
+      node.style.left = `${pan.x + box.x1 * zoom}px`;
+      node.style.top = `${pan.y + box.y1 * zoom}px`;
+      node.style.width = `${Math.max(24, (box.x2 - box.x1) * zoom)}px`;
+      node.style.height = `${Math.max(24, (box.y2 - box.y1) * zoom)}px`;
+    },
+    [pan.x, pan.y, zoom]
+  );
+
   const startResizeHandle = (e: React.PointerEvent<HTMLButtonElement>, handle: ResizeHandle) => {
     if (!isTeacher || !selectedElement || !selectedBounds) return;
     e.stopPropagation();
     e.preventDefault();
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {}
+    const origEl = selectedElement;
+    const origBox = { ...selectedBounds };
+    const startRect = canvasRef.current?.getBoundingClientRect() || containerRef.current?.getBoundingClientRect();
+    const startLocal = startRect
+      ? clientToLocalCoords(e.clientX, e.clientY, startRect, forceRotated)
+      : { x: 0, y: 0 };
+    const startPt: WhiteboardPoint = {
+      x: Math.round(((startLocal.x - pan.x) / zoom) * 10) / 10,
+      y: Math.round(((startLocal.y - pan.y) / zoom) * 10) / 10,
+    };
+
     dragStateRef.current = {
       kind: 'resize',
       handle,
-      startPt: toWorldPoint(e),
-      origEl: selectedElement,
-      origBox: selectedBounds,
+      startPt,
+      origEl,
+      origBox,
     };
+    let latestBox: BBox = { ...origBox };
+
+    const onWindowMove = (ev: PointerEvent) => {
+      const rect = canvasRef.current?.getBoundingClientRect() || containerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const local = clientToLocalCoords(ev.clientX, ev.clientY, rect, forceRotated);
+      const wx = Math.round(((local.x - pan.x) / zoom) * 10) / 10;
+      const wy = Math.round(((local.y - pan.y) / zoom) * 10) / 10;
+      let { x1, y1, x2, y2 } = origBox;
+      if (handle.includes('w')) x1 = Math.min(x2 - 24, wx);
+      if (handle.includes('e')) x2 = Math.max(x1 + 24, wx);
+      if (handle.includes('n')) y1 = Math.min(y2 - 24, wy);
+      if (handle.includes('s')) y2 = Math.max(y1 + 24, wy);
+      latestBox = { x1, y1, x2, y2 };
+      dragPreviewElRef.current = resizeElementFromBounds(origEl, origBox, latestBox);
+      syncSelectionBoxDom(latestBox);
+      scheduleActiveOverlay();
+    };
+
+    const finishResize = () => {
+      window.removeEventListener('pointermove', onWindowMove);
+      window.removeEventListener('pointerup', finishResize);
+      window.removeEventListener('pointercancel', finishResize);
+      const committed = dragPreviewElRef.current;
+      dragStateRef.current = null;
+      dragPreviewElRef.current = null;
+      scheduleActiveOverlay();
+      if (committed) {
+        replaceElement(committed, true);
+      }
+    };
+
+    window.addEventListener('pointermove', onWindowMove, { passive: true });
+    window.addEventListener('pointerup', finishResize);
+    window.addEventListener('pointercancel', finishResize);
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -2601,14 +2683,23 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       if (ds.kind === 'move') {
         const dx = pt.x - ds.startPt.x;
         const dy = pt.y - ds.startPt.y;
-        dragPreviewElRef.current = translateElement(ds.origEl, dx, dy);
+        const moved = translateElement(ds.origEl, dx, dy);
+        dragPreviewElRef.current = moved;
+        syncSelectionBoxDom({
+          x1: ds.origBox.x1 + dx,
+          y1: ds.origBox.y1 + dy,
+          x2: ds.origBox.x2 + dx,
+          y2: ds.origBox.y2 + dy,
+        });
       } else if (ds.kind === 'resize' && ds.handle) {
         let { x1, y1, x2, y2 } = ds.origBox;
         if (ds.handle.includes('w')) x1 = Math.min(x2 - 24, pt.x);
         if (ds.handle.includes('e')) x2 = Math.max(x1 + 24, pt.x);
         if (ds.handle.includes('n')) y1 = Math.min(y2 - 24, pt.y);
         if (ds.handle.includes('s')) y2 = Math.max(y1 + 24, pt.y);
-        dragPreviewElRef.current = resizeElementFromBounds(ds.origEl, ds.origBox, { x1, y1, x2, y2 });
+        const nextBox = { x1, y1, x2, y2 };
+        dragPreviewElRef.current = resizeElementFromBounds(ds.origEl, ds.origBox, nextBox);
+        syncSelectionBoxDom(nextBox);
       }
       scheduleActiveOverlay();
       return;
@@ -3011,7 +3102,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   };
 
   // Multi-page PDF import -> auto-creates 1 landscape page per PDF page (dark letterbox bars for portrait!)
-  const importPdfFile = async (file: File) => {
+  const importPdfFile = async (file: File, sourceResourceId?: string) => {
     if (!isTeacher) return;
     const remainingSlots = MAX_PAGES - pages.length;
     if (remainingSlots <= 0) {
@@ -3034,8 +3125,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         return;
       }
 
-      const containerW = containerRef.current?.clientWidth || 960;
-      const containerH = containerRef.current?.clientHeight || 540;
+      const containerW = Math.max(640, containerRef.current?.clientWidth || 960);
+      const containerH = Math.max(360, containerRef.current?.clientHeight || 540);
       const fit = computeImageFitBox(1600, 900, containerW, containerH);
 
       const newBoardPages: WhiteboardPage[] = [];
@@ -3071,6 +3162,10 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         newBoardPages.push(boardPage);
       }
 
+      if (sourceResourceId) {
+        importedResourceIdsRef.current.add(sourceResourceId);
+      }
+
       const firstNewIdx = pages.length;
       const nextPages = [...pages, ...newBoardPages];
       setPages(nextPages);
@@ -3089,6 +3184,46 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       setImportingStatus(null);
     }
   };
+
+  const importPdfFromResource = async (res: BoardClassResource) => {
+    if (!isTeacher || importingResourceRef.current) return;
+    importingResourceRef.current = true;
+    try {
+      setImportingStatus(`Loading pre-class PDF: ${res.name}...`);
+      const response = await fetch(res.fileUrl);
+      if (!response.ok) throw new Error(`Failed to fetch PDF (${response.status})`);
+      const blob = await response.blob();
+      if (!blob || blob.size === 0) throw new Error('Attached PDF file is empty.');
+      const pdfName = /\.pdf$/i.test(res.name) ? res.name : `${res.name}.pdf`;
+      const file = new File([blob], pdfName, { type: 'application/pdf' });
+      await importPdfFile(file, res.id);
+    } catch (err: any) {
+      console.warn('Pre-class PDF auto-import error:', err);
+      setSmartError(`Could not auto-load "${res.name}" onto pages. Open it from Class Notes or import manually.`);
+      setImportingStatus(null);
+    } finally {
+      importingResourceRef.current = false;
+    }
+  };
+
+  // Automatically load pre-class attached PDFs page-by-page onto the teacher's whiteboard once hydrated
+  useEffect(() => {
+    if (!isTeacher || classResources.length === 0) return;
+    if (!hasHydratedRemoteRef.current) return;
+    const pdfResources = classResources.filter(
+      (r) =>
+        (r.fileType?.toLowerCase().includes('pdf') ||
+          /\.pdf(\?|$)/i.test(r.fileUrl || '') ||
+          /\.pdf$/i.test(r.name || '')) &&
+        r.fileUrl &&
+        !importedResourceIdsRef.current.has(r.id)
+    );
+    if (pdfResources.length === 0 || importingResourceRef.current) return;
+    const nextPdf = pdfResources[0];
+    importedResourceIdsRef.current.add(nextPdf.id);
+    void importPdfFromResource(nextPdf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isTeacher, classResources, boardHydratedTick]);
 
   // Single or multi-image import onto current/new pages
   const uploadBoardImageFile = async (file: File, addOnNewPage = false) => {
@@ -3726,6 +3861,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       {/* Selection Frame + Corner Resize Handles + Floating Action Bar (Select Tool) */}
       {isTeacher && tool === 'select' && selectedElement && selectedBounds && (
         <div
+          ref={selectionBoxRef}
           data-no-autohide
           className="pointer-events-none absolute z-[15]"
           style={{
@@ -3737,20 +3873,22 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         >
           <div className="w-full h-full border-2 border-blue-500 rounded-md shadow-[0_0_0_1px_rgba(255,255,255,0.65)]" />
 
-          {/* Corner Resize Handles */}
+          {/* Corner Resize Handles (generous touch-friendly hit targets) */}
           {(['nw', 'ne', 'sw', 'se'] as ResizeHandle[]).map((h) => (
             <button
               key={h}
               type="button"
               onPointerDown={(e) => startResizeHandle(e, h)}
               aria-label={`Resize ${h}`}
-              className={`pointer-events-auto absolute w-4 h-4 rounded-full bg-white border-2 border-blue-600 shadow-md ${
-                h === 'nw' ? '-top-2 -left-2 cursor-nwse-resize' :
-                h === 'ne' ? '-top-2 -right-2 cursor-nesw-resize' :
-                h === 'sw' ? '-bottom-2 -left-2 cursor-nesw-resize' :
-                '-bottom-2 -right-2 cursor-nwse-resize'
+              className={`pointer-events-auto touch-none absolute w-9 h-9 flex items-center justify-center ${
+                h === 'nw' ? '-top-4.5 -left-4.5 cursor-nwse-resize' :
+                h === 'ne' ? '-top-4.5 -right-4.5 cursor-nesw-resize' :
+                h === 'sw' ? '-bottom-4.5 -left-4.5 cursor-nesw-resize' :
+                '-bottom-4.5 -right-4.5 cursor-nwse-resize'
               }`}
-            />
+            >
+              <span className="w-4 h-4 rounded-full bg-white border-2 border-blue-600 shadow-md transition-transform active:scale-125" />
+            </button>
           ))}
 
           {/* Floating Contextual Actions Bar */}
@@ -3990,6 +4128,10 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
             <div className="space-y-1.5 overflow-y-auto pr-1">
               {classResources.map((res) => {
                 const isImg = res.fileType?.startsWith('image/') || /\.(png|jpe?g|webp|gif)(\?|$)/i.test(res.fileUrl);
+                const isPdf =
+                  res.fileType?.toLowerCase().includes('pdf') ||
+                  /\.pdf(\?|$)/i.test(res.fileUrl || '') ||
+                  /\.pdf$/i.test(res.name || '');
                 return (
                   <div
                     key={res.id}
@@ -4007,6 +4149,28 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                       >
                         Drop
                       </button>
+                    ) : isPdf && isTeacher ? (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            importedResourceIdsRef.current.add(res.id);
+                            void importPdfFromResource(res);
+                            setShowResourcesDrawer(false);
+                          }}
+                          className="px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-[10px] font-bold cursor-pointer"
+                        >
+                          Pages
+                        </button>
+                        <a
+                          href={res.fileUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[10px] font-bold"
+                        >
+                          Open
+                        </a>
+                      </div>
                     ) : (
                       <a
                         href={res.fileUrl}

@@ -329,3 +329,55 @@ export async function verifyFirebaseOwnerIdToken(
     return { valid: false };
   }
 }
+
+export async function verifyAnyFirebaseIdToken(
+  idToken: string,
+  expectedProjectId: string
+): Promise<{ valid: boolean; email?: string; uid?: string; name?: string; picture?: string }> {
+  try {
+    const parts = String(idToken || '').split('.');
+    if (parts.length !== 3) return { valid: false };
+
+    const header = JSON.parse(base64UrlDecode(parts[0]).toString('utf8')) as { alg?: string; kid?: string };
+    const payload = JSON.parse(base64UrlDecode(parts[1]).toString('utf8')) as {
+      aud?: string;
+      iss?: string;
+      exp?: number;
+      sub?: string;
+      email?: string;
+      email_verified?: boolean;
+      name?: string;
+      picture?: string;
+    };
+
+    if (header.alg !== 'RS256' || !header.kid) return { valid: false };
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!payload.exp || payload.exp < nowSec) return { valid: false };
+    if (expectedProjectId) {
+      if (payload.aud !== expectedProjectId) return { valid: false };
+      if (payload.iss !== `https://securetoken.google.com/${expectedProjectId}`) return { valid: false };
+    }
+    if (!payload.sub || !payload.email) return { valid: false };
+
+    const certs = await getGoogleSecureTokenCerts();
+    const cert = certs[header.kid];
+    if (!cert) return { valid: false };
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    verifier.end();
+    const signature = base64UrlDecode(parts[2]);
+    const ok = verifier.verify(cert, signature);
+    if (!ok) return { valid: false };
+
+    return {
+      valid: true,
+      email: payload.email.toLowerCase(),
+      uid: payload.sub,
+      name: typeof payload.name === 'string' ? payload.name.slice(0, 60) : undefined,
+      picture: typeof payload.picture === 'string' ? payload.picture.slice(0, 400) : undefined,
+    };
+  } catch {
+    return { valid: false };
+  }
+}

@@ -27,6 +27,7 @@ import {
 } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { EmptyState } from '../design-system';
+import { normalizeClassLevel } from '../lib/constants';
 
 type TeacherSection =
   | 'overview'
@@ -84,7 +85,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const subjectIdLower = (activeAssignment?.subjectId || '').toLowerCase();
   const subjectNameLower = subjectName.toLowerCase();
   const classLevel = activeAssignment?.classLevel || '';
-  const classLevelLower = classLevel.toLowerCase();
+  const classLevelNorm = normalizeClassLevel(classLevel);
   const stream = activeAssignment?.stream || '';
   const batchId = activeAssignment?.batchId || '';
 
@@ -92,12 +93,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   const scopedDoubts = doubts.filter(
     (d) =>
       (d.subjectId || '').toLowerCase() === subjectIdLower &&
-      (!d.classLevel || d.classLevel.toLowerCase() === classLevelLower)
+      (!d.classLevel || normalizeClassLevel(d.classLevel) === classLevelNorm)
   );
   const scopedClasses = liveClasses.filter(
     (c) =>
       (c.subjectId || '').toLowerCase() === subjectIdLower &&
-      (c.classLevel || '').toLowerCase() === classLevelLower
+      normalizeClassLevel(c.classLevel) === classLevelNorm
   );
   const scopedRecordings = scopedClasses.filter((c) => c.status === 'AVAILABLE' || Boolean(c.recordingUrl));
   const scopedMaterials = materials.filter(

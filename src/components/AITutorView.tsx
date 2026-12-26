@@ -1061,7 +1061,7 @@ Please diagnose the student misconception clearly. Explain why this is a common 
         </div>
         </div>
       </header>
-      <div className="flex-1 max-w-4xl w-full mx-auto px-3 sm:px-6 pt-4 pb-48 space-y-4">
+      <div className="flex-1 max-w-4xl w-full mx-auto px-3 sm:px-6 pt-4 pb-36 space-y-4">
 
         {/* Helpful Gemini Key Notice (only shown if server reports aiConfigured === false) */}
         {aiConfigured === false && (
@@ -1397,8 +1397,8 @@ Please diagnose the student misconception clearly. Explain why this is a common 
             </div>
           )}
 
-          {/* COMPACT DOCKED COMPOSER (cleanly positioned above BottomNav, zero overlap) */}
-          <div className="fixed bottom-[74px] sm:bottom-[80px] left-2.5 right-2.5 max-w-4xl mx-auto z-30">
+          {/* COMPACT DOCKED COMPOSER (flush to bottom edge in fullscreen AI Tutor) */}
+          <div className="fixed bottom-2.5 sm:bottom-3.5 pb-safe left-2.5 right-2.5 max-w-4xl mx-auto z-30">
             {/* Compact Mode Row */}
             <div className="flex items-center gap-1.5 mb-1.5 px-1 overflow-x-auto scrollbar-none">
               {(
