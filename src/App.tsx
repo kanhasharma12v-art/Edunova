@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   collection,
   onSnapshot,
@@ -7,8 +7,11 @@ import {
   deleteDoc,
   doc,
   getDocs,
+  query,
+  limit,
 } from 'firebase/firestore';
 import { db } from './lib/firebase';
+import { matchesStudentClass, normalizeClassLevel } from './lib/constants';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { Navbar } from './components/Navbar';
@@ -27,7 +30,6 @@ import { ProfileView } from './components/ProfileView';
 import { AskDoubtModal } from './components/AskDoubtModal';
 import { TeacherSolutionModal } from './components/TeacherSolutionModal';
 import { DoubtDetailModal } from './components/DoubtDetailModal';
-import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { NotificationsModal } from './components/NotificationsModal';
 import { LiveClassesView } from './components/LiveClassesView';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -44,6 +46,8 @@ import {
   BookmarkItem,
   TopicItem,
   LiveClass,
+  SubjectFolder,
+  ChapterFolder,
 } from './types';
 
 function MainApp() {
@@ -70,7 +74,15 @@ function MainApp() {
   const [aiInitialTab, setAiInitialTab] = useState<'doubt' | 'flashcards' | 'quiz' | 'mistakes'>('doubt');
   const [solutions, setSolutions] = useState<Solution[]>([]);
   const [flashcards, setFlashcards] = useState<Flashcard[]>([]);
-  const [quizzes, setQuizzes] = useState<Quiz[]>([]);
+  const [quizzes, setQuizzes] = useState<Quiz[]>(() => {
+    try {
+      const raw = localStorage.getItem('edunova_quizzes_v1');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
   const [quizAttempts, setQuizAttempts] = useState<QuizAttempt[]>([]);
   const [mistakes, setMistakes] = useState<MistakeItem[]>(() => {
     try {
@@ -81,11 +93,46 @@ function MainApp() {
       return [];
     }
   });
-  const [materials, setMaterials] = useState<StudyMaterial[]>([]);
+  const [materials, setMaterials] = useState<StudyMaterial[]>(() => {
+    try {
+      const raw = localStorage.getItem('edunova_materials_v1');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
   const [topics, setTopics] = useState<TopicItem[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [liveClasses, setLiveClasses] = useState<LiveClass[]>([]);
+  const [subjectFolders, setSubjectFolders] = useState<SubjectFolder[]>(() => {
+    try {
+      const raw = localStorage.getItem('edunova_subject_folders_v1');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [chapterFolders, setChapterFolders] = useState<ChapterFolder[]>(() => {
+    try {
+      const raw = localStorage.getItem('edunova_chapter_folders_v1');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const deletedLibraryIdsRef = useRef<Set<string>>((() => {
+    try {
+      const raw = localStorage.getItem('edunova_library_deleted_ids_v1');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+    } catch {
+      return new Set();
+    }
+  })());
 
   // Modals
   const [isAskDoubtOpen, setIsAskDoubtOpen] = useState(false);
@@ -94,9 +141,10 @@ function MainApp() {
   const [isSolutionModalOpen, setIsSolutionModalOpen] = useState(false);
   const [selectedDoubtDetail, setSelectedDoubtDetail] = useState<Doubt | null>(null);
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
-  const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [isLiveClassroomOpen, setIsLiveClassroomOpen] = useState(false);
+  const [isLibraryFullScreen, setIsLibraryFullScreen] = useState(false);
+  const [focusedMaterialId, setFocusedMaterialId] = useState<string | null>(null);
 
   // Persistent Notification Read Tracking (localStorage + Firestore + Backend)
   const getReadStorageKey = () => `edunova_read_notif_ids_${userProfile?.id || role || 'anon'}`;
@@ -227,8 +275,17 @@ function MainApp() {
       }
       const prevRank = statusRank(prev.status);
       const nextRank = statusRank(item.status);
+      const mergedDeleteFlags = {
+        studentDeleted: Boolean(prev.studentDeleted || item.studentDeleted),
+        studentDeletedAt: item.studentDeletedAt || prev.studentDeletedAt || null,
+        teacherDeleted: Boolean(prev.teacherDeleted || item.teacherDeleted),
+        teacherDeletedAt: item.teacherDeletedAt || prev.teacherDeletedAt || null,
+        adminDeleted: Boolean(prev.adminDeleted || item.adminDeleted),
+        deletedAt: item.deletedAt || prev.deletedAt || null,
+        fullyDeletedAt: item.fullyDeletedAt || prev.fullyDeletedAt || null,
+      };
       if (nextRank > prevRank) {
-        byId.set(item.id, { ...prev, ...item });
+        byId.set(item.id, { ...prev, ...item, ...mergedDeleteFlags });
       } else if (nextRank === prevRank) {
         byId.set(item.id, {
           ...item,
@@ -239,7 +296,7 @@ function MainApp() {
           teacherId: item.teacherId || prev.teacherId,
           teacherName: item.teacherName || prev.teacherName,
           helpful: item.helpful ?? prev.helpful,
-          studentDeleted: Boolean(prev.studentDeleted || item.studentDeleted),
+          ...mergedDeleteFlags,
         });
       } else {
         // Keep higher-ranked status (e.g. solved never overwritten by stale pending)
@@ -251,7 +308,7 @@ function MainApp() {
           teacherId: prev.teacherId || item.teacherId,
           teacherName: prev.teacherName || item.teacherName,
           helpful: item.helpful ?? prev.helpful,
-          studentDeleted: Boolean(prev.studentDeleted || item.studentDeleted),
+          ...mergedDeleteFlags,
         });
       }
     };
@@ -259,13 +316,25 @@ function MainApp() {
     for (const d of incoming) applyItem(d);
     for (const [id, d] of byId.entries()) {
       const cached = cache[id];
-      if (cached && statusRank(cached.status) >= statusRank(d.status)) {
-        byId.set(id, { ...d, ...cached });
+      if (cached) {
+        const useCachedStatus = statusRank(cached.status) >= statusRank(d.status);
+        byId.set(id, {
+          ...d,
+          ...(useCachedStatus ? cached : {}),
+          // Always preserve sticky deletion flags from local cache
+          studentDeleted: Boolean(d.studentDeleted || cached.studentDeleted),
+          studentDeletedAt: d.studentDeletedAt || cached.studentDeletedAt || null,
+          teacherDeleted: Boolean(d.teacherDeleted || cached.teacherDeleted),
+          teacherDeletedAt: d.teacherDeletedAt || cached.teacherDeletedAt || null,
+          adminDeleted: Boolean(d.adminDeleted || cached.adminDeleted),
+          deletedAt: d.deletedAt || cached.deletedAt || null,
+          fullyDeletedAt: d.fullyDeletedAt || cached.fullyDeletedAt || null,
+        });
       }
     }
-    return Array.from(byId.values()).sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
+    return Array.from(byId.values())
+      .filter((d) => !d.adminDeleted && !d.fullyDeletedAt)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   };
 
   const mergeSolutions = (base: Solution[], incoming: Solution[]): Solution[] => {
@@ -326,6 +395,13 @@ function MainApp() {
         if (!res.ok || !ct.includes('application/json') || cancelledSync) return;
         const data = await res.json();
         if (cancelledSync) return;
+        if (Array.isArray(data.deletedDoubtIds) && data.deletedDoubtIds.length > 0) {
+          const delSet = new Set<string>(data.deletedDoubtIds.map(String));
+          for (const id of delSet) {
+            writeDoubtStatusCache(id, { adminDeleted: true, fullyDeletedAt: new Date().toISOString() });
+          }
+          setDoubts((prev) => prev.filter((d) => !delSet.has(d.id)));
+        }
         if (Array.isArray(data.solutions) && data.solutions.length > 0) {
           setSolutions((prev) => mergeSolutions(prev, data.solutions));
         }
@@ -363,7 +439,44 @@ function MainApp() {
       (err) => console.warn('Topics realtime notice:', err)
     );
 
-    // 5. Materials listener
+    const persistLibraryDeletedIds = () => {
+      try {
+        const bounded = Array.from(deletedLibraryIdsRef.current).slice(-500);
+        localStorage.setItem('edunova_library_deleted_ids_v1', JSON.stringify(bounded));
+      } catch {}
+    };
+
+    const mergeLibraryById = <T extends { id: string; createdAt?: string; updatedAt?: string }>(
+      prev: T[],
+      incoming: T[],
+      storageKey: string,
+      sortNewest = false
+    ): T[] => {
+      const deleted = deletedLibraryIdsRef.current;
+      const byId = new Map<string, T>();
+      for (const item of prev) {
+        if (item?.id && !deleted.has(item.id)) byId.set(item.id, item);
+      }
+      for (const item of incoming) {
+        if (!item?.id || deleted.has(item.id)) continue;
+        const existing = byId.get(item.id);
+        if (!existing) {
+          byId.set(item.id, item);
+        } else {
+          const prevTs = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+          const nextTs = new Date(item.updatedAt || item.createdAt || 0).getTime();
+          byId.set(item.id, nextTs >= prevTs ? { ...existing, ...item } : { ...item, ...existing });
+        }
+      }
+      const next = Array.from(byId.values());
+      if (sortNewest) {
+        next.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+      }
+      try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch {}
+      return next;
+    };
+
+    // 5. Materials listener (merged so passcode-auth writes or server items are never wiped)
     const materialsUnsub = onSnapshot(
       collection(db, 'materials'),
       (snapshot) => {
@@ -371,10 +484,64 @@ function MainApp() {
         snapshot.forEach((docSnap) => {
           loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
         });
-        setMaterials(loaded);
+        if (loaded.length > 0) {
+          setMaterials((prev) => mergeLibraryById(prev, loaded, 'edunova_materials_v1', true));
+        }
       },
       (err) => console.warn('Materials realtime notice:', err)
     );
+
+    // 5b. Quizzes listener
+    const quizzesUnsub = onSnapshot(
+      collection(db, 'quizzes'),
+      (snapshot) => {
+        const loaded: Quiz[] = [];
+        snapshot.forEach((docSnap) => {
+          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
+        });
+        if (loaded.length > 0) {
+          setQuizzes((prev) => mergeLibraryById(prev, loaded, 'edunova_quizzes_v1', true));
+        }
+      },
+      (err) => console.warn('Quizzes realtime notice:', err)
+    );
+
+    // 5c. Authoritative backend Study Library sync (makes uploaded PDFs, folders, and teacher tests visible to everyone)
+    const syncLibraryFromServer = async () => {
+      try {
+        const res = await fetch('/api/library/sync', { headers: { Accept: 'application/json' }, cache: 'no-store' });
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json') || cancelledSync) return;
+        const data = await res.json();
+        if (cancelledSync) return;
+        if (Array.isArray(data.deletedIds) && data.deletedIds.length > 0) {
+          for (const id of data.deletedIds) deletedLibraryIdsRef.current.add(String(id));
+          persistLibraryDeletedIds();
+        }
+        if (Array.isArray(data.subjectFolders)) {
+          setSubjectFolders((prev) =>
+            mergeLibraryById(prev, data.subjectFolders, 'edunova_subject_folders_v1', false)
+          );
+        }
+        if (Array.isArray(data.chapterFolders)) {
+          setChapterFolders((prev) =>
+            mergeLibraryById(prev, data.chapterFolders, 'edunova_chapter_folders_v1', false)
+          );
+        }
+        if (Array.isArray(data.materials)) {
+          setMaterials((prev) =>
+            mergeLibraryById(prev, data.materials, 'edunova_materials_v1', true)
+          );
+        }
+        if (Array.isArray(data.quizzes)) {
+          setQuizzes((prev) =>
+            mergeLibraryById(prev, data.quizzes, 'edunova_quizzes_v1', true)
+          );
+        }
+      } catch {}
+    };
+    syncLibraryFromServer();
+    const libSyncTimer = setInterval(syncLibraryFromServer, 15000);
 
     // 6. Notifications listener
     const notifUnsub = onSnapshot(
@@ -403,16 +570,53 @@ function MainApp() {
       (err) => console.warn('LiveClasses realtime notice:', err)
     );
 
+    // 8. Hierarchical Subject & Chapter Folders listeners (merged with server + local cache)
+    const subjFoldersUnsub = onSnapshot(
+      collection(db, 'subjectFolders'),
+      (snapshot) => {
+        const loaded: SubjectFolder[] = [];
+        snapshot.forEach((docSnap) => {
+          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
+        });
+        if (loaded.length > 0) {
+          setSubjectFolders((prev) =>
+            mergeLibraryById(prev, loaded, 'edunova_subject_folders_v1', false)
+          );
+        }
+      },
+      (err) => console.warn('SubjectFolders realtime notice:', err)
+    );
+
+    const chapFoldersUnsub = onSnapshot(
+      collection(db, 'chapterFolders'),
+      (snapshot) => {
+        const loaded: ChapterFolder[] = [];
+        snapshot.forEach((docSnap) => {
+          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
+        });
+        if (loaded.length > 0) {
+          setChapterFolders((prev) =>
+            mergeLibraryById(prev, loaded, 'edunova_chapter_folders_v1', false)
+          );
+        }
+      },
+      (err) => console.warn('ChapterFolders realtime notice:', err)
+    );
+
     return () => {
       cancelledSync = true;
       clearInterval(syncTimer);
+      clearInterval(libSyncTimer);
       doubtsUnsub();
       solUnsub();
       fcUnsub();
       topicsUnsub();
       materialsUnsub();
+      quizzesUnsub();
       notifUnsub();
       liveUnsub();
+      subjFoldersUnsub();
+      chapFoldersUnsub();
     };
   }, []);
 
@@ -437,14 +641,7 @@ function MainApp() {
         const data = await res.json();
         if (cancelled) return;
         if (Array.isArray(data.doubts)) {
-          setDoubts((prev) => {
-            const byId = new Map<string, Doubt>();
-            for (const d of prev) byId.set(d.id, d);
-            for (const d of data.doubts) byId.set(d.id, d);
-            return Array.from(byId.values()).sort(
-              (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-            );
-          });
+          setDoubts((prev) => mergeDoubtsByPrecedence(prev, data.doubts));
         }
         if (Array.isArray(data.notifications)) {
           setNotifications(applyStoredReadState(data.notifications));
@@ -672,48 +869,116 @@ function MainApp() {
     }
   };
 
-  // Handler: Mark helpful
+  // Handler: Mark helpful (Optimistic UI with rollback on failure)
   const handleMarkHelpful = async (doubtId: string, helpful: boolean) => {
+    const previousDoubt = doubts.find((d) => d.id === doubtId);
     setDoubts((prev) => prev.map((d) => (d.id === doubtId ? { ...d, helpful } : d)));
     try {
       await updateDoc(doc(db, 'doubts', doubtId), { helpful });
     } catch {
-      // ignore
+      if (previousDoubt) {
+        setDoubts((prev) =>
+          prev.map((d) => (d.id === doubtId ? { ...d, helpful: previousDoubt.helpful } : d))
+        );
+      }
     }
   };
 
   // Handler: Delete / Remove Doubt
-  // Students can ONLY remove their own doubts (soft-deleted from personal view, preserved for Teacher & Admin)
-  // Teachers and Admins can hard delete from the portal
+  // Persists per-end soft deletion locally + server + Firestore so refreshes NEVER bring deleted items back.
+  // When deleted from all ends (or by admin), server sets fullyDeletedAt for permanent purge within 24h.
   const handleDeleteDoubt = async (doubtId: string) => {
     const targetDoubt = doubts.find((d) => d.id === doubtId);
     if (!targetDoubt) return;
+    const nowIso = new Date().toISOString();
 
     if (role === 'student') {
+      const effectiveStudentId = currentUser?.uid || userProfile?.id || 'student-demo-101';
       const isOwner =
-        targetDoubt.studentId === (userProfile?.id || 'student-demo-101') ||
-        targetDoubt.studentId === 'student-demo-101';
-      if (!isOwner) {
-        return;
-      }
-      // Soft delete: marks studentDeleted so question disappears from student view but remains in teacher/admin tabs
+        targetDoubt.studentId === effectiveStudentId ||
+        targetDoubt.studentId === userProfile?.id ||
+        targetDoubt.studentId === 'student-demo-101' ||
+        targetDoubt.studentId === 'student-user';
+      if (!isOwner) return;
+
+      writeDoubtStatusCache(doubtId, { studentDeleted: true, studentDeletedAt: nowIso });
       setDoubts((prev) =>
-        prev.map((d) => (d.id === doubtId ? { ...d, studentDeleted: true } : d))
+        prev.map((d) => (d.id === doubtId ? { ...d, studentDeleted: true, studentDeletedAt: nowIso } : d))
       );
-      try {
-        await updateDoc(doc(db, 'doubts', doubtId), { studentDeleted: true });
-      } catch (err) {
-        console.warn('Firestore doubt soft-delete notice:', err);
-      }
-    } else {
-      setDoubts((prev) => prev.filter((d) => d.id !== doubtId));
-      setSolutions((prev) => prev.filter((s) => s.doubtId !== doubtId));
-      try {
-        await deleteDoc(doc(db, 'doubts', doubtId));
-      } catch (err) {
-        console.warn('Firestore doubt delete notice:', err);
-      }
+
+      await Promise.allSettled([
+        fetch(`/api/doubts/${encodeURIComponent(doubtId)}/delete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            role: 'student',
+            studentId: targetDoubt.studentId,
+            subjectId: targetDoubt.subjectId,
+            subjectName: targetDoubt.subjectName,
+          }),
+        }).catch(() => {}),
+        updateDoc(doc(db, 'doubts', doubtId), {
+          studentDeleted: true,
+          studentDeletedAt: nowIso,
+        }).catch((err) => console.warn('Firestore doubt soft-delete notice:', err)),
+      ]);
+      return;
     }
+
+    if (role === 'teacher') {
+      writeDoubtStatusCache(doubtId, { teacherDeleted: true, teacherDeletedAt: nowIso });
+      setDoubts((prev) =>
+        prev.map((d) => (d.id === doubtId ? { ...d, teacherDeleted: true, teacherDeletedAt: nowIso } : d))
+      );
+      await Promise.allSettled([
+        fetch(`/api/doubts/${encodeURIComponent(doubtId)}/delete`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+          },
+          body: JSON.stringify({
+            role: 'teacher',
+            studentId: targetDoubt.studentId,
+            subjectId: targetDoubt.subjectId,
+            subjectName: targetDoubt.subjectName,
+          }),
+        }).catch(() => {}),
+        updateDoc(doc(db, 'doubts', doubtId), {
+          teacherDeleted: true,
+          teacherDeletedAt: nowIso,
+        }).catch((err) => console.warn('Firestore teacher doubt soft-delete notice:', err)),
+      ]);
+      return;
+    }
+
+    // Admin delete: hides from all ends immediately and marks fullyDeletedAt for 24h auto-purge
+    writeDoubtStatusCache(doubtId, {
+      adminDeleted: true,
+      teacherDeleted: true,
+      deletedAt: nowIso,
+      fullyDeletedAt: nowIso,
+    });
+    setDoubts((prev) => prev.filter((d) => d.id !== doubtId));
+    setSolutions((prev) => prev.filter((s) => s.doubtId !== doubtId));
+    await Promise.allSettled([
+      fetch(`/api/doubts/${encodeURIComponent(doubtId)}/delete`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+        },
+        body: JSON.stringify({
+          role: 'admin',
+          studentId: targetDoubt.studentId,
+          subjectId: targetDoubt.subjectId,
+          subjectName: targetDoubt.subjectName,
+        }),
+      }).catch(() => {}),
+      deleteDoc(doc(db, 'doubts', doubtId)).catch((err) =>
+        console.warn('Firestore doubt delete notice:', err)
+      ),
+    ]);
   };
 
   // Handler: Clean Slate / Purge All Seed & Uploaded Data from Backend Firestore
@@ -746,39 +1011,106 @@ function MainApp() {
     }
   };
 
+  // Helpers for Study Library multi-layer persistence (state + localStorage + server store + Firestore)
+  const getLibraryAuthHeaders = () => {
+    const token = sessionToken || (() => {
+      try { return localStorage.getItem('edunova_session_token') || ''; } catch { return ''; }
+    })();
+    return {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+  };
+
+  const persistMaterialsLocal = (next: StudyMaterial[]) => {
+    try { localStorage.setItem('edunova_materials_v1', JSON.stringify(next)); } catch {}
+  };
+
+  const persistQuizzesLocal = (next: Quiz[]) => {
+    try { localStorage.setItem('edunova_quizzes_v1', JSON.stringify(next)); } catch {}
+  };
+
+  const recordLibraryDeleted = (id: string) => {
+    deletedLibraryIdsRef.current.add(id);
+    try {
+      const bounded = Array.from(deletedLibraryIdsRef.current).slice(-500);
+      localStorage.setItem('edunova_library_deleted_ids_v1', JSON.stringify(bounded));
+    } catch {}
+  };
+
+  const unrecordLibraryDeleted = (id: string) => {
+    deletedLibraryIdsRef.current.delete(id);
+    try {
+      const bounded = Array.from(deletedLibraryIdsRef.current).slice(-500);
+      localStorage.setItem('edunova_library_deleted_ids_v1', JSON.stringify(bounded));
+    } catch {}
+  };
+
   // Handler: Add Material
   const handleAddMaterial = async (newMat: Omit<StudyMaterial, 'id' | 'createdAt'>) => {
+    const cleanMat = Object.fromEntries(
+      Object.entries(newMat).filter(([, v]) => v !== undefined)
+    ) as Omit<StudyMaterial, 'id' | 'createdAt'>;
     const full: StudyMaterial = {
       id: `mat-${Date.now()}`,
-      ...newMat,
+      ...cleanMat,
       createdAt: new Date().toISOString(),
     };
-    setMaterials((prev) => [full, ...prev]);
-    try {
-      await setDoc(doc(db, 'materials', full.id), full);
-    } catch (err) {
-      console.warn('Firestore material write notice:', err);
-    }
+    unrecordLibraryDeleted(full.id);
+    setMaterials((prev) => {
+      const next = [full, ...prev.filter((m) => m.id !== full.id)];
+      persistMaterialsLocal(next);
+      return next;
+    });
+    const serverTask = fetch('/api/library/materials', {
+      method: 'POST',
+      headers: getLibraryAuthHeaders(),
+      body: JSON.stringify(full),
+    }).catch((err) => console.warn('Server material write notice:', err));
+    const firestoreTask = setDoc(doc(db, 'materials', full.id), full).catch((err) =>
+      console.warn('Firestore material write notice:', err)
+    );
+    await Promise.allSettled([serverTask, firestoreTask]);
   };
 
   // Handler: Update Material (so errors/mistakes can be corrected)
   const handleUpdateMaterial = async (materialId: string, updates: Partial<StudyMaterial>) => {
-    setMaterials((prev) => prev.map((m) => (m.id === materialId ? { ...m, ...updates } : m)));
-    try {
-      await updateDoc(doc(db, 'materials', materialId), updates);
-    } catch (err) {
-      console.warn('Firestore material update notice:', err);
-    }
+    const cleanUpdates = Object.fromEntries(
+      Object.entries(updates).filter(([, v]) => v !== undefined)
+    ) as Partial<StudyMaterial>;
+    unrecordLibraryDeleted(materialId);
+    setMaterials((prev) => {
+      const next = prev.map((m) => (m.id === materialId ? { ...m, ...cleanUpdates } : m));
+      persistMaterialsLocal(next);
+      return next;
+    });
+    const serverTask = fetch(`/api/library/materials/${encodeURIComponent(materialId)}`, {
+      method: 'PATCH',
+      headers: getLibraryAuthHeaders(),
+      body: JSON.stringify(cleanUpdates),
+    }).catch((err) => console.warn('Server material update notice:', err));
+    const firestoreTask = updateDoc(doc(db, 'materials', materialId), cleanUpdates).catch((err) =>
+      console.warn('Firestore material update notice:', err)
+    );
+    await Promise.allSettled([serverTask, firestoreTask]);
   };
 
   // Handler: Delete Material (so mistakes can be deleted)
   const handleDeleteMaterial = async (materialId: string) => {
-    setMaterials((prev) => prev.filter((m) => m.id !== materialId));
-    try {
-      await deleteDoc(doc(db, 'materials', materialId));
-    } catch (err) {
-      console.warn('Firestore material delete notice:', err);
-    }
+    recordLibraryDeleted(materialId);
+    setMaterials((prev) => {
+      const next = prev.filter((m) => m.id !== materialId);
+      persistMaterialsLocal(next);
+      return next;
+    });
+    const serverTask = fetch(`/api/library/materials/${encodeURIComponent(materialId)}`, {
+      method: 'DELETE',
+      headers: getLibraryAuthHeaders(),
+    }).catch((err) => console.warn('Server material delete notice:', err));
+    const firestoreTask = deleteDoc(doc(db, 'materials', materialId)).catch((err) =>
+      console.warn('Firestore material delete notice:', err)
+    );
+    await Promise.allSettled([serverTask, firestoreTask]);
   };
 
   // Handler: Topic Add / Change / Delete (so unused/wrong topics can be removed or corrected)
@@ -825,26 +1157,95 @@ function MainApp() {
   };
 
   const handleDeleteQuiz = async (quizId: string) => {
-    setQuizzes((prev) => prev.filter((q) => q.id !== quizId));
-    try {
-      await deleteDoc(doc(db, 'quizzes', quizId));
-    } catch (err) {
-      console.warn('Firestore quiz delete notice:', err);
-    }
+    recordLibraryDeleted(quizId);
+    setQuizzes((prev) => {
+      const next = prev.filter((q) => q.id !== quizId);
+      persistQuizzesLocal(next);
+      return next;
+    });
+    const serverTask =
+      role === 'teacher' || role === 'admin'
+        ? fetch(`/api/library/quizzes/${encodeURIComponent(quizId)}`, {
+            method: 'DELETE',
+            headers: getLibraryAuthHeaders(),
+          }).catch((err) => console.warn('Server quiz delete notice:', err))
+        : Promise.resolve();
+    const firestoreTask = deleteDoc(doc(db, 'quizzes', quizId)).catch((err) =>
+      console.warn('Firestore quiz delete notice:', err)
+    );
+    await Promise.allSettled([serverTask, firestoreTask]);
   };
 
-  // Handler: Bookmarks
+  // Strictly per-user private Bookmarks (scoped by UID in localStorage + Firestore users/{uid}/bookmarks)
+  const activeBookmarkOwnerId = isAuthenticated ? (currentUser?.uid || userProfile?.id || '') : '';
+  const getBookmarksStorageKey = (ownerId: string) => `edunova_bookmarks_v1_${ownerId}`;
+
+  const persistBookmarksLocal = (ownerId: string, next: BookmarkItem[]) => {
+    if (!ownerId) return;
+    try {
+      localStorage.setItem(getBookmarksStorageKey(ownerId), JSON.stringify(next.slice(0, 200)));
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (!activeBookmarkOwnerId) {
+      setBookmarks([]);
+      return;
+    }
+
+    // Load immediately from this user's private localStorage bucket (never bleeds between accounts)
+    try {
+      const raw = localStorage.getItem(getBookmarksStorageKey(activeBookmarkOwnerId));
+      const parsed = raw ? JSON.parse(raw) : [];
+      setBookmarks(
+        Array.isArray(parsed)
+          ? parsed.filter((b: any) => b && b.userId === activeBookmarkOwnerId)
+          : []
+      );
+    } catch {
+      setBookmarks([]);
+    }
+
+    // Sync from strictly owner-scoped Firestore subcollection when signed in via Firebase Auth
+    if (!currentUser?.uid || currentUser.uid !== activeBookmarkOwnerId) return;
+    const bmCol = collection(db, 'users', currentUser.uid, 'bookmarks');
+    const unsub = onSnapshot(
+      query(bmCol, limit(200)),
+      (snapshot) => {
+        const loaded: BookmarkItem[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as BookmarkItem;
+          if (data && data.userId === currentUser.uid) {
+            loaded.push({ ...data, id: docSnap.id });
+          }
+        });
+        loaded.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        setBookmarks(loaded);
+        persistBookmarksLocal(currentUser.uid, loaded);
+      },
+      (err) => console.warn('Bookmarks sync notice:', err)
+    );
+    return () => unsub();
+  }, [activeBookmarkOwnerId, currentUser?.uid]);
+
+  // Handler: Bookmarks (strictly private to current authenticated account)
   const handleToggleBookmark = (item: Doubt | StudyMaterial) => {
+    if (!activeBookmarkOwnerId) return;
     const isMaterial = 'content' in item;
     const itemId = item.id;
-    const exists = bookmarks.some((b) => b.itemId === itemId);
+    const existing = bookmarks.find((b) => b.itemId === itemId && b.userId === activeBookmarkOwnerId);
 
-    if (exists) {
-      setBookmarks((prev) => prev.filter((b) => b.itemId !== itemId));
+    if (existing) {
+      const next = bookmarks.filter((b) => b.id !== existing.id);
+      setBookmarks(next);
+      persistBookmarksLocal(activeBookmarkOwnerId, next);
+      if (currentUser?.uid && currentUser.uid === activeBookmarkOwnerId) {
+        deleteDoc(doc(db, 'users', currentUser.uid, 'bookmarks', existing.id)).catch(() => {});
+      }
     } else {
       const newBm: BookmarkItem = {
-        id: `bm-${Date.now()}`,
-        userId: userProfile?.id || 'student-demo-101',
+        id: `bm_${itemId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)}`,
+        userId: activeBookmarkOwnerId,
         itemType: isMaterial ? 'material' : 'doubt',
         itemId,
         title: isMaterial ? (item as StudyMaterial).title : (item as Doubt).questionText.slice(0, 50),
@@ -853,7 +1254,22 @@ function MainApp() {
           : (item as Doubt).chapterTitle,
         createdAt: new Date().toISOString(),
       };
-      setBookmarks((prev) => [newBm, ...prev]);
+      const next = [newBm, ...bookmarks.filter((b) => b.id !== newBm.id)];
+      setBookmarks(next);
+      persistBookmarksLocal(activeBookmarkOwnerId, next);
+      if (currentUser?.uid && currentUser.uid === activeBookmarkOwnerId) {
+        setDoc(doc(db, 'users', currentUser.uid, 'bookmarks', newBm.id), newBm).catch(() => {});
+      }
+    }
+  };
+
+  const handleRemoveBookmark = (bmId: string) => {
+    if (!activeBookmarkOwnerId) return;
+    const next = bookmarks.filter((b) => b.id !== bmId);
+    setBookmarks(next);
+    persistBookmarksLocal(activeBookmarkOwnerId, next);
+    if (currentUser?.uid && currentUser.uid === activeBookmarkOwnerId) {
+      deleteDoc(doc(db, 'users', currentUser.uid, 'bookmarks', bmId)).catch(() => {});
     }
   };
 
@@ -887,18 +1303,174 @@ function MainApp() {
 
   // Handler: Quiz & Attempts
   const handleSaveQuiz = async (quizData: Omit<Quiz, 'id' | 'createdAt'>): Promise<Quiz> => {
+    const cleanQuiz = Object.fromEntries(
+      Object.entries(quizData).filter(([, v]) => v !== undefined)
+    ) as Omit<Quiz, 'id' | 'createdAt'>;
     const newQuiz: Quiz = {
       id: `quiz-${Date.now()}`,
-      ...quizData,
+      ...cleanQuiz,
       createdAt: new Date().toISOString(),
     };
-    setQuizzes((prev) => [newQuiz, ...prev]);
-    try {
-      await setDoc(doc(db, 'quizzes', newQuiz.id), newQuiz);
-    } catch (err) {
-      console.warn('Quiz write notice:', err);
-    }
+    unrecordLibraryDeleted(newQuiz.id);
+    setQuizzes((prev) => {
+      const next = [newQuiz, ...prev.filter((q) => q.id !== newQuiz.id)];
+      persistQuizzesLocal(next);
+      return next;
+    });
+    const serverTask =
+      role === 'teacher' || role === 'admin'
+        ? fetch('/api/library/quizzes', {
+            method: 'POST',
+            headers: getLibraryAuthHeaders(),
+            body: JSON.stringify(newQuiz),
+          }).catch((err) => console.warn('Server quiz write notice:', err))
+        : Promise.resolve();
+    const firestoreTask = setDoc(doc(db, 'quizzes', newQuiz.id), newQuiz).catch((err) =>
+      console.warn('Quiz write notice:', err)
+    );
+    await Promise.allSettled([serverTask, firestoreTask]);
     return newQuiz;
+  };
+
+  // Handlers: Hierarchical Study Library Folders (state + localStorage + server store + Firestore)
+  const stripUndefined = <T extends Record<string, any>>(obj: T): T =>
+    Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as T;
+
+  const saveSubjectFoldersLocal = (next: SubjectFolder[]) => {
+    try { localStorage.setItem('edunova_subject_folders_v1', JSON.stringify(next)); } catch {}
+  };
+
+  const saveChapterFoldersLocal = (next: ChapterFolder[]) => {
+    try { localStorage.setItem('edunova_chapter_folders_v1', JSON.stringify(next)); } catch {}
+  };
+
+  const handleAddSubjectFolder = async (folderData: Omit<SubjectFolder, 'id' | 'createdAt'>): Promise<SubjectFolder> => {
+    const newFolder: SubjectFolder = {
+      id: `subj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ...stripUndefined(folderData),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    unrecordLibraryDeleted(newFolder.id);
+    setSubjectFolders((prev) => {
+      const next = [...prev.filter((f) => f.id !== newFolder.id), newFolder];
+      saveSubjectFoldersLocal(next);
+      return next;
+    });
+    const serverTask = fetch('/api/library/folders/subject', {
+      method: 'POST',
+      headers: getLibraryAuthHeaders(),
+      body: JSON.stringify(newFolder),
+    }).catch((err) => console.warn('Server SubjectFolder write notice:', err));
+    const firestoreTask = setDoc(doc(db, 'subjectFolders', newFolder.id), newFolder).catch((err) =>
+      console.warn('SubjectFolder write notice:', err)
+    );
+    await Promise.allSettled([serverTask, firestoreTask]);
+    return newFolder;
+  };
+
+  const handleUpdateSubjectFolder = async (folderId: string, updates: Partial<SubjectFolder>) => {
+    const clean = stripUndefined({ ...updates, updatedAt: new Date().toISOString() });
+    unrecordLibraryDeleted(folderId);
+    setSubjectFolders((prev) => {
+      const next = prev.map((f) => (f.id === folderId ? { ...f, ...clean } : f));
+      saveSubjectFoldersLocal(next);
+      return next;
+    });
+    const serverTask = fetch(`/api/library/folders/subject/${encodeURIComponent(folderId)}`, {
+      method: 'PATCH',
+      headers: getLibraryAuthHeaders(),
+      body: JSON.stringify(clean),
+    }).catch((err) => console.warn('Server SubjectFolder update notice:', err));
+    const firestoreTask = updateDoc(doc(db, 'subjectFolders', folderId), clean).catch((err) =>
+      console.warn('SubjectFolder update notice:', err)
+    );
+    await Promise.allSettled([serverTask, firestoreTask]);
+  };
+
+  const handleDeleteSubjectFolder = async (folderId: string) => {
+    recordLibraryDeleted(folderId);
+    const childIds = chapterFolders.filter((c) => c.subjectFolderId === folderId).map((c) => c.id);
+    childIds.forEach(recordLibraryDeleted);
+    setSubjectFolders((prev) => {
+      const next = prev.filter((f) => f.id !== folderId);
+      saveSubjectFoldersLocal(next);
+      return next;
+    });
+    setChapterFolders((prev) => {
+      const next = prev.filter((c) => c.subjectFolderId !== folderId);
+      saveChapterFoldersLocal(next);
+      return next;
+    });
+    const serverTask = fetch(`/api/library/folders/subject/${encodeURIComponent(folderId)}`, {
+      method: 'DELETE',
+      headers: getLibraryAuthHeaders(),
+    }).catch((err) => console.warn('Server SubjectFolder delete notice:', err));
+    const firestoreTask = deleteDoc(doc(db, 'subjectFolders', folderId)).catch((err) =>
+      console.warn('SubjectFolder delete notice:', err)
+    );
+    await Promise.allSettled([serverTask, firestoreTask]);
+  };
+
+  const handleAddChapterFolder = async (folderData: Omit<ChapterFolder, 'id' | 'createdAt'>): Promise<ChapterFolder> => {
+    const newFolder: ChapterFolder = {
+      id: `chap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ...stripUndefined(folderData),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    unrecordLibraryDeleted(newFolder.id);
+    setChapterFolders((prev) => {
+      const next = [...prev.filter((c) => c.id !== newFolder.id), newFolder];
+      saveChapterFoldersLocal(next);
+      return next;
+    });
+    const serverTask = fetch('/api/library/folders/chapter', {
+      method: 'POST',
+      headers: getLibraryAuthHeaders(),
+      body: JSON.stringify(newFolder),
+    }).catch((err) => console.warn('Server ChapterFolder write notice:', err));
+    const firestoreTask = setDoc(doc(db, 'chapterFolders', newFolder.id), newFolder).catch((err) =>
+      console.warn('ChapterFolder write notice:', err)
+    );
+    await Promise.allSettled([serverTask, firestoreTask]);
+    return newFolder;
+  };
+
+  const handleUpdateChapterFolder = async (folderId: string, updates: Partial<ChapterFolder>) => {
+    const clean = stripUndefined({ ...updates, updatedAt: new Date().toISOString() });
+    unrecordLibraryDeleted(folderId);
+    setChapterFolders((prev) => {
+      const next = prev.map((c) => (c.id === folderId ? { ...c, ...clean } : c));
+      saveChapterFoldersLocal(next);
+      return next;
+    });
+    const serverTask = fetch(`/api/library/folders/chapter/${encodeURIComponent(folderId)}`, {
+      method: 'PATCH',
+      headers: getLibraryAuthHeaders(),
+      body: JSON.stringify(clean),
+    }).catch((err) => console.warn('Server ChapterFolder update notice:', err));
+    const firestoreTask = updateDoc(doc(db, 'chapterFolders', folderId), clean).catch((err) =>
+      console.warn('ChapterFolder update notice:', err)
+    );
+    await Promise.allSettled([serverTask, firestoreTask]);
+  };
+
+  const handleDeleteChapterFolder = async (folderId: string) => {
+    recordLibraryDeleted(folderId);
+    setChapterFolders((prev) => {
+      const next = prev.filter((c) => c.id !== folderId);
+      saveChapterFoldersLocal(next);
+      return next;
+    });
+    const serverTask = fetch(`/api/library/folders/chapter/${encodeURIComponent(folderId)}`, {
+      method: 'DELETE',
+      headers: getLibraryAuthHeaders(),
+    }).catch((err) => console.warn('Server ChapterFolder delete notice:', err));
+    const firestoreTask = deleteDoc(doc(db, 'chapterFolders', folderId)).catch((err) =>
+      console.warn('ChapterFolder delete notice:', err)
+    );
+    await Promise.allSettled([serverTask, firestoreTask]);
   };
 
   const persistMistakesLocal = (next: MistakeItem[]) => {
@@ -1013,33 +1585,74 @@ function MainApp() {
     quizzesAttempted: quizzesAttemptedCount,
   };
 
-  // Role-based strict scoping for Teachers (zero access to other subjects)
+  // Role-based strict scoping for Teachers & Students (zero cross-class or deleted data leaks)
   const activeSubjectIdLower = (activeAssignment?.subjectId || '').toLowerCase();
   const activeSubjectNameLower = (activeAssignment?.subjectName || '').toLowerCase();
   const activeClassLevelLower = (activeAssignment?.classLevel || '').toLowerCase();
+  const studentGrade = userProfile?.grade || 'Class 11';
 
   const scopedDoubtsForRole =
     role === 'teacher' && activeAssignment
       ? doubts.filter(
           (d) =>
+            !d.teacherDeleted &&
+            !d.adminDeleted &&
+            !d.fullyDeletedAt &&
             (d.subjectId || '').toLowerCase() === activeSubjectIdLower &&
-            (!d.classLevel || d.classLevel.toLowerCase() === activeClassLevelLower)
+            (!d.classLevel || normalizeClassLevel(d.classLevel) === normalizeClassLevel(activeClassLevelLower))
         )
-      : doubts;
+      : role === 'student'
+      ? doubts.filter((d) => !d.studentDeleted && !d.adminDeleted && !d.fullyDeletedAt)
+      : doubts.filter((d) => !d.adminDeleted && !d.fullyDeletedAt);
 
   const scopedLiveClassesForRole =
     role === 'teacher' && activeAssignment
       ? liveClasses.filter(
           (c) =>
             (c.subjectId || '').toLowerCase() === activeSubjectIdLower &&
-            (c.classLevel || '').toLowerCase() === activeClassLevelLower
+            normalizeClassLevel(c.classLevel) === normalizeClassLevel(activeClassLevelLower)
         )
+      : role === 'student'
+      ? liveClasses.filter((c) => matchesStudentClass(c.classLevel ? [c.classLevel] : [], studentGrade, { allowUnscoped: false }))
       : liveClasses;
+
+  const scopedSubjectFoldersForRole =
+    role === 'student'
+      ? subjectFolders.filter((f) => matchesStudentClass(f.classLevels, studentGrade, { allowUnscoped: false }))
+      : subjectFolders;
+
+  const scopedSubjectFolderIds = new Set(scopedSubjectFoldersForRole.map((f) => f.id));
+  const scopedChapterFoldersForRole =
+    role === 'student'
+      ? chapterFolders.filter((c) => scopedSubjectFolderIds.has(c.subjectFolderId))
+      : chapterFolders;
 
   const scopedMaterialsForRole =
     role === 'teacher' && activeAssignment
-      ? materials.filter((m) => (m.subject || '').toLowerCase() === activeSubjectNameLower)
+      ? materials.filter((m) => {
+          if (m.subjectFolderId) return true;
+          const mSubj = (m.subject || '').trim().toLowerCase();
+          if (!mSubj || !activeSubjectNameLower) return true;
+          return (
+            mSubj === activeSubjectNameLower ||
+            mSubj.includes(activeSubjectNameLower) ||
+            activeSubjectNameLower.includes(mSubj)
+          );
+        })
+      : role === 'student'
+      ? materials.filter((m) => {
+          if (m.subjectFolderId && scopedSubjectFolderIds.has(m.subjectFolderId)) return true;
+          return matchesStudentClass(m.classLevels, studentGrade, { allowUnscoped: false });
+        })
       : materials;
+
+  const scopedQuizzesForRole =
+    role === 'student'
+      ? quizzes.filter((q) => {
+          if (q.subjectFolderId && scopedSubjectFolderIds.has(q.subjectFolderId)) return true;
+          return matchesStudentClass(q.classLevel ? [q.classLevel] : [], studentGrade, { allowUnscoped: false });
+        })
+      : quizzes;
 
   const scopedNotificationsForRole =
     role === 'teacher' && activeAssignment
@@ -1139,14 +1752,16 @@ function MainApp() {
     );
   }
 
-  const hideAppChrome = isLiveClassroomOpen && currentTab === 'live';
+  const hideAppChrome =
+    (isLiveClassroomOpen && currentTab === 'live') ||
+    currentTab === 'ai' ||
+    (isLibraryFullScreen && currentTab === 'learn');
 
   return (
-    <div className="min-h-screen edunova-canvas text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200">
+    <div className="min-h-dvh edunova-canvas text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200">
       {/* 1. Header Navbar (hidden in fullscreen live classroom) */}
       {!hideAppChrome && (
         <Navbar
-          onOpenSearch={() => setIsSearchOpen(true)}
           onOpenNotifications={() => setIsNotificationsOpen(true)}
           unreadNotificationsCount={unreadNotificationsCount}
         />
@@ -1160,6 +1775,7 @@ function MainApp() {
             : 'flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-7'
         }
       >
+        <div key={currentTab} className={hideAppChrome ? '' : 'animate-page-enter'}>
         {currentTab === 'home' &&
           (role === 'admin' ? (
             <AdminDashboard
@@ -1203,10 +1819,6 @@ function MainApp() {
                 setAiInitialTab(tab || 'doubt');
                 setCurrentTab('ai');
               }}
-              onSelectSubject={(subjId) => {
-                setActiveSubjectId(subjId);
-                setCurrentTab('learn');
-              }}
               onNavigateTab={(tab) => setCurrentTab(tab)}
               onOpenDoubt={handleOpenDoubtDetail}
               onOpenNotifications={() => setIsNotificationsOpen(true)}
@@ -1218,12 +1830,19 @@ function MainApp() {
           ))}
 
         {currentTab === 'live' && (
-          <LiveClassesView onLiveSessionChange={setIsLiveClassroomOpen} />
+          <LiveClassesView
+            onLiveSessionChange={setIsLiveClassroomOpen}
+            subjectFolders={subjectFolders}
+            chapterFolders={chapterFolders}
+          />
         )}
 
         {currentTab === 'learn' && (
           <MaterialsView
             materials={scopedMaterialsForRole}
+            subjectFolders={scopedSubjectFoldersForRole}
+            chapterFolders={scopedChapterFoldersForRole}
+            liveClasses={scopedLiveClassesForRole}
             selectedSubjectId={activeSubjectId}
             onSelectSubjectId={setActiveSubjectId}
             onToggleBookmark={handleToggleBookmark}
@@ -1231,6 +1850,20 @@ function MainApp() {
             onAddMaterial={handleAddMaterial}
             onUpdateMaterial={handleUpdateMaterial}
             onDeleteMaterial={handleDeleteMaterial}
+            onAddSubjectFolder={handleAddSubjectFolder}
+            onUpdateSubjectFolder={handleUpdateSubjectFolder}
+            onDeleteSubjectFolder={handleDeleteSubjectFolder}
+            onAddChapterFolder={handleAddChapterFolder}
+            onUpdateChapterFolder={handleUpdateChapterFolder}
+            onDeleteChapterFolder={handleDeleteChapterFolder}
+            quizzes={scopedQuizzesForRole}
+            onSaveQuiz={handleSaveQuiz}
+            onSaveAttempt={handleSaveQuizAttempt}
+            onRecordMistake={handleRecordMistake}
+            onDeleteQuiz={handleDeleteQuiz}
+            onFullScreenChange={setIsLibraryFullScreen}
+            initialMaterialId={focusedMaterialId}
+            onClearInitialMaterial={() => setFocusedMaterialId(null)}
           />
         )}
 
@@ -1276,20 +1909,29 @@ function MainApp() {
                 const found = doubts.find((d) => d.id === bm.itemId);
                 if (found) handleOpenDoubtDetail(found);
               } else if (bm.itemType === 'material') {
+                setFocusedMaterialId(bm.itemId);
                 setCurrentTab('learn');
+              } else if (bm.itemType === 'flashcard') {
+                setAiInitialTab('flashcards');
+                setCurrentTab('ai');
+              } else if (bm.itemType === 'quiz') {
+                setAiInitialTab('quiz');
+                setCurrentTab('ai');
               }
             }}
-            onRemoveBookmark={(bmId) => setBookmarks((prev) => prev.filter((b) => b.id !== bmId))}
+            onRemoveBookmark={handleRemoveBookmark}
           />
         )}
+        </div>
       </main>
 
-      {/* 3. Mobile-First Bottom Navigation (hidden in fullscreen live classroom) */}
+      {/* 3. Mobile-First Bottom Navigation (hidden in fullscreen workspaces) */}
       {!hideAppChrome && (
         <BottomNav
           currentTab={currentTab}
           onSelectTab={(tab) => {
             if (tab !== 'live') setIsLiveClassroomOpen(false);
+            if (tab !== 'learn') setIsLibraryFullScreen(false);
             setCurrentTab(tab);
           }}
           pendingDoubtsCount={pendingDoubtsCount}
@@ -1302,6 +1944,14 @@ function MainApp() {
         isOpen={isAskDoubtOpen}
         onClose={() => setIsAskDoubtOpen(false)}
         onSubmitDoubt={handleSubmitDoubt}
+        onAskAI={(question, subjectName) => {
+          const prompt = subjectName ? `[${subjectName}] ${question}` : question;
+          setAiInitialQuery(prompt);
+          setAiInitialTab('doubt');
+          setCurrentTab('ai');
+        }}
+        subjectFolders={scopedSubjectFoldersForRole}
+        chapterFolders={scopedChapterFoldersForRole}
         initialMode={askDoubtMode}
       />
 
@@ -1332,16 +1982,6 @@ function MainApp() {
         onMarkHelpful={handleMarkHelpful}
         onToggleBookmark={handleToggleBookmark}
         isBookmarked={bookmarks.some((b) => b.itemId === selectedDoubtDetail?.id)}
-      />
-
-      <GlobalSearchModal
-        isOpen={isSearchOpen}
-        onClose={() => setIsSearchOpen(false)}
-        doubts={scopedDoubtsForRole}
-        materials={scopedMaterialsForRole}
-        flashcards={flashcards}
-        onSelectDoubt={handleOpenDoubtDetail}
-        onSelectMaterial={() => setCurrentTab('learn')}
       />
 
       <NotificationsModal

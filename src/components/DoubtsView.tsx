@@ -19,6 +19,8 @@ import {
 import { Doubt } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { SUBJECTS } from '../lib/constants';
+import { useDebounce } from '../hooks/useDebounce';
+import { PaginationControls } from './ui/ProductionUI';
 
 interface DoubtsViewProps {
   doubts: Doubt[];
@@ -41,6 +43,9 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'solving' | 'solved'>('all');
   const [subjectFilter, setSubjectFilter] = useState<string>(lockedSubjectId || 'all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const debouncedSearch = useDebounce(searchQuery, 200);
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const PAGE_SIZE = 10;
   const [deletingDoubtId, setDeletingDoubtId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
@@ -52,8 +57,13 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
     d.studentId === 'student-demo-101';
 
   const relevantDoubts = doubts.filter((d) => {
+    if (d.adminDeleted || d.fullyDeletedAt) return false;
     // If student, do not show doubts they removed from their view
     if (!isTeacher && d.studentDeleted) {
+      return false;
+    }
+    // If teacher (not admin), do not show doubts removed from teacher queue
+    if (role === 'teacher' && d.teacherDeleted) {
       return false;
     }
     // Students can only view their own questions
@@ -74,8 +84,8 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
     if (effectiveSubjectFilter !== 'all' && d.subjectId !== effectiveSubjectFilter) {
       return false;
     }
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
+    if (debouncedSearch.trim()) {
+      const q = debouncedSearch.toLowerCase();
       return (
         d.questionText.toLowerCase().includes(q) ||
         d.chapterTitle.toLowerCase().includes(q) ||
@@ -86,7 +96,18 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
     return true;
   });
 
-  const ownDoubtsForCounts = doubts.filter((d) => (isTeacher ? !lockedSubjectId || d.subjectId.toLowerCase() === lockedSubjectId.toLowerCase() : !d.studentDeleted && isMyDoubt(d)));
+  const totalPages = Math.max(1, Math.ceil(relevantDoubts.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedDoubts = relevantDoubts.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
+  const ownDoubtsForCounts = doubts.filter((d) => {
+    if (d.adminDeleted || d.fullyDeletedAt) return false;
+    if (isTeacher) {
+      if (role === 'teacher' && d.teacherDeleted) return false;
+      return !lockedSubjectId || d.subjectId.toLowerCase() === lockedSubjectId.toLowerCase();
+    }
+    return !d.studentDeleted && isMyDoubt(d);
+  });
   const pendingCount = ownDoubtsForCounts.filter((d) => d.status === 'pending').length;
   const solvedCount = ownDoubtsForCounts.filter((d) => d.status === 'solved').length;
 
@@ -241,7 +262,7 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
             )}
           </div>
         ) : (
-          relevantDoubts.map((doubt) => {
+          paginatedDoubts.map((doubt) => {
             const isSolved = doubt.status === 'solved';
             return (
               <div
@@ -347,6 +368,8 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
                     <img
                       src={doubt.questionImageUrl}
                       alt="Question preview"
+                      loading="lazy"
+                      decoding="async"
                       className="h-14 w-14 rounded-xl object-cover border border-slate-300 dark:border-slate-700"
                     />
                     <span className="text-[11px] text-slate-600 dark:text-slate-400 font-medium">Question diagram attached for teacher review</span>
@@ -405,6 +428,17 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
           })
         )}
       </div>
+
+      <PaginationControls
+        page={safePage}
+        totalItems={relevantDoubts.length}
+        pageSize={PAGE_SIZE}
+        onPageChange={(next) => {
+          setCurrentPage(next);
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+        itemLabel="doubts"
+      />
     </div>
   );
 };

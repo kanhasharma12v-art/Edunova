@@ -264,9 +264,13 @@
       "schema": "Notification",
       "description": "User alerts and notifications"
     },
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": "Bookmark",
+      "description": "Strictly private per-user saved bookmarks accessible only by the owning user"
+    },
     "/bookmarks/{bookmarkId}": {
       "schema": "Bookmark",
-      "description": "Saved bookmarks for students"
+      "description": "Legacy bookmarks collection"
     },
     "/activity/{activityId}": {
       "schema": "Activity",

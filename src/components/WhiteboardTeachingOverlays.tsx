@@ -807,60 +807,173 @@ interface TeachingTimerProps {
   forceRotated?: boolean;
 }
 
+function playToonToonAlarm(muted: boolean) {
+  if (muted) return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    // Playful "toon - toon - toon - toon" chime melody (2 bars × 4 notes)
+    const pattern = [
+      { freq: 880, offset: 0.0, dur: 0.16 },
+      { freq: 659.25, offset: 0.22, dur: 0.16 },
+      { freq: 880, offset: 0.44, dur: 0.16 },
+      { freq: 1046.5, offset: 0.66, dur: 0.28 },
+      { freq: 880, offset: 1.12, dur: 0.16 },
+      { freq: 659.25, offset: 1.34, dur: 0.16 },
+      { freq: 880, offset: 1.56, dur: 0.16 },
+      { freq: 1046.5, offset: 1.78, dur: 0.34 },
+    ];
+    const now = ctx.currentTime;
+    pattern.forEach(({ freq, offset, dur }) => {
+      const osc = ctx.createOscillator();
+      const overtone = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now + offset);
+      overtone.type = 'sine';
+      overtone.frequency.setValueAtTime(freq * 2, now + offset);
+
+      const overtoneGain = ctx.createGain();
+      overtoneGain.gain.setValueAtTime(0.03, now + offset);
+
+      gain.gain.setValueAtTime(0.001, now + offset);
+      gain.gain.linearRampToValueAtTime(0.18, now + offset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + offset + dur);
+
+      osc.connect(gain);
+      overtone.connect(overtoneGain);
+      overtoneGain.connect(gain);
+      gain.connect(ctx.destination);
+
+      osc.start(now + offset);
+      overtone.start(now + offset);
+      osc.stop(now + offset + dur + 0.02);
+      overtone.stop(now + offset + dur + 0.02);
+    });
+    window.setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 2500);
+  } catch {
+    // Audio unavailable
+  }
+}
+
 export const TeachingTimer: React.FC<TeachingTimerProps> = ({ onClose, forceRotated }) => {
-  const [secondsLeft, setSecondsLeft] = useState(120);
+  const [mode, setMode] = useState<'countdown' | 'stopwatch'>('countdown');
+  const [configuredSeconds, setConfiguredSeconds] = useState(120);
+  const [secondsVal, setSecondsVal] = useState(120);
   const [running, setRunning] = useState(false);
+  const [alarmActive, setAlarmActive] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [minInput, setMinInput] = useState('2');
+  const [secInput, setSecInput] = useState('0');
   const [pos, setPos] = useState({ x: 80, y: 64 });
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const alarmIntervalRef = useRef<number | null>(null);
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+
+  const stopAlarm = useCallback(() => {
+    setAlarmActive(false);
+    if (alarmIntervalRef.current) {
+      window.clearInterval(alarmIntervalRef.current);
+      alarmIntervalRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (alarmIntervalRef.current) window.clearInterval(alarmIntervalRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!running) return;
     const id = window.setInterval(() => {
-      setSecondsLeft((prev) => {
+      setSecondsVal((prev) => {
+        if (mode === 'stopwatch') {
+          return prev + 1;
+        }
         if (prev <= 1) {
           setRunning(false);
-          try {
-            const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-            if (AudioCtx) {
-              const ctx = new AudioCtx();
-              const osc = ctx.createOscillator();
-              const gain = ctx.createGain();
-              osc.frequency.value = 880;
-              gain.gain.value = 0.08;
-              osc.connect(gain);
-              gain.connect(ctx.destination);
-              osc.start();
-              setTimeout(() => {
-                osc.stop();
-                ctx.close().catch(() => {});
-              }, 350);
+          setAlarmActive(true);
+          playToonToonAlarm(mutedRef.current);
+          if (alarmIntervalRef.current) window.clearInterval(alarmIntervalRef.current);
+          let repeats = 0;
+          alarmIntervalRef.current = window.setInterval(() => {
+            repeats += 1;
+            if (repeats >= 3) {
+              if (alarmIntervalRef.current) {
+                window.clearInterval(alarmIntervalRef.current);
+                alarmIntervalRef.current = null;
+              }
+              return;
             }
-          } catch {
-            // Audio unavailable
-          }
+            playToonToonAlarm(mutedRef.current);
+          }, 2600);
           return 0;
         }
         return prev - 1;
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [running]);
+  }, [running, mode]);
 
-  const mins = Math.floor(secondsLeft / 60);
-  const secs = secondsLeft % 60;
-  const isDone = secondsLeft === 0;
+  const applyCustomDuration = () => {
+    const rawM = Math.max(0, parseInt(minInput || '0', 10) || 0);
+    const rawS = Math.max(0, parseInt(secInput || '0', 10) || 0);
+    const total = Math.max(1, Math.min(99 * 60 + 59, rawM * 60 + rawS));
+    setConfiguredSeconds(total);
+    setSecondsVal(total);
+    setRunning(false);
+    stopAlarm();
+    setEditing(false);
+    setMode('countdown');
+  };
+
+  const openEditor = () => {
+    if (mode !== 'countdown') setMode('countdown');
+    stopAlarm();
+    setRunning(false);
+    setMinInput(String(Math.floor(secondsVal / 60)));
+    setSecInput(String(secondsVal % 60));
+    setEditing(true);
+  };
+
+  const selectPreset = (preset: number) => {
+    stopAlarm();
+    setRunning(false);
+    setMode('countdown');
+    setConfiguredSeconds(preset);
+    setSecondsVal(preset);
+    setEditing(false);
+  };
+
+  const mins = Math.floor(secondsVal / 60);
+  const secs = secondsVal % 60;
+  const isDone = mode === 'countdown' && secondsVal === 0;
+  const progressPct =
+    mode === 'countdown' && configuredSeconds > 0
+      ? Math.max(0, Math.min(100, (secondsVal / configuredSeconds) * 100))
+      : 100;
 
   return (
     <div
       style={{ position: 'absolute', left: `${pos.x}px`, top: `${pos.y}px`, touchAction: 'none' }}
-      className={`z-35 rounded-2xl border shadow-2xl p-2.5 select-none min-w-[168px] ${
-        isDone
-          ? 'bg-rose-950/96 border-rose-400 animate-pulse'
-          : 'bg-slate-900/96 border-white/15'
+      className={`z-35 rounded-2xl border shadow-2xl p-2.5 select-none w-[224px] ${
+        alarmActive || isDone
+          ? 'bg-rose-950 border-rose-400'
+          : 'bg-slate-900 border-white/15'
       } text-white`}
+      onPointerDown={(e) => e.stopPropagation()}
     >
+      {/* Header drag bar */}
       <div
-        className="flex items-center justify-between gap-2 pb-1.5 border-b border-white/10 cursor-grab active:cursor-grabbing"
+        className="flex items-center justify-between gap-1.5 pb-1.5 border-b border-white/10 cursor-grab active:cursor-grabbing"
         onPointerDown={(e) => {
           e.stopPropagation();
           (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -883,65 +996,220 @@ export const TeachingTimer: React.FC<TeachingTimerProps> = ({ onClose, forceRota
           dragRef.current = null;
         }}
       >
-        <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-300">
-          Class Timer
-        </span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => {
+              stopAlarm();
+              setRunning(false);
+              setMode('countdown');
+              setSecondsVal(configuredSeconds || 120);
+            }}
+            className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase cursor-pointer ${
+              mode === 'countdown' ? 'bg-indigo-600 text-white' : 'bg-white/10 text-slate-300 hover:bg-white/20'
+            }`}
+          >
+            Timer
+          </button>
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => {
+              stopAlarm();
+              setRunning(false);
+              setEditing(false);
+              setMode('stopwatch');
+              setSecondsVal(0);
+            }}
+            className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase cursor-pointer ${
+              mode === 'stopwatch' ? 'bg-indigo-600 text-white' : 'bg-white/10 text-slate-300 hover:bg-white/20'
+            }`}
+          >
+            Watch
+          </button>
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => playToonToonAlarm(false)}
+            className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[9px] font-bold cursor-pointer"
+            title="Test Toon-Toon Alarm Sound"
+          >
+            ♪
+          </button>
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => setMuted((m) => !m)}
+            className={`px-1.5 py-0.5 rounded text-[9px] font-bold cursor-pointer ${
+              muted ? 'bg-rose-500/30 text-rose-200' : 'bg-white/10 hover:bg-white/20 text-emerald-200'
+            }`}
+            title={muted ? 'Unmute Alarm' : 'Mute Alarm'}
+          >
+            {muted ? 'Off' : 'On'}
+          </button>
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => {
+              stopAlarm();
+              onClose();
+            }}
+            className="w-5 h-5 rounded-full bg-white/10 hover:bg-rose-500 flex items-center justify-center cursor-pointer"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      </div>
+
+      {/* Main Display or Click-to-Edit Custom Inputs */}
+      {editing ? (
+        <div className="py-2 space-y-1.5">
+          <div className="flex items-center justify-center gap-1.5">
+            <label className="flex flex-col items-center">
+              <span className="text-[9px] uppercase text-slate-400 font-bold">Min</span>
+              <input
+                type="number"
+                min={0}
+                max={99}
+                value={minInput}
+                onChange={(e) => setMinInput(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && applyCustomDuration()}
+                className="w-14 text-center font-mono text-base font-black rounded-lg bg-slate-800 border border-indigo-400/60 py-1 text-white focus:outline-none focus:ring-2 focus:ring-indigo-400"
+              />
+            </label>
+            <span className="text-xl font-black mt-3">:</span>
+            <label className="flex flex-col items-center">
+              <span className="text-[9px] uppercase text-slate-400 font-bold">Sec</span>
+              <input
+                type="number"
+                min={0}
+                max={5999}
+                value={secInput}
+                onChange={(e) => setSecInput(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && applyCustomDuration()}
+                autoFocus
+                className="w-14 text-center font-mono text-base font-black rounded-lg bg-slate-800 border border-indigo-400/60 py-1 text-white focus:outline-none focus:ring-2 focus:ring-indigo-400"
+              />
+            </label>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={applyCustomDuration}
+              className="flex-1 py-1 rounded-lg bg-indigo-500 hover:bg-indigo-600 text-[10px] font-bold cursor-pointer"
+            >
+              Set Timer
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditing(false)}
+              className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-bold cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
         <button
           type="button"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={onClose}
-          className="w-5 h-5 rounded-full bg-white/10 hover:bg-rose-500 flex items-center justify-center cursor-pointer"
+          onClick={openEditor}
+          title="Click to enter custom minutes / seconds"
+          className="w-full text-center font-mono text-3xl font-black tracking-wider py-1.5 text-white hover:text-indigo-200 transition cursor-pointer"
         >
-          <X className="w-3 h-3" />
+          {String(mins).padStart(2, '0')}:{String(secs).padStart(2, '0')}
+          <span className="block text-[9px] font-sans font-semibold tracking-normal text-indigo-300/80 -mt-0.5">
+            {alarmActive ? 'Time Up! Toon-Toon!' : 'Tap time to customize'}
+          </span>
         </button>
-      </div>
+      )}
 
-      <div className="text-center font-mono text-2xl font-black tracking-wider py-1.5 text-white">
-        {String(mins).padStart(2, '0')}:{String(secs).padStart(2, '0')}
-      </div>
+      {/* Visual Progress Bar */}
+      {mode === 'countdown' && (
+        <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden mb-2">
+          <div
+            className={`h-full transition-all duration-300 ${
+              isDone || secondsVal <= 10 ? 'bg-rose-400' : 'bg-emerald-400'
+            }`}
+            style={{ width: `${progressPct}%` }}
+          />
+        </div>
+      )}
 
-      <div className="flex items-center justify-center gap-1 mb-1.5">
-        {[60, 120, 300].map((preset) => (
+      {/* Presets & Quick Adjust */}
+      {mode === 'countdown' && (
+        <div className="flex flex-wrap items-center justify-center gap-1 mb-2">
+          {[
+            { label: '15s', val: 15 },
+            { label: '30s', val: 30 },
+            { label: '1m', val: 60 },
+            { label: '2m', val: 120 },
+            { label: '5m', val: 300 },
+            { label: '10m', val: 600 },
+          ].map((p) => (
+            <button
+              key={p.val}
+              type="button"
+              onClick={() => selectPreset(p.val)}
+              className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-indigo-500 text-[10px] font-bold cursor-pointer"
+            >
+              {p.label}
+            </button>
+          ))}
           <button
-            key={preset}
+            type="button"
+            onClick={() => setSecondsVal((s) => Math.max(0, s - 10))}
+            className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold cursor-pointer"
+          >
+            -10s
+          </button>
+          <button
             type="button"
             onClick={() => {
-              setRunning(false);
-              setSecondsLeft(preset);
+              stopAlarm();
+              setSecondsVal((s) => s + 30);
             }}
-            className="px-2 py-0.5 rounded bg-white/10 hover:bg-indigo-500 text-[10px] font-bold cursor-pointer"
+            className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold cursor-pointer"
           >
-            {preset / 60}m
+            +30s
           </button>
-        ))}
-        <button
-          type="button"
-          onClick={() => setSecondsLeft((s) => s + 30)}
-          className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] font-bold cursor-pointer"
-        >
-          +30s
-        </button>
-      </div>
+        </div>
+      )}
 
+      {/* Actions */}
       <div className="flex items-center justify-center gap-1.5">
+        {alarmActive ? (
+          <button
+            type="button"
+            onClick={stopAlarm}
+            className="flex-1 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-600 text-[11px] font-black text-white cursor-pointer"
+          >
+            Stop Alarm
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              stopAlarm();
+              if (mode === 'countdown' && secondsVal === 0) setSecondsVal(configuredSeconds || 60);
+              setRunning((r) => !r);
+            }}
+            className={`flex-1 py-1.5 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+              running ? 'bg-amber-500 hover:bg-amber-600 text-slate-950' : 'bg-emerald-500 hover:bg-emerald-600 text-white'
+            }`}
+          >
+            {running ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+            {running ? 'Pause' : 'Start'}
+          </button>
+        )}
         <button
           type="button"
           onClick={() => {
-            if (secondsLeft === 0) setSecondsLeft(60);
-            setRunning((r) => !r);
-          }}
-          className={`flex-1 py-1 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
-            running ? 'bg-amber-500 hover:bg-amber-600 text-slate-950' : 'bg-emerald-500 hover:bg-emerald-600 text-white'
-          }`}
-        >
-          {running ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-          {running ? 'Pause' : 'Start'}
-        </button>
-        <button
-          type="button"
-          onClick={() => {
+            stopAlarm();
             setRunning(false);
-            setSecondsLeft(120);
+            setSecondsVal(mode === 'stopwatch' ? 0 : configuredSeconds || 120);
           }}
           className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer"
           title="Reset Timer"

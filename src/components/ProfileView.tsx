@@ -1,28 +1,34 @@
 import React, { useState } from 'react';
 import {
   Bookmark,
-  Award,
-  Layers,
-  CheckCircle2,
-  HelpCircle,
   LogOut,
-  ArrowRight,
   Flame,
-  Sparkles,
-  Lock,
-  RefreshCw,
-  BrainCircuit,
-  Trophy,
   GraduationCap,
   LayoutGrid,
+  Pencil,
+  Camera,
+  Shield,
+  X,
+  Loader2,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { BookmarkItem, UserBadge } from '../types';
-import {
-  evaluateUserBadges,
-  persistBadgesToFirestore,
-  fireBadgeConfetti,
-} from '../lib/badges';
+import { BookmarkItem } from '../types';
+import { convertImageFileToWebP } from '../lib/imageOptimizer';
+
+const OWNER_ADMIN_EMAILS = ['priyankasharma1986d@gmail.com', 'kanhasharma12v@gmail.com'];
+const CLASS_OPTIONS = ['Class 9', 'Class 10', 'Class 11', 'Class 12'];
+const STREAM_OPTIONS = ['PCM', 'PCB', 'PCMB'];
+
+function countChangesThisYear(dates?: string[]): number {
+  const year = new Date().getFullYear();
+  if (!Array.isArray(dates)) return 0;
+  return dates.filter((iso) => {
+    const y = new Date(iso).getFullYear();
+    return Number.isFinite(y) && y === year;
+  }).length;
+}
 
 interface ProfileViewProps {
   stats: {
@@ -51,15 +57,177 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     activeAssignment,
     selectAssignment,
     openClassPicker,
+    updateUserProfile,
+    setupAdminPassword,
+    enterAdminAsOwner,
     signOut,
   } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<'profile' | 'badges' | 'bookmarks'>('profile');
+  const [activeTab, setActiveTab] = useState<'profile' | 'bookmarks'>('profile');
   const [bookmarkTypeFilter, setBookmarkTypeFilter] = useState<'all' | 'material' | 'doubt' | 'flashcard'>('all');
-  const [selectedBadge, setSelectedBadge] = useState<UserBadge | null>(null);
-  const [syncingBadges, setSyncingBadges] = useState(false);
   const [badgeToastMessage, setBadgeToastMessage] = useState<string | null>(null);
   const [switchingClassId, setSwitchingClassId] = useState<string | null>(null);
+
+  // Edit Profile Modal state
+  const [isEditOpen, setIsEditOpen] = useState(false);
+  const [editName, setEditName] = useState('');
+  const [editGrade, setEditGrade] = useState('');
+  const [editStream, setEditStream] = useState('');
+  const [editBio, setEditBio] = useState('');
+  const [editPhoto, setEditPhoto] = useState('');
+  const [photoUploading, setPhotoUploading] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+
+  // Owner / Admin security controls
+  const [adminPw, setAdminPw] = useState('');
+  const [adminPwConfirm, setAdminPwConfirm] = useState('');
+  const [showAdminPw, setShowAdminPw] = useState(false);
+  const [savingAdminPw, setSavingAdminPw] = useState(false);
+  const [enteringAdmin, setEnteringAdmin] = useState(false);
+  const [adminSecurityMsg, setAdminSecurityMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const currentYear = new Date().getFullYear();
+  const nameChangesUsed = countChangesThisYear(userProfile?.nameChangeDates);
+  const classChangesUsed = countChangesThisYear(userProfile?.classChangeDates);
+  const nameChangesLeft = Math.max(0, 2 - nameChangesUsed);
+  const classChangesLeft = Math.max(0, 2 - classChangesUsed);
+  const normalizedEmail = (currentUser?.email || userProfile?.email || '').trim().toLowerCase();
+  const isOwnerGoogleAccount = Boolean(currentUser && OWNER_ADMIN_EMAILS.includes(normalizedEmail));
+  const canManageAdminCode = role === 'admin' || isOwnerGoogleAccount;
+
+  const showToast = (msg: string) => {
+    setBadgeToastMessage(msg);
+    setTimeout(() => setBadgeToastMessage(null), 3500);
+  };
+
+  const openEditModal = () => {
+    setEditName(userProfile?.displayName || '');
+    setEditGrade(userProfile?.grade || 'Class 11');
+    setEditStream(userProfile?.stream || 'PCM');
+    setEditBio(userProfile?.bio || '');
+    setEditPhoto(userProfile?.photoURL || '');
+    setEditError(null);
+    setIsEditOpen(true);
+  };
+
+  const handlePhotoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setEditError('Please select a valid image file.');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setEditError('Profile photo must be smaller than 10 MB.');
+      return;
+    }
+    setEditError(null);
+    setPhotoUploading(true);
+    try {
+      const optimized = await convertImageFileToWebP(file, { quality: 0.85, maxDimension: 600 });
+      try {
+        const res = await fetch('/api/upload/media', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            dataUrl: optimized.dataUrl,
+            fileName: optimized.file.name,
+            mimeType: optimized.file.type || 'image/webp',
+            folder: 'images',
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.url) {
+          setEditPhoto(data.url);
+        } else {
+          setEditPhoto(optimized.dataUrl);
+        }
+      } catch {
+        setEditPhoto(optimized.dataUrl);
+      }
+    } catch {
+      setEditError('Could not process that image. Please try another photo.');
+    } finally {
+      setPhotoUploading(false);
+    }
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEditError(null);
+    setSavingProfile(true);
+    try {
+      const payload: {
+        displayName?: string;
+        grade?: string;
+        stream?: string;
+        photoURL?: string;
+        bio?: string;
+      } = {
+        displayName: editName.trim(),
+        bio: editBio.trim(),
+        photoURL: editPhoto,
+      };
+      if (role === 'student') {
+        payload.grade = editGrade;
+        payload.stream = editStream;
+      }
+      const res = await updateUserProfile(payload);
+      if (!res.success) {
+        setEditError(res.error || 'Could not update profile.');
+        return;
+      }
+      setIsEditOpen(false);
+      showToast('Profile updated successfully.');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleOpenAdminConsole = async () => {
+    setAdminSecurityMsg(null);
+    setEnteringAdmin(true);
+    try {
+      const res = await enterAdminAsOwner();
+      if (!res.success) {
+        setAdminSecurityMsg({ type: 'err', text: res.error || 'Could not open Admin Console.' });
+      } else {
+        showToast('Switched to Admin Console.');
+      }
+    } finally {
+      setEnteringAdmin(false);
+    }
+  };
+
+  const handleSaveAdminCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminSecurityMsg(null);
+    if (adminPw.trim().length < 8) {
+      setAdminSecurityMsg({ type: 'err', text: 'Admin Access Code must be at least 8 characters.' });
+      return;
+    }
+    if (adminPw.trim() !== adminPwConfirm.trim()) {
+      setAdminSecurityMsg({ type: 'err', text: 'Both access codes must match.' });
+      return;
+    }
+    setSavingAdminPw(true);
+    try {
+      const res = await setupAdminPassword(adminPw.trim(), adminPwConfirm.trim());
+      if (!res.success) {
+        setAdminSecurityMsg({ type: 'err', text: res.error || 'Failed to update Admin Access Code.' });
+      } else {
+        setAdminPw('');
+        setAdminPwConfirm('');
+        setAdminSecurityMsg({
+          type: 'ok',
+          text: res.message || 'Admin Access Code saved securely.',
+        });
+      }
+    } finally {
+      setSavingAdminPw(false);
+    }
+  };
 
   // Real streak strictly from real activity (never hardcoded!)
   const realStreakDays =
@@ -69,53 +237,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     stats.quizzesAttempted > 0
       ? 1
       : 0;
-
-  const { badges } = evaluateUserBadges(
-    {
-      ...stats,
-      bookmarksCount: bookmarks.length,
-      streakDays: realStreakDays,
-    },
-    userProfile
-  );
-
-  const unlockedCount = badges.filter((b) => b.unlocked).length;
-  const totalXp = badges
-    .filter((b) => b.unlocked)
-    .reduce((acc, b) => acc + (b.xpReward || 100), 0);
-
-  const handleClaimOrSyncBadges = async () => {
-    setSyncingBadges(true);
-    try {
-      const evaluation = evaluateUserBadges(
-        {
-          ...stats,
-          bookmarksCount: bookmarks.length,
-          streakDays: realStreakDays,
-        },
-        userProfile
-      );
-
-      const allUnlocked = evaluation.badges.filter((b) => b.unlocked);
-      const recordsToSave = allUnlocked.map((b) => ({
-        badgeId: b.id,
-        earnedAt: b.earnedAt || new Date().toISOString(),
-      }));
-
-      const targetId = currentUser?.uid || userProfile?.id || 'student-demo-101';
-      await persistBadgesToFirestore(targetId, recordsToSave);
-
-      if (evaluation.newlyUnlocked.length > 0) {
-        fireBadgeConfetti();
-        setBadgeToastMessage(`Unlocked ${evaluation.newlyUnlocked.length} new badge(s).`);
-      } else {
-        setBadgeToastMessage(`Badges synced (${allUnlocked.length}/${badges.length} unlocked).`);
-      }
-    } finally {
-      setSyncingBadges(false);
-      setTimeout(() => setBadgeToastMessage(null), 3500);
-    }
-  };
 
   const handleSwitchClass = async (assignmentId: string) => {
     if (assignmentId === activeAssignment?.id) return;
@@ -191,18 +312,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       <Flame className="w-3.5 h-3.5" />
                       {realStreakDays} day streak
                     </span>
-                    <span className="text-slate-300 dark:text-slate-600">·</span>
-                    <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
-                      <Trophy className="w-3.5 h-3.5" />
-                      {totalXp} XP
-                    </span>
                   </>
                 )}
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            <button
+              type="button"
+              onClick={openEditModal}
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-xs font-semibold text-blue-700 dark:text-sky-300 hover:bg-blue-100/80 dark:hover:bg-blue-900/50 transition cursor-pointer whitespace-nowrap"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>Edit Profile</span>
+            </button>
             {(currentUser || role === 'teacher' || role === 'admin') && (
               <button
                 type="button"
@@ -220,9 +344,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         <div className="flex items-center gap-5 mt-5 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs font-semibold overflow-x-auto scrollbar-none">
           {[
             { id: 'profile' as const, label: 'Overview' },
-            ...(role === 'student'
-              ? [{ id: 'badges' as const, label: `Badges (${unlockedCount}/${badges.length})` }]
-              : []),
             { id: 'bookmarks' as const, label: `Saved (${bookmarks.length})` },
           ].map((tab) => {
             const active = activeTab === tab.id;
@@ -342,27 +463,77 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
           </section>
 
-          {role === 'student' && (
-            <section className="bg-white dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="space-y-0.5">
-                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <Award className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                  <span className="tabular-nums">
-                    Academic Badges · {unlockedCount} of {badges.length} unlocked
-                  </span>
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Earn milestones as you ask doubts, review cards, and complete quizzes.
-                </p>
+          {/* Owner / Admin Access Code Security Section */}
+          {canManageAdminCode && (
+            <section className="bg-white dark:bg-[#0f172a] rounded-2xl border border-amber-200 dark:border-amber-800/70 p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Shield className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                    <span>Admin Console & Access Code</span>
+                  </h4>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Visible only to verified administrators and the app owner.
+                  </p>
+                </div>
+                {role !== 'admin' && isOwnerGoogleAccount && (
+                  <button
+                    type="button"
+                    disabled={enteringAdmin}
+                    onClick={handleOpenAdminConsole}
+                    className="inline-flex items-center justify-center gap-1.5 h-9 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap"
+                  >
+                    {enteringAdmin && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>Open Admin Console</span>
+                  </button>
+                )}
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveTab('badges')}
-                className="inline-flex items-center justify-center gap-1.5 h-9 px-4 rounded-xl btn-edunova text-white text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap"
-              >
-                <span>View Badges</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
+
+              <form onSubmit={handleSaveAdminCode} className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <div className="relative">
+                  <input
+                    type={showAdminPw ? 'text' : 'password'}
+                    value={adminPw}
+                    onChange={(e) => setAdminPw(e.target.value)}
+                    placeholder="New Admin Code (min 8)"
+                    className="w-full h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 pr-9 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500/40"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminPw((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    {showAdminPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+                <input
+                  type={showAdminPw ? 'text' : 'password'}
+                  value={adminPwConfirm}
+                  onChange={(e) => setAdminPwConfirm(e.target.value)}
+                  placeholder="Confirm Admin Code"
+                  className="w-full h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-amber-500/40"
+                />
+                <button
+                  type="submit"
+                  disabled={savingAdminPw}
+                  className="inline-flex items-center justify-center gap-1.5 h-9 px-4 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold hover:opacity-90 disabled:opacity-50 transition cursor-pointer whitespace-nowrap"
+                >
+                  {savingAdminPw && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Save Access Code</span>
+                </button>
+              </form>
+
+              {adminSecurityMsg && (
+                <p
+                  className={`text-xs font-medium ${
+                    adminSecurityMsg.type === 'ok'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {adminSecurityMsg.text}
+                </p>
+              )}
             </section>
           )}
 
@@ -387,155 +558,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <span>Log Out</span>
             </button>
           </section>
-        </div>
-      )}
-
-      {/* BADGES TAB */}
-      {activeTab === 'badges' && (
-        <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-bold text-slate-900 dark:text-white">Academic Badges</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Milestones automatically saved to your profile.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={handleClaimOrSyncBadges}
-              disabled={syncingBadges}
-              className="inline-flex items-center justify-center gap-1.5 h-9 px-4 rounded-xl btn-edunova disabled:opacity-50 text-white text-xs font-bold transition cursor-pointer shrink-0 whitespace-nowrap"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncingBadges ? 'animate-spin' : ''}`} />
-              <span>{syncingBadges ? 'Syncing...' : 'Sync Badges'}</span>
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            {badges.map((badge) => {
-              const pct = Math.min(100, Math.round((badge.currentProgress / badge.milestoneReq) * 100));
-              return (
-                <button
-                  key={badge.id}
-                  type="button"
-                  onClick={() => setSelectedBadge(badge)}
-                  className={`text-left p-4 rounded-2xl border transition cursor-pointer flex flex-col justify-between gap-3 ${
-                    badge.unlocked
-                      ? 'bg-white dark:bg-[#0f172a] border-emerald-300 dark:border-emerald-700/70'
-                      : 'bg-slate-50/70 dark:bg-slate-900/40 border-slate-200 dark:border-slate-800 opacity-80 hover:opacity-100'
-                  }`}
-                >
-                  <div className="flex items-center justify-between text-[11px] font-semibold">
-                    <span className="uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      {badge.tier}
-                    </span>
-                    {badge.unlocked ? (
-                      <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        Unlocked
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 text-slate-400">
-                        <Lock className="w-3 h-3" />
-                        Locked
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="space-y-1">
-                    <div
-                      className={`w-9 h-9 rounded-lg flex items-center justify-center mb-2 ${
-                        badge.unlocked
-                          ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400'
-                          : 'bg-slate-200 dark:bg-slate-800 text-slate-400'
-                      }`}
-                    >
-                      {badge.id === 'doubts-10' && <CheckCircle2 className="w-4 h-4" />}
-                      {badge.id === 'flashcard-master' && <Layers className="w-4 h-4" />}
-                      {badge.id === 'doubts-1' && <HelpCircle className="w-4 h-4" />}
-                      {badge.id === 'doubts-5' && <Sparkles className="w-4 h-4" />}
-                      {badge.id === 'flashcard-starter' && <BrainCircuit className="w-4 h-4" />}
-                      {badge.id === 'quiz-ace' && <Award className="w-4 h-4" />}
-                      {badge.id === 'streak-champion' && <Flame className="w-4 h-4" />}
-                      {badge.id === 'curator-scholar' && <Bookmark className="w-4 h-4" />}
-                    </div>
-                    <h4 className="font-semibold text-sm text-slate-900 dark:text-white leading-tight">
-                      {badge.title}
-                    </h4>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2">
-                      {badge.description}
-                    </p>
-                  </div>
-
-                  <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-                    <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                      <span>+{badge.xpReward} XP</span>
-                      <span className="font-semibold text-slate-700 dark:text-slate-300">
-                        {badge.currentProgress}/{badge.milestoneReq}
-                      </span>
-                    </div>
-                    <div className="w-full bg-slate-100 dark:bg-slate-800 h-1.5 rounded-full overflow-hidden">
-                      <div
-                        className={`h-full rounded-full ${badge.unlocked ? 'bg-emerald-600' : 'bg-slate-400 dark:bg-slate-600'}`}
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-
-          {selectedBadge && (
-            <div
-              className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
-              onClick={() => setSelectedBadge(null)}
-            >
-              <div
-                className="bg-white dark:bg-[#0f172a] rounded-2xl max-w-sm w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-xl"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <div className="space-y-1">
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
-                    {selectedBadge.tier} tier
-                  </p>
-                  <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                    {selectedBadge.title}
-                  </h3>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                    {selectedBadge.description}
-                  </p>
-                </div>
-
-                <div className="divide-y divide-slate-100 dark:divide-slate-800 border-y border-slate-100 dark:border-slate-800 text-xs tabular-nums">
-                  <div className="py-2.5 flex justify-between">
-                    <span className="text-slate-500 dark:text-slate-400">Progress</span>
-                    <span className="font-semibold text-slate-900 dark:text-white">
-                      {selectedBadge.currentProgress} / {selectedBadge.milestoneReq}
-                    </span>
-                  </div>
-                  <div className="py-2.5 flex justify-between">
-                    <span className="text-slate-500 dark:text-slate-400">Status</span>
-                    <span className={selectedBadge.unlocked ? 'font-semibold text-emerald-700 dark:text-emerald-400' : 'text-slate-400'}>
-                      {selectedBadge.unlocked ? 'Unlocked' : 'In progress'}
-                    </span>
-                  </div>
-                  <div className="py-2.5 flex justify-between">
-                    <span className="text-slate-500 dark:text-slate-400">Reward</span>
-                    <span className="font-semibold text-slate-900 dark:text-white">+{selectedBadge.xpReward} XP</span>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => setSelectedBadge(null)}
-                  className="w-full h-9 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold cursor-pointer"
-                >
-                  Close
-                </button>
-              </div>
-            </div>
-          )}
         </div>
       )}
 
@@ -604,6 +626,360 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               ))}
             </div>
           )}
+        </div>
+      )}
+      {/* EDIT PROFILE MODAL */}
+      {isEditOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !savingProfile && setIsEditOpen(false)}
+        >
+          <div
+            className="bg-white dark:bg-[#0f172a] rounded-3xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">Edit Profile</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Update your photo anytime. Name and class allow 2 changes per year.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsEditOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveProfile} className="space-y-4">
+              {/* Profile Photo (Unlimited) */}
+              <div className="flex items-center gap-4">
+                {editPhoto ? (
+                  <img
+                    src={editPhoto}
+                    alt="Profile preview"
+                    className="w-16 h-16 rounded-2xl object-cover border-2 border-blue-200 dark:border-slate-700 shrink-0"
+                  />
+                ) : (
+                  <div className="w-16 h-16 rounded-2xl hero-edunova text-white flex items-center justify-center font-extrabold text-xl shrink-0">
+                    {initials}
+                  </div>
+                )}
+                <div className="space-y-1">
+                  <label className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold cursor-pointer hover:opacity-90 transition">
+                    {photoUploading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Camera className="w-3.5 h-3.5" />
+                    )}
+                    <span>{photoUploading ? 'Uploading...' : 'Change Photo'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handlePhotoFileChange}
+                      className="hidden"
+                      disabled={photoUploading}
+                    />
+                  </label>
+                  <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+                    Unlimited photo changes · auto WebP
+                  </p>
+                </div>
+              </div>
+
+              {/* Display Name (max 2/year) */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-slate-700 dark:text-slate-200">Full Name</label>
+                  <span
+                    className={`text-[11px] font-semibold tabular-nums ${
+                      nameChangesLeft > 0
+                        ? 'text-blue-600 dark:text-sky-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {nameChangesLeft}/2 left in {currentYear}
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  required
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  disabled={nameChangesLeft === 0}
+                  className="w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3.5 text-sm text-slate-900 dark:text-white disabled:opacity-60 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                />
+                {nameChangesLeft === 0 && (
+                  <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                    Annual name change limit reached. Resets in {currentYear + 1}.
+                  </p>
+                )}
+              </div>
+
+              {/* Class & Stream (students only, max 2/year) */}
+              {role === 'student' && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-slate-700 dark:text-slate-200">Class & Stream</label>
+                    <span
+                      className={`text-[11px] font-semibold tabular-nums ${
+                        classChangesLeft > 0
+                          ? 'text-blue-600 dark:text-sky-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {classChangesLeft}/2 left in {currentYear}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <select
+                      value={editGrade}
+                      onChange={(e) => setEditGrade(e.target.value)}
+                      disabled={classChangesLeft === 0}
+                      className="h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 text-xs font-semibold text-slate-900 dark:text-white disabled:opacity-60 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                    >
+                      {CLASS_OPTIONS.map((cls) => (
+                        <option key={cls} value={cls}>{cls}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={editStream}
+                      onChange={(e) => setEditStream(e.target.value)}
+                      disabled={classChangesLeft === 0}
+                      className="h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 text-xs font-semibold text-slate-900 dark:text-white disabled:opacity-60 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                    >
+                      {STREAM_OPTIONS.map((st) => (
+                        <option key={st} value={st}>{st}</option>
+                      ))}
+                    </select>
+                  </div>
+                  {classChangesLeft === 0 && (
+                    <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                      Annual class change limit reached. Resets in {currentYear + 1}.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Optional Bio (unlimited) */}
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-slate-700 dark:text-slate-200">Short Bio (Optional)</label>
+                <textarea
+                  rows={2}
+                  maxLength={200}
+                  value={editBio}
+                  onChange={(e) => setEditBio(e.target.value)}
+                  placeholder="Goals, exam target, or favorite subject..."
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-3 text-xs text-slate-900 dark:text-white resize-none focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                />
+              </div>
+
+              {editError && (
+                <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl px-3 py-2">
+                  {editError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setIsEditOpen(false)}
+                  disabled={savingProfile}
+                  className="h-9 px-4 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingProfile || photoUploading}
+                  className="inline-flex items-center gap-1.5 h-9 px-5 rounded-xl btn-edunova text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  {savingProfile && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Save Changes</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* EDIT PROFILE MODAL */}
+      {isEditOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !savingProfile && setIsEditOpen(false)}
+        >
+          <div
+            className="bg-white dark:bg-[#0f172a] rounded-3xl max-w-md w-full p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">Edit Profile</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Update your photo anytime. Name and class allow 2 changes per year.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsEditOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveProfile} className="space-y-4">
+              {/* Profile Photo (Unlimited) */}
+              <div className="flex items-center gap-4">
+                {editPhoto ? (
+                  <img
+                    src={editPhoto}
+                    alt="Profile preview"
+                    className="w-16 h-16 rounded-2xl object-cover border-2 border-blue-200 dark:border-slate-700 shrink-0"
+                  />
+                ) : (
+                  <div className="w-16 h-16 rounded-2xl hero-edunova text-white flex items-center justify-center font-extrabold text-xl shrink-0">
+                    {initials}
+                  </div>
+                )}
+                <div className="space-y-1">
+                  <label className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold cursor-pointer hover:opacity-90 transition">
+                    {photoUploading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Camera className="w-3.5 h-3.5" />
+                    )}
+                    <span>{photoUploading ? 'Uploading...' : 'Change Photo'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handlePhotoFileChange}
+                      className="hidden"
+                      disabled={photoUploading}
+                    />
+                  </label>
+                  <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+                    Unlimited photo changes · auto WebP
+                  </p>
+                </div>
+              </div>
+
+              {/* Display Name (max 2/year) */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-slate-700 dark:text-slate-200">Full Name</label>
+                  <span
+                    className={`text-[11px] font-semibold tabular-nums ${
+                      nameChangesLeft > 0
+                        ? 'text-blue-600 dark:text-sky-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {nameChangesLeft}/2 left in {currentYear}
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  required
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  disabled={nameChangesLeft === 0}
+                  className="w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3.5 text-sm text-slate-900 dark:text-white disabled:opacity-60 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                />
+                {nameChangesLeft === 0 && (
+                  <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                    Annual name change limit reached. Resets in {currentYear + 1}.
+                  </p>
+                )}
+              </div>
+
+              {/* Class & Stream (students only, max 2/year) */}
+              {role === 'student' && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-slate-700 dark:text-slate-200">Class & Stream</label>
+                    <span
+                      className={`text-[11px] font-semibold tabular-nums ${
+                        classChangesLeft > 0
+                          ? 'text-blue-600 dark:text-sky-400'
+                          : 'text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {classChangesLeft}/2 left in {currentYear}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <select
+                      value={editGrade}
+                      onChange={(e) => setEditGrade(e.target.value)}
+                      disabled={classChangesLeft === 0}
+                      className="h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 text-xs font-semibold text-slate-900 dark:text-white disabled:opacity-60 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                    >
+                      {CLASS_OPTIONS.map((cls) => (
+                        <option key={cls} value={cls}>{cls}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={editStream}
+                      onChange={(e) => setEditStream(e.target.value)}
+                      disabled={classChangesLeft === 0}
+                      className="h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 text-xs font-semibold text-slate-900 dark:text-white disabled:opacity-60 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                    >
+                      {STREAM_OPTIONS.map((st) => (
+                        <option key={st} value={st}>{st}</option>
+                      ))}
+                    </select>
+                  </div>
+                  {classChangesLeft === 0 && (
+                    <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                      Annual class change limit reached. Resets in {currentYear + 1}.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Optional Bio (unlimited) */}
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-slate-700 dark:text-slate-200">Short Bio (Optional)</label>
+                <textarea
+                  rows={2}
+                  maxLength={200}
+                  value={editBio}
+                  onChange={(e) => setEditBio(e.target.value)}
+                  placeholder="Goals, exam target, or favorite subject..."
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-3 text-xs text-slate-900 dark:text-white resize-none focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                />
+              </div>
+
+              {editError && (
+                <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl px-3 py-2">
+                  {editError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setIsEditOpen(false)}
+                  disabled={savingProfile}
+                  className="h-9 px-4 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingProfile || photoUploading}
+                  className="inline-flex items-center gap-1.5 h-9 px-5 rounded-xl btn-edunova text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                >
+                  {savingProfile && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Save Changes</span>
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
     </div>

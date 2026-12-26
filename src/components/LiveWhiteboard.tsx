@@ -60,6 +60,26 @@ import {
   Minimize2,
   Lock,
   Unlock,
+  Pentagon,
+  Hexagon,
+  Star,
+  Box,
+  Cylinder,
+  Waves,
+  Equal,
+  Calculator,
+  LineChart,
+  Table2,
+  Sticker,
+  Keyboard,
+  Columns2,
+  FlipHorizontal2,
+  FlipVertical2,
+  RotateCw,
+  EyeOff,
+  Eye,
+  Paperclip,
+  Magnet,
 } from 'lucide-react';
 import { doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { humanizeAIText } from '../lib/humanizeText';
@@ -79,13 +99,55 @@ import {
   type ProtractorState,
   type SetSquareState,
 } from './WhiteboardTeachingOverlays';
+import {
+  FloatingCalculatorWidget,
+  FunctionPlotterModal,
+  TableAndNumberLineModal,
+  StickerAndDiagramPicker,
+  KeyboardShortcutsModal,
+} from './WhiteboardProWidgets';
+import { FloatingToolPanel } from './whiteboard/FloatingToolPanel';
+import { GeometryPanel, drawExtendedGeometry, EXTENDED_GEOMETRY_SET, GEOMETRY_TOOLS } from './whiteboard/GeometryEngine';
+import { MathAndEquationPanel } from './whiteboard/MathAndEquationPanel';
+import {
+  DrawingToolsPanel,
+  InsertPanel,
+  LayersAndObjectPanel,
+  HandwritingEnhancerPanel,
+  MoreToolsPanel,
+  DRAWING_TOOL_LIST,
+  type BoardSnapshot,
+} from './whiteboard/WhiteboardSidePanels';
+import { enhanceHandwritingElements } from './whiteboard/HandwritingEnhancer';
+import {
+  loadToolbarPrefs,
+  saveToolbarPrefs,
+  DEFAULT_TOOLBAR_ORDER,
+  TOOLBAR_META,
+  FAV_BRUSHES_KEY,
+  type ToolbarCategoryId,
+  type ToolbarPrefs,
+  type BrushPreset,
+} from './whiteboard/types';
+import {
+  Search as SearchIcon,
+  SlidersHorizontal,
+} from 'lucide-react';
 import type {
   WhiteboardBackground,
   WhiteboardElement,
+  WhiteboardLayer,
   WhiteboardPage,
   WhiteboardPoint,
   WhiteboardTool,
 } from '../types';
+
+export interface BoardClassResource {
+  id: string;
+  name: string;
+  fileUrl: string;
+  fileType: string;
+}
 
 export interface LiveWhiteboardProps {
   classId: string;
@@ -93,6 +155,7 @@ export interface LiveWhiteboardProps {
   isTeacher: boolean;
   chromeVisible?: boolean;
   forceRotated?: boolean;
+  classResources?: BoardClassResource[];
   onShareSmartNote?: (text: string) => void;
   onBoardTextChange?: (summary: string) => void;
   onSendBoardNotes?: (payload: {
@@ -105,7 +168,12 @@ export interface LiveWhiteboardProps {
 }
 
 const MAX_PAGES = 30;
-const COLORS = ['#0f172a', '#ffffff', '#2563eb', '#dc2626', '#059669', '#d97706', '#7c3aed', '#facc15'];
+const COLORS = [
+  '#0f172a', '#475569', '#ffffff', '#ef4444',
+  '#dc2626', '#f97316', '#f59e0b', '#facc15',
+  '#84cc16', '#10b981', '#059669', '#06b6d4',
+  '#2563eb', '#4f46e5', '#7c3aed', '#ec4899',
+];
 const NOTE_COLORS = ['#fef08a', '#bae6fd', '#bbf7d0', '#fecdd3'];
 const EQUATION_SYMBOLS = [
   '∫', '∑', '√', 'π', 'θ', 'Δ', 'λ', 'α', 'β', 'ω', 'μ', 'σ',
@@ -116,14 +184,21 @@ const BACKGROUNDS: Array<{ id: WhiteboardBackground; label: string; previewClass
   { id: 'blank', label: 'Blank', previewClass: 'bg-white' },
   { id: 'grid', label: 'Grid', previewClass: 'bg-slate-50 border-slate-300' },
   { id: 'graph', label: 'Graph', previewClass: 'bg-blue-50 border-blue-300' },
+  { id: 'coordinate', label: 'Coord', previewClass: 'bg-sky-50 border-sky-300' },
   { id: 'dotted', label: 'Dots', previewClass: 'bg-slate-50 border-slate-300' },
   { id: 'ruled', label: 'Ruled', previewClass: 'bg-amber-50/70 border-blue-200' },
+  { id: 'sepia', label: 'Sepia', previewClass: 'bg-[#f6eedb] border-amber-300' },
   { id: 'isometric', label: 'Iso', previewClass: 'bg-slate-50 border-cyan-300' },
   { id: 'greenboard', label: 'Green', previewClass: 'bg-[#124532] border-emerald-500' },
   { id: 'chalk', label: 'Chalk', previewClass: 'bg-[#14241e] border-emerald-700' },
+  { id: 'blackboard', label: 'Black', previewClass: 'bg-[#0b0f17] border-slate-700' },
 ];
 
 const LASER_COLORS = ['#f43f5e', '#06b6d4', '#84cc16', '#f59e0b'];
+type SymmetryMode = 'off' | 'h' | 'v' | '4way';
+type LaserStyle = 'dot' | 'trail' | 'ring' | 'arrow';
+type StrokeStyleType = 'solid' | 'dashed' | 'dotted' | 'spray' | 'rainbow';
+type FillStyleType = 'none' | 'tint' | 'solid';
 
 type StyleGroupKey =
   | 'pen'
@@ -196,6 +271,14 @@ type ShapeVariant =
   | 'triangle'
   | 'rightTriangle'
   | 'diamond'
+  | 'pentagon'
+  | 'hexagon'
+  | 'star'
+  | 'cube'
+  | 'cylinder'
+  | 'parabola'
+  | 'sineWave'
+  | 'parallelLines'
   | 'axes';
 
 const SHAPE_TOOLS: Array<{ id: ShapeVariant; label: string; icon: React.ReactNode }> = [
@@ -203,22 +286,38 @@ const SHAPE_TOOLS: Array<{ id: ShapeVariant; label: string; icon: React.ReactNod
   { id: 'dashedLine', label: 'Dashed', icon: <DashedLineIcon className="w-4 h-4" /> },
   { id: 'arrow', label: 'Arrow', icon: <ArrowUpRight className="w-4 h-4" /> },
   { id: 'doubleArrow', label: '2-Way', icon: <MoveHorizontal className="w-4 h-4" /> },
+  { id: 'parallelLines', label: 'Parallel', icon: <Equal className="w-4 h-4" /> },
   { id: 'rect', label: 'Rect', icon: <Square className="w-4 h-4" /> },
   { id: 'circle', label: 'Circle', icon: <Circle className="w-4 h-4" /> },
   { id: 'triangle', label: 'Triangle', icon: <Triangle className="w-4 h-4" /> },
   { id: 'rightTriangle', label: 'Right Δ', icon: <RightTriangleIcon className="w-4 h-4" /> },
   { id: 'diamond', label: 'Diamond', icon: <Diamond className="w-4 h-4" /> },
+  { id: 'pentagon', label: 'Pentagon', icon: <Pentagon className="w-4 h-4" /> },
+  { id: 'hexagon', label: 'Hexagon', icon: <Hexagon className="w-4 h-4" /> },
+  { id: 'star', label: 'Star', icon: <Star className="w-4 h-4" /> },
+  { id: 'cube', label: 'Cube 3D', icon: <Box className="w-4 h-4" /> },
+  { id: 'cylinder', label: 'Cylinder', icon: <Cylinder className="w-4 h-4" /> },
+  { id: 'parabola', label: 'Parabola', icon: <span className="text-xs font-black leading-none">∪</span> },
+  { id: 'sineWave', label: 'Wave', icon: <Waves className="w-4 h-4" /> },
   { id: 'axes', label: 'XY Axes', icon: <Axis3d className="w-4 h-4" /> },
 ];
 
-const SHAPE_SET = new Set<WhiteboardTool>(SHAPE_TOOLS.map((s) => s.id));
+const SHAPE_SET = new Set<WhiteboardTool>([
+  ...SHAPE_TOOLS.map((s) => s.id),
+  ...(Array.from(EXTENDED_GEOMETRY_SET) as WhiteboardTool[]),
+]);
+
+const STROKE_TOOLS_SET = new Set<string>([
+  'pen', 'pencil', 'calligraphy', 'fountain', 'finePen', 'thickPen',
+  'marker', 'brush', 'magicPen', 'shapePen', 'highlighter', 'eraser',
+]);
 
 function getStyleGroupForTool(t: WhiteboardTool): StyleGroupKey {
-  if (t === 'pen') return 'pen';
+  if (t === 'pen' || t === 'finePen' || t === 'thickPen' || t === 'magicPen' || t === 'shapePen') return 'pen';
   if (t === 'pencil') return 'pencil';
-  if (t === 'calligraphy') return 'calligraphy';
-  if (t === 'highlighter') return 'highlighter';
-  if (t === 'eraser') return 'eraser';
+  if (t === 'calligraphy' || t === 'fountain') return 'calligraphy';
+  if (t === 'highlighter' || t === 'marker' || t === 'brush') return 'highlighter';
+  if (t === 'eraser' || t === 'areaEraser') return 'eraser';
   if (t === 'compass') return 'compass';
   if (t === 'laser') return 'laser';
   if (SHAPE_SET.has(t)) return 'shapes';
@@ -325,9 +424,67 @@ function detectSmartShape(
     const topSpan = topPts.length ? Math.max(...topPts.map((p) => p.x)) - Math.min(...topPts.map((p) => p.x)) : w;
     const botSpan = botPts.length ? Math.max(...botPts.map((p) => p.x)) - Math.min(...botPts.map((p) => p.x)) : 0;
     if (topSpan < w * 0.42 && botSpan > w * 0.65) {
+      // Detect right triangle if one vertical side hugs the edge tightly
+      const leftWall = pts.filter((p) => Math.abs(p.x - minX) < edgeTol).length / pts.length;
       return {
         ...el,
-        tool: 'triangle',
+        tool: leftWall > 0.26 ? 'rightTriangle' : 'triangle',
+        points: undefined,
+        x1: minX,
+        y1: minY,
+        x2: maxX,
+        y2: maxY,
+      };
+    }
+
+    // Diamond check: tight corners near top/bottom/left/right midpoints
+    const nearLeftMid = pts.some((p) => Math.abs(p.x - minX) < edgeTol && Math.abs(p.y - cy) < h * 0.25);
+    const nearRightMid = pts.some((p) => Math.abs(p.x - maxX) < edgeTol && Math.abs(p.y - cy) < h * 0.25);
+    const nearTopMid = pts.some((p) => Math.abs(p.y - minY) < edgeTol && Math.abs(p.x - cx) < w * 0.25);
+    const nearBotMid = pts.some((p) => Math.abs(p.y - maxY) < edgeTol && Math.abs(p.x - cx) < w * 0.25);
+    const cornerHits = pts.filter(
+      (p) =>
+        (Math.abs(p.x - minX) < w * 0.16 && Math.abs(p.y - minY) < h * 0.16) ||
+        (Math.abs(p.x - maxX) < w * 0.16 && Math.abs(p.y - minY) < h * 0.16) ||
+        (Math.abs(p.x - minX) < w * 0.16 && Math.abs(p.y - maxY) < h * 0.16) ||
+        (Math.abs(p.x - maxX) < w * 0.16 && Math.abs(p.y - maxY) < h * 0.16)
+    ).length;
+    if (nearLeftMid && nearRightMid && nearTopMid && nearBotMid && cornerHits <= 1) {
+      return {
+        ...el,
+        tool: 'diamond',
+        points: undefined,
+        x1: minX,
+        y1: minY,
+        x2: maxX,
+        y2: maxY,
+      };
+    }
+
+    // Star / Pentagon detection via radial peak counting
+    const radii = pts.map((p) => Math.hypot((p.x - cx) / rx, (p.y - cy) / ry));
+    let peaks = 0;
+    let valleys = 0;
+    for (let i = 2; i < radii.length - 2; i++) {
+      const r = radii[i];
+      if (r > radii[i - 1] && r > radii[i + 1] && r > radii[i - 2] && r > radii[i + 2] && r > 0.92) peaks++;
+      if (r < radii[i - 1] && r < radii[i + 1] && r < 0.72) valleys++;
+    }
+    if (peaks >= 4 && peaks <= 6 && valleys >= 3) {
+      return {
+        ...el,
+        tool: 'star',
+        points: undefined,
+        x1: minX,
+        y1: minY,
+        x2: maxX,
+        y2: maxY,
+      };
+    }
+    if (avgDev < 0.30 && peaks === 5) {
+      return {
+        ...el,
+        tool: 'pentagon',
         points: undefined,
         x1: minX,
         y1: minY,
@@ -507,8 +664,31 @@ function drawBackgroundOnContext(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  bg: WhiteboardBackground
+  bg: WhiteboardBackground,
+  customBgColor?: string
 ) {
+  if (bg === 'custom' && customBgColor) {
+    ctx.fillStyle = customBgColor;
+    ctx.fillRect(0, 0, width, height);
+    return;
+  }
+  if (bg === 'coordinate') {
+    ctx.fillStyle = '#f8fbff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.strokeStyle = 'rgba(59,130,246,0.14)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = 0; x <= width; x += 28) { ctx.moveTo(x, 0); ctx.lineTo(x, height); }
+    for (let y = 0; y <= height; y += 28) { ctx.moveTo(0, y); ctx.lineTo(width, y); }
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(15,23,42,0.5)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, height / 2); ctx.lineTo(width, height / 2);
+    ctx.moveTo(width / 2, 0); ctx.lineTo(width / 2, height);
+    ctx.stroke();
+    return;
+  }
   if (bg === 'grid') {
     ctx.fillStyle = '#fcfdff';
     ctx.fillRect(0, 0, width, height);
@@ -616,6 +796,32 @@ function drawBackgroundOnContext(
       ctx.lineTo(width, y);
     }
     ctx.stroke();
+  } else if (bg === 'blackboard') {
+    ctx.fillStyle = '#0b0f17';
+    ctx.fillRect(0, 0, width, height);
+    ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = 0; x <= width; x += 48) {
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, height);
+    }
+    for (let y = 0; y <= height; y += 48) {
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+    }
+    ctx.stroke();
+  } else if (bg === 'sepia') {
+    ctx.fillStyle = '#f6eedb';
+    ctx.fillRect(0, 0, width, height);
+    ctx.strokeStyle = 'rgba(180,130,60,0.16)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let y = 34; y <= height; y += 34) {
+      ctx.moveTo(0, y);
+      ctx.lineTo(width, y);
+    }
+    ctx.stroke();
   } else {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, width, height);
@@ -681,10 +887,60 @@ function drawCalligraphyStroke(
   ctx.fill();
 }
 
+function applyShapeFill(
+  ctx: CanvasRenderingContext2D,
+  el: WhiteboardElement,
+  customOpacity: number | undefined
+) {
+  const mode = el.fillStyle || (el.filled ? 'tint' : 'none');
+  if (mode === 'none') return;
+  ctx.save();
+  ctx.globalAlpha = mode === 'solid' ? customOpacity ?? 0.92 : (customOpacity ?? 1) * 0.2;
+  ctx.fillStyle = el.color;
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawPolygonPath(
+  ctx: CanvasRenderingContext2D,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  sides: number
+) {
+  const cx = (x1 + x2) / 2;
+  const cy = (y1 + y2) / 2;
+  const rx = Math.abs(x2 - x1) / 2;
+  const ry = Math.abs(y2 - y1) / 2;
+  ctx.beginPath();
+  for (let i = 0; i < sides; i++) {
+    const a = -Math.PI / 2 + (i * Math.PI * 2) / sides;
+    const px = cx + Math.cos(a) * rx;
+    const py = cy + Math.sin(a) * ry;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+
 function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement) {
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
+
+  // Apply element Flip / Rotation around its center
+  if (el.flipX || el.flipY || el.rotation) {
+    const box = getElementBounds(el);
+    if (box) {
+      const cx = (box.x1 + box.x2) / 2;
+      const cy = (box.y1 + box.y2) / 2;
+      ctx.translate(cx, cy);
+      if (el.rotation) ctx.rotate((el.rotation * Math.PI) / 180);
+      if (el.flipX || el.flipY) ctx.scale(el.flipX ? -1 : 1, el.flipY ? -1 : 1);
+      ctx.translate(-cx, -cy);
+    }
+  }
 
   const customOpacity =
     typeof el.opacity === 'number' ? Math.max(0.08, Math.min(1, el.opacity)) : undefined;
@@ -693,6 +949,22 @@ function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement) {
     ctx.globalAlpha = customOpacity ?? 0.34;
     ctx.strokeStyle = el.color;
     ctx.lineWidth = Math.max(6, el.width);
+  } else if (el.tool === 'marker') {
+    ctx.globalAlpha = customOpacity ?? 0.88;
+    ctx.strokeStyle = el.color;
+    ctx.lineWidth = Math.max(6, el.width * 1.4);
+  } else if (el.tool === 'brush') {
+    ctx.globalAlpha = customOpacity ?? 0.82;
+    ctx.strokeStyle = el.color;
+    ctx.lineWidth = Math.max(8, el.width * 1.8);
+  } else if (el.tool === 'finePen') {
+    ctx.globalAlpha = customOpacity ?? 1;
+    ctx.strokeStyle = el.color;
+    ctx.lineWidth = Math.max(1, Math.min(2.2, el.width * 0.55));
+  } else if (el.tool === 'thickPen') {
+    ctx.globalAlpha = customOpacity ?? 1;
+    ctx.strokeStyle = el.color;
+    ctx.lineWidth = Math.max(6, el.width * 1.6);
   } else if (el.tool === 'eraser') {
     ctx.globalCompositeOperation = 'destination-out';
     ctx.strokeStyle = 'rgba(0,0,0,1)';
@@ -708,14 +980,183 @@ function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement) {
     ctx.lineWidth = el.width;
   }
 
-  if (el.tool === 'calligraphy' && el.points && el.points.length > 0) {
-    drawCalligraphyStroke(ctx, el.points, Math.max(3, el.width));
+  // Optional stroke gradient
+  if (el.strokeGradient && el.tool !== 'eraser' && el.points && el.points.length > 1) {
+    const p0 = el.points[0];
+    const pN = el.points[el.points.length - 1];
+    const grad = ctx.createLinearGradient(p0.x, p0.y, pN.x, pN.y);
+    grad.addColorStop(0, el.color);
+    grad.addColorStop(1, el.strokeGradient);
+    ctx.strokeStyle = grad;
+  }
+
+  if (el.tool !== 'eraser' && el.strokeStyle === 'dashed') {
+    ctx.setLineDash([Math.max(8, el.width * 2.8), Math.max(6, el.width * 2)]);
+  } else if (el.tool !== 'eraser' && el.strokeStyle === 'dotted') {
+    ctx.setLineDash([1.5, Math.max(6, el.width * 2.2)]);
+  }
+
+  if (el.tool === 'areaEraser' && el.x1 !== undefined && el.y1 !== undefined && el.x2 !== undefined && el.y2 !== undefined) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = 'rgba(0,0,0,1)';
+    ctx.fillRect(Math.min(el.x1, el.x2), Math.min(el.y1, el.y2), Math.abs(el.x2 - el.x1), Math.abs(el.y2 - el.y1));
+    ctx.restore();
+  } else if ((el.tool === 'calligraphy' || el.tool === 'fountain') && el.points && el.points.length > 0) {
+    drawCalligraphyStroke(ctx, el.points, Math.max(2.5, el.tool === 'fountain' ? el.width * 0.8 : el.width));
+  } else if (STROKE_TOOLS_SET.has(el.tool) && el.points && el.points.length > 0) {
+    if (el.tool !== 'eraser' && el.strokeStyle === 'rainbow' && el.points.length > 1) {
+      for (let i = 1; i < el.points.length; i++) {
+        ctx.strokeStyle = `hsl(${(i * 9) % 360}, 92%, 52%)`;
+        ctx.beginPath();
+        ctx.moveTo(el.points[i - 1].x, el.points[i - 1].y);
+        ctx.lineTo(el.points[i].x, el.points[i].y);
+        ctx.stroke();
+      }
+    } else if (el.tool !== 'eraser' && el.strokeStyle === 'spray') {
+      ctx.fillStyle = el.color;
+      const spread = Math.max(6, el.width * 2.2);
+      for (let i = 0; i < el.points.length; i++) {
+        const p = el.points[i];
+        // Deterministic spray dots so strokes never flicker on redraw
+        for (let k = 0; k < 7; k++) {
+          const seed = Math.sin((i + 1) * 12.9898 + (k + 1) * 78.233) * 43758.5453;
+          const r1 = seed - Math.floor(seed);
+          const seed2 = Math.sin((i + 1) * 39.3468 + (k + 1) * 11.135) * 24634.6345;
+          const r2 = seed2 - Math.floor(seed2);
+          const ang = r1 * Math.PI * 2;
+          const rad = r2 * spread;
+          ctx.fillRect(p.x + Math.cos(ang) * rad, p.y + Math.sin(ang) * rad, 1.8, 1.8);
+        }
+      }
+    } else {
+      drawSmoothStroke(ctx, el.points);
+    }
   } else if (
-    (el.tool === 'pen' || el.tool === 'pencil' || el.tool === 'highlighter' || el.tool === 'eraser') &&
-    el.points &&
-    el.points.length > 0
+    el.tool === 'pentagon' &&
+    el.x1 !== undefined && el.y1 !== undefined && el.x2 !== undefined && el.y2 !== undefined
   ) {
-    drawSmoothStroke(ctx, el.points);
+    drawPolygonPath(ctx, el.x1, el.y1, el.x2, el.y2, 5);
+    applyShapeFill(ctx, el, customOpacity);
+    ctx.stroke();
+  } else if (
+    el.tool === 'hexagon' &&
+    el.x1 !== undefined && el.y1 !== undefined && el.x2 !== undefined && el.y2 !== undefined
+  ) {
+    drawPolygonPath(ctx, el.x1, el.y1, el.x2, el.y2, 6);
+    applyShapeFill(ctx, el, customOpacity);
+    ctx.stroke();
+  } else if (
+    el.tool === 'star' &&
+    el.x1 !== undefined && el.y1 !== undefined && el.x2 !== undefined && el.y2 !== undefined
+  ) {
+    const cx = (el.x1 + el.x2) / 2;
+    const cy = (el.y1 + el.y2) / 2;
+    const rx = Math.abs(el.x2 - el.x1) / 2;
+    const ry = Math.abs(el.y2 - el.y1) / 2;
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const a = -Math.PI / 2 + (i * Math.PI) / 5;
+      const scale = i % 2 === 0 ? 1 : 0.42;
+      const px = cx + Math.cos(a) * rx * scale;
+      const py = cy + Math.sin(a) * ry * scale;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    applyShapeFill(ctx, el, customOpacity);
+    ctx.stroke();
+  } else if (
+    el.tool === 'cube' &&
+    el.x1 !== undefined && el.y1 !== undefined && el.x2 !== undefined && el.y2 !== undefined
+  ) {
+    const minX = Math.min(el.x1, el.x2);
+    const maxX = Math.max(el.x1, el.x2);
+    const minY = Math.min(el.y1, el.y2);
+    const maxY = Math.max(el.y1, el.y2);
+    const dx = (maxX - minX) * 0.25;
+    const dy = (maxY - minY) * 0.25;
+    const fw = maxX - minX - dx;
+    const fh = maxY - minY - dy;
+    ctx.strokeRect(minX, minY + dy, fw, fh);
+    ctx.strokeRect(minX + dx, minY, fw, fh);
+    ctx.beginPath();
+    ctx.moveTo(minX, minY + dy); ctx.lineTo(minX + dx, minY);
+    ctx.moveTo(minX + fw, minY + dy); ctx.lineTo(maxX, minY);
+    ctx.moveTo(minX, maxY); ctx.lineTo(minX + dx, minY + fh);
+    ctx.moveTo(minX + fw, maxY); ctx.lineTo(maxX, minY + fh);
+    ctx.stroke();
+  } else if (
+    el.tool === 'cylinder' &&
+    el.x1 !== undefined && el.y1 !== undefined && el.x2 !== undefined && el.y2 !== undefined
+  ) {
+    const minX = Math.min(el.x1, el.x2);
+    const maxX = Math.max(el.x1, el.x2);
+    const minY = Math.min(el.y1, el.y2);
+    const maxY = Math.max(el.y1, el.y2);
+    const cx = (minX + maxX) / 2;
+    const rx = Math.max(2, (maxX - minX) / 2);
+    const ry = Math.max(4, Math.min(24, (maxY - minY) * 0.16));
+    ctx.beginPath();
+    ctx.ellipse(cx, minY + ry, rx, ry, 0, 0, Math.PI * 2);
+    applyShapeFill(ctx, el, customOpacity);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(minX, minY + ry);
+    ctx.lineTo(minX, maxY - ry);
+    ctx.moveTo(maxX, minY + ry);
+    ctx.lineTo(maxX, maxY - ry);
+    ctx.ellipse(cx, maxY - ry, rx, ry, 0, 0, Math.PI);
+    ctx.stroke();
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.ellipse(cx, maxY - ry, rx, ry, 0, Math.PI, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  } else if (
+    el.tool === 'parabola' &&
+    el.x1 !== undefined && el.y1 !== undefined && el.x2 !== undefined && el.y2 !== undefined
+  ) {
+    const minX = Math.min(el.x1, el.x2);
+    const maxX = Math.max(el.x1, el.x2);
+    const minY = Math.min(el.y1, el.y2);
+    const maxY = Math.max(el.y1, el.y2);
+    const midX = (minX + maxX) / 2;
+    ctx.beginPath();
+    ctx.moveTo(minX, minY);
+    ctx.quadraticCurveTo(midX, maxY + (maxY - minY) * 0.9, maxX, minY);
+    ctx.stroke();
+  } else if (
+    el.tool === 'sineWave' &&
+    el.x1 !== undefined && el.y1 !== undefined && el.x2 !== undefined && el.y2 !== undefined
+  ) {
+    const minX = Math.min(el.x1, el.x2);
+    const maxX = Math.max(el.x1, el.x2);
+    const midY = (el.y1 + el.y2) / 2;
+    const amp = Math.abs(el.y2 - el.y1) / 2;
+    const span = Math.max(10, maxX - minX);
+    ctx.beginPath();
+    for (let i = 0; i <= 60; i++) {
+      const t = i / 60;
+      const x = minX + t * span;
+      const y = midY - Math.sin(t * Math.PI * 4) * amp;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  } else if (
+    el.tool === 'parallelLines' &&
+    el.x1 !== undefined && el.y1 !== undefined && el.x2 !== undefined && el.y2 !== undefined
+  ) {
+    const gap = Math.max(16, Math.min(48, Math.abs(el.y2 - el.y1) * 0.6 || 28));
+    const headLen = Math.max(9, el.width * 3);
+    ctx.beginPath();
+    ctx.moveTo(el.x1, el.y1); ctx.lineTo(el.x2, el.y1);
+    ctx.moveTo(el.x1, el.y1 + gap); ctx.lineTo(el.x2, el.y1 + gap);
+    ctx.stroke();
+    drawArrowHead(ctx, el.x1, el.y1, el.x2, el.y1, headLen);
+    drawArrowHead(ctx, el.x1, el.y1 + gap, el.x2, el.y1 + gap, headLen);
   } else if (
     el.tool === 'compass' &&
     el.x1 !== undefined && el.y1 !== undefined && el.x2 !== undefined && el.y2 !== undefined
@@ -933,12 +1374,34 @@ function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement) {
     ctx.fillText('O', midX - 14, midY + 12);
   } else if (el.tool === 'text' && el.text && el.x1 !== undefined && el.y1 !== undefined) {
     const size = el.fontSize || 22;
-    ctx.font = `600 ${size}px "Plus Jakarta Sans", sans-serif`;
+    const weight = el.fontWeight || '600';
+    const style = el.fontStyle === 'italic' ? 'italic ' : '';
+    ctx.font = `${style}${weight} ${size}px ${el.fontFamily || '"Plus Jakarta Sans", sans-serif'}`;
     ctx.textBaseline = 'top';
+    ctx.textAlign = el.textAlign || 'left';
     const lines = el.text.split('\n');
+    const maxW = Math.max(20, ...lines.map((l) => ctx.measureText(l).width));
+    if (el.textBg) {
+      ctx.save();
+      ctx.fillStyle = el.textBg;
+      const bx = el.textAlign === 'center' ? el.x1 - maxW / 2 - 6 : el.textAlign === 'right' ? el.x1 - maxW - 6 : el.x1 - 6;
+      ctx.fillRect(bx, el.y1 - 4, maxW + 12, lines.length * (size * (el.lineSpacing || 1.28)) + 8);
+      ctx.restore();
+    }
     lines.forEach((line, idx) => {
-      ctx.fillText(line, el.x1!, el.y1! + idx * (size * 1.28));
+      const ly = el.y1! + idx * (size * (el.lineSpacing || 1.28));
+      ctx.fillText(line, el.x1!, ly);
+      if (el.textUnderline) {
+        const lw = ctx.measureText(line).width;
+        const ux = el.textAlign === 'center' ? el.x1! - lw / 2 : el.textAlign === 'right' ? el.x1! - lw : el.x1!;
+        ctx.beginPath();
+        ctx.lineWidth = Math.max(1.5, size * 0.06);
+        ctx.moveTo(ux, ly + size * 1.05);
+        ctx.lineTo(ux + lw, ly + size * 1.05);
+        ctx.stroke();
+      }
     });
+    ctx.textAlign = 'left';
   } else if (el.tool === 'note' && el.text && el.x1 !== undefined && el.y1 !== undefined) {
     const size = el.fontSize || 16;
     ctx.font = `600 ${size}px "Plus Jakarta Sans", sans-serif`;
@@ -949,9 +1412,11 @@ function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement) {
     const boxW = Math.min(340, maxLineW + padX * 2);
     const boxH = lines.length * (size * 1.35) + padY * 2;
     ctx.save();
-    ctx.shadowColor = 'rgba(15,23,42,0.22)';
-    ctx.shadowBlur = 14;
-    ctx.shadowOffsetY = 6;
+    // Fast 2-pass offset shadow (avoids slow CPU Gaussian shadowBlur on every redraw)
+    ctx.fillStyle = 'rgba(15,23,42,0.10)';
+    ctx.beginPath();
+    ctx.roundRect(el.x1 + 2, el.y1 + 6, boxW, boxH, 12);
+    ctx.fill();
     ctx.fillStyle = el.noteColor || '#fef08a';
     ctx.beginPath();
     ctx.roundRect(el.x1, el.y1, boxW, boxH, 12);
@@ -967,6 +1432,9 @@ function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement) {
     lines.forEach((line, idx) => {
       ctx.fillText(line, el.x1! + padX, el.y1! + padY + idx * (size * 1.35), boxW - padX * 2);
     });
+  } else {
+    // Delegate all 55+ extended geometry shapes, polygons, advanced & 3D solids
+    drawExtendedGeometry(ctx, el, true);
   }
 
   ctx.restore();
@@ -991,12 +1459,13 @@ type DockPopover =
   | 'pages'
   | null;
 
-export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
+export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   classId,
   subject,
   isTeacher,
   chromeVisible = false,
   forceRotated = false,
+  classResources = [],
   onShareSmartNote,
   onBoardTextChange,
   onSendBoardNotes,
@@ -1035,10 +1504,20 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
   const [eraserMode, setEraserMode] = useState<EraserMode>('object');
   const [color, setColor] = useState('#0f172a');
   const [shapeFilled, setShapeFilled] = useState(false);
+  const [fillStyle, setFillStyle] = useState<FillStyleType>('none');
+  const [strokeStyle, setStrokeStyle] = useState<StrokeStyleType>('solid');
+  const [symmetryMode, setSymmetryMode] = useState<SymmetryMode>('off');
+  const [gridSnap, setGridSnap] = useState(false);
+  const [fadeInkMode, setFadeInkMode] = useState(false);
+  const [laserStyle, setLaserStyle] = useState<LaserStyle>('trail');
+  const [recentColors, setRecentColors] = useState<string[]>([]);
   const [noteColor, setNoteColor] = useState(NOTE_COLORS[0]);
-  const [autoShapeEnabled, setAutoShapeEnabled] = useState(false);
+  const [autoShapeEnabled, setAutoShapeEnabled] = useState(true);
+  const [focusZenMode, setFocusZenMode] = useState(false);
+  const [showSplitDivider, setShowSplitDivider] = useState(false);
+  const [splitPct, setSplitPct] = useState(50);
 
-  // Interactive Teaching Overlays
+  // Interactive Teaching Overlays & Pro Widgets
   const [showRuler, setShowRuler] = useState(false);
   const [rulerState, setRulerState] = useState<RulerState>({ x: 140, y: 180, angle: 0, length: 380 });
   const [showProtractor, setShowProtractor] = useState(false);
@@ -1048,6 +1527,62 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
   const [showSpotlight, setShowSpotlight] = useState(false);
   const [showCurtain, setShowCurtain] = useState(false);
   const [showTimer, setShowTimer] = useState(false);
+  const [showCalculator, setShowCalculator] = useState(false);
+  const [showFunctionPlotter, setShowFunctionPlotter] = useState(false);
+  const [showTableModal, setShowTableModal] = useState(false);
+  const [showStickersModal, setShowStickersModal] = useState(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [showResourcesDrawer, setShowResourcesDrawer] = useState(false);
+  const [editingPageTitleIdx, setEditingPageTitleIdx] = useState<number | null>(null);
+  const [pageTitleDraft, setPageTitleDraft] = useState('');
+
+  // Professional Whiteboard Shell: Eye View Mode, Dockable Panels, Search, Prefs, Layers, Enhancer
+  const [viewMode, setViewMode] = useState(false);
+  type ActivePanelId = 'drawing' | 'eraser' | 'geometry' | 'math' | 'insert' | 'enhancer' | 'layers' | 'more';
+  const [activePanel, setActivePanel] = useState<ActivePanelId | null>(null);
+  const [pinnedPanels, setPinnedPanels] = useState<ActivePanelId[]>([]);
+  const [toolbarPrefs, setToolbarPrefs] = useState<ToolbarPrefs>(() => loadToolbarPrefs());
+  const [toolSearchOpen, setToolSearchOpen] = useState(false);
+  const [toolSearchQuery, setToolSearchQuery] = useState('');
+  const [gradientColor, setGradientColor] = useState('');
+  const [strokeSmoothness, setStrokeSmoothness] = useState(0.5);
+  const [pressureSensitive, setPressureSensitive] = useState(true);
+  const [showMeasurementsDefault, setShowMeasurementsDefault] = useState(false);
+  const [customPresets, setCustomPresets] = useState<BrushPreset[]>(() => {
+    try {
+      const raw = localStorage.getItem(FAV_BRUSHES_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch { return []; }
+  });
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [activeLayerId, setActiveLayerId] = useState<string>('layer-default');
+  const [enhancerStrength, setEnhancerStrength] = useState(55);
+  const [enhancerSmooth, setEnhancerSmooth] = useState(true);
+  const [enhancerBaseline, setEnhancerBaseline] = useState(true);
+  const [enhancerSpacing, setEnhancerSpacing] = useState(true);
+  const [enhancerAutoMode, setEnhancerAutoMode] = useState(false);
+  const [enhancerScope, setEnhancerScope] = useState<'page' | 'selected'>('page');
+  const [enhancerPreview, setEnhancerPreview] = useState<{ pageId: string; elements: WhiteboardElement[]; modifiedCount: number } | null>(null);
+  const [snapshots, setSnapshots] = useState<Array<BoardSnapshot & { pages: WhiteboardPage[] }>>([]);
+  const [statusToast, setStatusToast] = useState<string | null>(null);
+
+  const flashToast = useCallback((msg: string) => {
+    setStatusToast(msg);
+    window.setTimeout(() => setStatusToast((cur) => (cur === msg ? null : cur)), 2400);
+  }, []);
+
+  const openOrTogglePanel = useCallback((id: ActivePanelId) => {
+    setActivePanel((cur) => (cur === id ? null : id));
+  }, []);
+
+  const togglePinPanel = useCallback((id: ActivePanelId) => {
+    setPinnedPanels((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }, []);
+
+  const updateToolbarPrefs = useCallback((next: ToolbarPrefs) => {
+    setToolbarPrefs(next);
+    saveToolbarPrefs(next);
+  }, []);
 
   // Independent color, thickness & opacity settings per tool group
   const [toolStyles, setToolStyles] = useState<Record<StyleGroupKey, ToolStyle>>(() => ({
@@ -1056,12 +1591,28 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
-  const [draftElement, setDraftElement] = useState<WhiteboardElement | null>(null);
-  const [laserPos, setLaserPos] = useState<WhiteboardPoint | null>(null);
-  const [laserTrail, setLaserTrail] = useState<WhiteboardPoint[]>([]);
-  const [eraserCursor, setEraserCursor] = useState<WhiteboardPoint | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [openMenu, setOpenMenu] = useState<DockPopover>(null);
+
+  // Zero-re-render refs for high-frequency ink, laser, eraser, disappearing ink & hold-to-snap
+  const draftRef = useRef<WhiteboardElement | null>(null);
+  const laserPosRef = useRef<WhiteboardPoint | null>(null);
+  const laserTrailRef = useRef<WhiteboardPoint[]>([]);
+  const fadingStrokesRef = useRef<Array<{ el: WhiteboardElement; expiresAt: number }>>([]);
+  const fadeRafRef = useRef<number | null>(null);
+  const holdSnapTimerRef = useRef<number | null>(null);
+  const hasHoldSnappedRef = useRef(false);
+  const clipboardElRef = useRef<WhiteboardElement | null>(null);
+  const eraserCursorRef = useRef<WhiteboardPoint | null>(null);
+  const dragPreviewElRef = useRef<WhiteboardElement | null>(null);
+  const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const activeRafRef = useRef<number | null>(null);
+  const viewStateRef = useRef({ panX: 0, panY: 0, zoom: 1, laserColor: '#f43f5e', laserGlowSize: 16, laserStyle: 'trail' as LaserStyle, symmetryMode: 'off' as SymmetryMode, eraserWidth: 24, eraserMode: 'object' as EraserMode, isTeacher, tool: 'pen' as WhiteboardTool });
+  const boardSummaryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const pushRecentColor = useCallback((hex: string) => {
+    setRecentColors((prev) => [hex, ...prev.filter((c) => c !== hex)].slice(0, 6));
+  }, []);
 
   // Sync active color when switching tools so each tool remembers its own color
   const switchTool = useCallback((nextTool: WhiteboardTool) => {
@@ -1221,7 +1772,14 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
 
   useEffect(() => {
     if (!onBoardTextChange) return;
-    onBoardTextChange(buildTextSummary(pages));
+    if (boardSummaryTimerRef.current) clearTimeout(boardSummaryTimerRef.current);
+    boardSummaryTimerRef.current = setTimeout(() => {
+      boardSummaryTimerRef.current = null;
+      onBoardTextChange(buildTextSummary(pages));
+    }, 450);
+    return () => {
+      if (boardSummaryTimerRef.current) clearTimeout(boardSummaryTimerRef.current);
+    };
   }, [pages, onBoardTextChange, buildTextSummary]);
 
   const persistBoard = useCallback(
@@ -1236,19 +1794,20 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
         elements: p.elements.slice(-320),
       }));
 
-      try {
-        localStorage.setItem(
-          localDraftKey,
-          JSON.stringify({ pages: trimmedPages, activePageIndex: clampedIdx, updatedAt: Date.now() })
-        );
-      } catch {}
-
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
 
       const flush = async () => {
+        // Serialize to localStorage asynchronously off the pointerup frame
+        try {
+          localStorage.setItem(
+            localDraftKey,
+            JSON.stringify({ pages: trimmedPages, activePageIndex: clampedIdx, updatedAt: Date.now() })
+          );
+        } catch {}
+
         isSavingRef.current = true;
         try {
           await setDoc(
@@ -1271,12 +1830,15 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
 
       setSaveState('saving');
       if (immediate) {
-        void flush();
+        saveTimerRef.current = setTimeout(() => {
+          saveTimerRef.current = null;
+          void flush();
+        }, 0);
       } else {
         saveTimerRef.current = setTimeout(() => {
           saveTimerRef.current = null;
           void flush();
-        }, 160);
+        }, 200);
       }
     },
     [classId, isTeacher, localDraftKey]
@@ -1285,10 +1847,245 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
   useEffect(() => {
     return () => {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (activeRafRef.current !== null) cancelAnimationFrame(activeRafRef.current);
+      if (fadeRafRef.current !== null) cancelAnimationFrame(fadeRafRef.current);
+      if (holdSnapTimerRef.current !== null) window.clearTimeout(holdSnapTimerRef.current);
+      if (boardSummaryTimerRef.current) clearTimeout(boardSummaryTimerRef.current);
     };
   }, []);
 
-  // Re-render canvas
+  // Keep view refs in sync for zero-re-render active overlay rendering
+  viewStateRef.current = {
+    panX: pan.x,
+    panY: pan.y,
+    zoom,
+    laserColor: toolStyles.laser.color || '#f43f5e',
+    laserGlowSize: Math.max(10, toolStyles.laser.width + 4),
+    laserStyle,
+    symmetryMode,
+    eraserWidth: toolStyles.eraser.width,
+    eraserMode,
+    isTeacher,
+    tool,
+  };
+
+  // Ultra-fast active overlay canvas renderer (only in-flight stroke, drag preview, laser & eraser ring)
+  const renderActiveOverlay = useCallback(() => {
+    activeRafRef.current = null;
+    const overlay = activeCanvasRef.current;
+    const container = containerRef.current;
+    if (!overlay || !container) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const width = container.clientWidth;
+    const height = container.clientHeight;
+    if (width === 0 || height === 0) return;
+
+    const targetW = Math.round(width * dpr);
+    const targetH = Math.round(height * dpr);
+    if (overlay.width !== targetW || overlay.height !== targetH) {
+      overlay.width = targetW;
+      overlay.height = targetH;
+    }
+
+    let ctx: CanvasRenderingContext2D | null = null;
+    try {
+      ctx = overlay.getContext('2d', { desynchronized: true });
+    } catch {
+      ctx = overlay.getContext('2d');
+    }
+    if (!ctx) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    const vs = viewStateRef.current;
+    const draft = draftRef.current;
+    const dragPreview = dragPreviewElRef.current;
+    const laserPos = laserPosRef.current;
+    const laserTrail = laserTrailRef.current;
+    const eraserCursor = eraserCursorRef.current;
+
+    const fading = fadingStrokesRef.current;
+    const nowMs = performance.now();
+    const hasActiveFading = fading.length > 0;
+    if (!draft && !dragPreview && !laserPos && laserTrail.length === 0 && !eraserCursor && !hasActiveFading && vs.symmetryMode === 'off') return;
+
+    ctx.save();
+    // Subtle mirror axis guides when symmetry mode is active
+    if (vs.symmetryMode !== 'off') {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56,189,248,0.45)';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([6, 5]);
+      if (vs.symmetryMode === 'h' || vs.symmetryMode === '4way') {
+        ctx.beginPath();
+        ctx.moveTo(width / 2, 0);
+        ctx.lineTo(width / 2, height);
+        ctx.stroke();
+      }
+      if (vs.symmetryMode === 'v' || vs.symmetryMode === '4way') {
+        ctx.beginPath();
+        ctx.moveTo(0, height / 2);
+        ctx.lineTo(width, height / 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    ctx.translate(vs.panX, vs.panY);
+    ctx.scale(vs.zoom, vs.zoom);
+
+    const buildSymmetryClones = (src: WhiteboardElement): WhiteboardElement[] => {
+      if (vs.symmetryMode === 'off' || src.tool === 'eraser') return [];
+      const midX = (width / 2 - vs.panX) / vs.zoom;
+      const midY = (height / 2 - vs.panY) / vs.zoom;
+      const mirrorPt = (p: WhiteboardPoint, mx: boolean, my: boolean) => ({
+        x: mx ? midX * 2 - p.x : p.x,
+        y: my ? midY * 2 - p.y : p.y,
+      });
+      const cloneAxis = (mx: boolean, my: boolean): WhiteboardElement => ({
+        ...src,
+        id: `${src.id}_${mx ? 'mx' : ''}${my ? 'my' : ''}`,
+        points: src.points?.map((p) => mirrorPt(p, mx, my)),
+        x1: src.x1 !== undefined ? (mx ? midX * 2 - src.x1 : src.x1) : undefined,
+        x2: src.x2 !== undefined ? (mx ? midX * 2 - src.x2 : src.x2) : undefined,
+        y1: src.y1 !== undefined ? (my ? midY * 2 - src.y1 : src.y1) : undefined,
+        y2: src.y2 !== undefined ? (my ? midY * 2 - src.y2 : src.y2) : undefined,
+      });
+      if (vs.symmetryMode === 'h') return [cloneAxis(true, false)];
+      if (vs.symmetryMode === 'v') return [cloneAxis(false, true)];
+      return [cloneAxis(true, false), cloneAxis(false, true), cloneAxis(true, true)];
+    };
+
+    // Draw disappearing fade-out annotator ink
+    if (fading.length > 0) {
+      const alive: typeof fading = [];
+      for (const item of fading) {
+        const remain = item.expiresAt - nowMs;
+        if (remain > 0) {
+          ctx.save();
+          ctx.globalAlpha = Math.max(0, Math.min(1, remain / 1800));
+          drawElement(ctx, item.el);
+          ctx.restore();
+          alive.push(item);
+        }
+      }
+      fadingStrokesRef.current = alive;
+      if (alive.length > 0 && activeRafRef.current === null) {
+        activeRafRef.current = requestAnimationFrame(renderActiveOverlay);
+      }
+    }
+
+    if (draft) {
+      if (draft.tool === 'eraser') {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(239,68,68,0.45)';
+        ctx.lineWidth = Math.max(8, draft.width);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        if (draft.points && draft.points.length > 0) {
+          drawSmoothStroke(ctx, draft.points);
+        }
+        ctx.restore();
+      } else {
+        drawElement(ctx, draft);
+        for (const m of buildSymmetryClones(draft)) {
+          drawElement(ctx, m);
+        }
+      }
+    }
+
+    if (dragPreview) {
+      ctx.save();
+      ctx.globalAlpha = 0.88;
+      drawElement(ctx, dragPreview);
+      const box = getElementBounds(dragPreview);
+      if (box) {
+        ctx.strokeStyle = '#3b82f6';
+        ctx.lineWidth = 1.8 / vs.zoom;
+        ctx.setLineDash([5 / vs.zoom, 4 / vs.zoom]);
+        ctx.strokeRect(box.x1, box.y1, Math.max(24, box.x2 - box.x1), Math.max(24, box.y2 - box.y1));
+      }
+      ctx.restore();
+    }
+
+    if (vs.laserStyle === 'trail' && laserTrail.length > 0) {
+      for (let i = 0; i < laserTrail.length; i++) {
+        const pt = laserTrail[i];
+        const ratio = (i + 1) / laserTrail.length;
+        ctx.save();
+        ctx.globalAlpha = ratio * 0.55;
+        ctx.fillStyle = vs.laserColor;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, Math.max(1.5, (ratio * vs.laserGlowSize) / (2 * vs.zoom)), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    if (laserPos) {
+      const rOuter = (vs.laserGlowSize * 1.4) / vs.zoom;
+      const rCore = (vs.laserGlowSize * 0.5) / vs.zoom;
+      ctx.save();
+      if (vs.laserStyle === 'ring') {
+        ctx.strokeStyle = vs.laserColor;
+        ctx.lineWidth = 3 / vs.zoom;
+        ctx.beginPath();
+        ctx.arc(laserPos.x, laserPos.y, rOuter * 1.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 0.16;
+        ctx.fillStyle = vs.laserColor;
+        ctx.fill();
+      } else if (vs.laserStyle === 'arrow') {
+        const s = 18 / vs.zoom;
+        ctx.fillStyle = vs.laserColor;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2 / vs.zoom;
+        ctx.beginPath();
+        ctx.moveTo(laserPos.x, laserPos.y);
+        ctx.lineTo(laserPos.x + s * 0.85, laserPos.y + s * 0.5);
+        ctx.lineTo(laserPos.x + s * 0.42, laserPos.y + s * 0.58);
+        ctx.lineTo(laserPos.x + s * 0.28, laserPos.y + s * 1.0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.globalAlpha = 0.25;
+        ctx.fillStyle = vs.laserColor;
+        ctx.beginPath();
+        ctx.arc(laserPos.x, laserPos.y, rOuter, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 0.96;
+        ctx.beginPath();
+        ctx.arc(laserPos.x, laserPos.y, rCore, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    if (vs.isTeacher && vs.tool === 'eraser' && eraserCursor) {
+      const r = Math.max(6, vs.eraserWidth / 2);
+      ctx.save();
+      ctx.lineWidth = 1.8 / vs.zoom;
+      ctx.strokeStyle = vs.eraserMode === 'object' ? '#ef4444' : '#3b82f6';
+      ctx.fillStyle = vs.eraserMode === 'object' ? 'rgba(239,68,68,0.12)' : 'rgba(59,130,246,0.14)';
+      ctx.beginPath();
+      ctx.arc(eraserCursor.x, eraserCursor.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }, []);
+
+  const scheduleActiveOverlay = useCallback(() => {
+    if (activeRafRef.current !== null) return;
+    activeRafRef.current = requestAnimationFrame(renderActiveOverlay);
+  }, [renderActiveOverlay]);
+
+  // Re-render STATIC committed layer (never runs on pointermove!)
   const renderCanvas = useCallback(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
@@ -1299,9 +2096,16 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
     const height = container.clientHeight;
     if (width === 0 || height === 0) return;
 
-    if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
+    const targetW = Math.round(width * dpr);
+    const targetH = Math.round(height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const overlay = activeCanvasRef.current;
+    if (overlay && (overlay.width !== targetW || overlay.height !== targetH)) {
+      overlay.width = targetW;
+      overlay.height = targetH;
     }
 
     const ctx = canvas.getContext('2d');
@@ -1314,30 +2118,38 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
     ctx.translate(pan.x, pan.y);
     ctx.scale(zoom, zoom);
 
-    const els = activePage?.elements || [];
+    const hiddenLayerIds = new Set(
+      (activePage?.layers || []).filter((l) => !l.visible).map((l) => l.id)
+    );
+    const els =
+      enhancerPreview && enhancerPreview.pageId === activePage?.id
+        ? enhancerPreview.elements
+        : activePage?.elements || [];
     for (const el of els) {
+      if (el.hidden) continue;
+      if (el.layerId && hiddenLayerIds.has(el.layerId)) continue;
       if (el.tool !== 'image') {
         drawElement(ctx, el);
       }
     }
-    if (draftElement) {
-      drawElement(ctx, draftElement);
-    }
     ctx.restore();
-  }, [activePage, draftElement, pan.x, pan.y, zoom]);
+  }, [activePage, pan.x, pan.y, zoom, enhancerPreview]);
 
   useEffect(() => {
     renderCanvas();
   }, [renderCanvas]);
 
   useEffect(() => {
-    const onResize = () => renderCanvas();
+    const onResize = () => {
+      renderCanvas();
+      scheduleActiveOverlay();
+    };
     window.addEventListener('resize', onResize);
     window.addEventListener('orientationchange', onResize);
     const el = containerRef.current;
     let ro: ResizeObserver | null = null;
     if (el && typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => requestAnimationFrame(renderCanvas));
+      ro = new ResizeObserver(() => requestAnimationFrame(onResize));
       ro.observe(el);
     }
     return () => {
@@ -1345,7 +2157,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
       window.removeEventListener('orientationchange', onResize);
       ro?.disconnect();
     };
-  }, [renderCanvas]);
+  }, [renderCanvas, scheduleActiveOverlay]);
 
   const toLocalViewportPoint = (e: React.PointerEvent<HTMLElement>): { x: number; y: number } => {
     const rect = canvasRef.current?.getBoundingClientRect() || e.currentTarget.getBoundingClientRect();
@@ -1358,10 +2170,14 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
       const snapped = snapLocalPointToRuler(local, rulerState, 24);
       if (snapped.snapped) local = { x: snapped.x, y: snapped.y };
     }
-    return {
-      x: Math.round(((local.x - pan.x) / zoom) * 10) / 10,
-      y: Math.round(((local.y - pan.y) / zoom) * 10) / 10,
-    };
+    let wx = Math.round(((local.x - pan.x) / zoom) * 10) / 10;
+    let wy = Math.round(((local.y - pan.y) / zoom) * 10) / 10;
+    if (gridSnap && !applyRulerSnap) {
+      const g = 24;
+      wx = Math.round(wx / g) * g;
+      wy = Math.round(wy / g) * g;
+    }
+    return { x: wx, y: wy };
   };
 
   const sampleCanvasColor = (localPt: { x: number; y: number }): string | null => {
@@ -1379,8 +2195,29 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
   };
 
   const commitElement = (el: WhiteboardElement) => {
+    const elsToAdd: WhiteboardElement[] = [el];
+    if (symmetryMode !== 'off' && el.tool !== 'eraser' && containerRef.current) {
+      const midX = (containerRef.current.clientWidth / 2 - pan.x) / zoom;
+      const midY = (containerRef.current.clientHeight / 2 - pan.y) / zoom;
+      const mirrorPt = (p: WhiteboardPoint, mx: boolean, my: boolean) => ({
+        x: mx ? midX * 2 - p.x : p.x,
+        y: my ? midY * 2 - p.y : p.y,
+      });
+      const makeMirror = (mx: boolean, my: boolean): WhiteboardElement => ({
+        ...el,
+        id: `${el.id}_${mx ? 'mx' : ''}${my ? 'my' : ''}_${Math.random().toString(36).slice(2, 4)}`,
+        points: el.points?.map((p) => mirrorPt(p, mx, my)),
+        x1: el.x1 !== undefined ? (mx ? midX * 2 - el.x1 : el.x1) : undefined,
+        x2: el.x2 !== undefined ? (mx ? midX * 2 - el.x2 : el.x2) : undefined,
+        y1: el.y1 !== undefined ? (my ? midY * 2 - el.y1 : el.y1) : undefined,
+        y2: el.y2 !== undefined ? (my ? midY * 2 - el.y2 : el.y2) : undefined,
+      });
+      if (symmetryMode === 'h' || symmetryMode === '4way') elsToAdd.push(makeMirror(true, false));
+      if (symmetryMode === 'v' || symmetryMode === '4way') elsToAdd.push(makeMirror(false, true));
+      if (symmetryMode === '4way') elsToAdd.push(makeMirror(true, true));
+    }
     const nextPages = pages.map((p, idx) =>
-      idx === safePageIndex ? { ...p, elements: [...p.elements, el] } : p
+      idx === safePageIndex ? { ...p, elements: [...p.elements, ...elsToAdd] } : p
     );
     setPages(nextPages);
     setRedoStack((prev) => ({ ...prev, [activePage.id]: [] }));
@@ -1581,7 +2418,13 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!isTeacher) return;
+    if (viewMode) {
+      // View Mode allows panning only, completely locks editing/writing/erasing
+      lastPanPointerRef.current = { x: e.clientX, y: e.clientY };
+      return;
+    }
     if (openMenu) setOpenMenu(null);
+    if (toolSearchOpen) setToolSearchOpen(false);
     if (tool === 'pan') {
       lastPanPointerRef.current = { x: e.clientX, y: e.clientY };
       return;
@@ -1645,7 +2488,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
     }
 
     if (tool === 'eraser') {
-      setEraserCursor(pt);
+      eraserCursorRef.current = pt;
+      scheduleActiveOverlay();
       if (eraserMode === 'object') {
         objectErasedRef.current = new Set();
         isDrawingRef.current = true;
@@ -1658,8 +2502,10 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
     }
 
     if (tool === 'laser') {
-      setLaserPos(pt);
-      setLaserTrail((prev) => [...prev.slice(-14), pt]);
+      laserPosRef.current = pt;
+      laserTrailRef.current.push(pt);
+      if (laserTrailRef.current.length > 16) laserTrailRef.current.shift();
+      scheduleActiveOverlay();
       return;
     }
     if (tool === 'text' || tool === 'note') {
@@ -1671,28 +2517,51 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {}
     isDrawingRef.current = true;
-    const isStroke =
-      tool === 'pen' ||
-      tool === 'pencil' ||
-      tool === 'calligraphy' ||
-      tool === 'highlighter' ||
-      tool === 'eraser';
+    hasHoldSnappedRef.current = false;
+    if (holdSnapTimerRef.current !== null) {
+      window.clearTimeout(holdSnapTimerRef.current);
+      holdSnapTimerRef.current = null;
+    }
+    const isStroke = STROKE_TOOLS_SET.has(tool);
     const currentGroup = getStyleGroupForTool(tool);
     const st = toolStyles[currentGroup];
-    setDraftElement({
+    draftRef.current = {
       id: `el_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       tool: tool as WhiteboardElement['tool'],
       color: st.color || color,
       width: st.width,
       opacity: st.opacity,
-      filled: shapeFilled,
+      filled: shapeFilled || fillStyle !== 'none',
+      fillStyle: SHAPE_SET.has(tool) ? fillStyle : undefined,
+      strokeStyle: isStroke && tool !== 'eraser' && tool !== 'highlighter' ? strokeStyle : undefined,
+      strokeGradient: isStroke && tool !== 'eraser' && gradientColor ? gradientColor : undefined,
+      smoothness: strokeSmoothness,
+      pressureSensitive,
+      showMeasurements: SHAPE_SET.has(tool) ? showMeasurementsDefault : undefined,
+      layerId: activeLayerId,
       ...(isStroke ? { points: [pt] } : { x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y }),
       createdAt: Date.now(),
-    });
+    };
+    scheduleActiveOverlay();
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!isTeacher) return;
+    if (viewMode) {
+      if (lastPanPointerRef.current) {
+        const { dx, dy } = mapRotatedDelta(
+          e.clientX - lastPanPointerRef.current.x,
+          e.clientY - lastPanPointerRef.current.y,
+          forceRotated
+        );
+        lastPanPointerRef.current = { x: e.clientX, y: e.clientY };
+        setPan((prev) => ({
+          x: Math.max(-420, Math.min(420, prev.x + dx)),
+          y: Math.max(-320, Math.min(320, prev.y + dy)),
+        }));
+      }
+      return;
+    }
 
     if (tool === 'pan' && lastPanPointerRef.current) {
       const { dx, dy } = mapRotatedDelta(
@@ -1718,11 +2587,13 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
     const pt = toWorldPoint(e, canSnapToRuler);
 
     if (tool === 'eraser') {
-      setEraserCursor(pt);
+      eraserCursorRef.current = pt;
       if (eraserMode === 'object' && isDrawingRef.current) {
         eraseObjectsAtPoint(pt);
+        scheduleActiveOverlay();
         return;
       }
+      scheduleActiveOverlay();
     }
 
     if (tool === 'select' && dragStateRef.current) {
@@ -1730,67 +2601,97 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
       if (ds.kind === 'move') {
         const dx = pt.x - ds.startPt.x;
         const dy = pt.y - ds.startPt.y;
-        const moved = translateElement(ds.origEl, dx, dy);
-        setPages((prev) =>
-          prev.map((p, idx) =>
-            idx === safePageIndex
-              ? { ...p, elements: p.elements.map((el) => (el.id === moved.id ? moved : el)) }
-              : p
-          )
-        );
+        dragPreviewElRef.current = translateElement(ds.origEl, dx, dy);
       } else if (ds.kind === 'resize' && ds.handle) {
         let { x1, y1, x2, y2 } = ds.origBox;
         if (ds.handle.includes('w')) x1 = Math.min(x2 - 24, pt.x);
         if (ds.handle.includes('e')) x2 = Math.max(x1 + 24, pt.x);
         if (ds.handle.includes('n')) y1 = Math.min(y2 - 24, pt.y);
         if (ds.handle.includes('s')) y2 = Math.max(y1 + 24, pt.y);
-        const resized = resizeElementFromBounds(ds.origEl, ds.origBox, { x1, y1, x2, y2 });
-        setPages((prev) =>
-          prev.map((p, idx) =>
-            idx === safePageIndex
-              ? { ...p, elements: p.elements.map((el) => (el.id === resized.id ? resized : el)) }
-              : p
-          )
-        );
+        dragPreviewElRef.current = resizeElementFromBounds(ds.origEl, ds.origBox, { x1, y1, x2, y2 });
       }
+      scheduleActiveOverlay();
       return;
     }
 
     if (tool === 'laser') {
-      setLaserPos(pt);
-      setLaserTrail((prev) => [...prev.slice(-14), pt]);
+      laserPosRef.current = pt;
+      laserTrailRef.current.push(pt);
+      if (laserTrailRef.current.length > 16) laserTrailRef.current.shift();
+      scheduleActiveOverlay();
       return;
     }
 
-    if (!isDrawingRef.current || !draftElement) return;
-    const isStroke =
-      draftElement.tool === 'pen' ||
-      draftElement.tool === 'pencil' ||
-      draftElement.tool === 'calligraphy' ||
-      draftElement.tool === 'highlighter' ||
-      draftElement.tool === 'eraser';
+    const draft = draftRef.current;
+    if (!isDrawingRef.current || !draft) return;
+    const isStroke = STROKE_TOOLS_SET.has(draft.tool);
     if (isStroke) {
-      setDraftElement({
-        ...draftElement,
-        points: [...(draftElement.points || []), pt],
-      });
+      if (!draft.points) draft.points = [];
+      const nativeEvt = e.nativeEvent as PointerEvent & { getCoalescedEvents?: () => PointerEvent[] };
+      const coalesced = typeof nativeEvt.getCoalescedEvents === 'function' ? nativeEvt.getCoalescedEvents() : null;
+      if (coalesced && coalesced.length > 1 && !canSnapToRuler) {
+        const rect = canvasRef.current?.getBoundingClientRect() || e.currentTarget.getBoundingClientRect();
+        for (const sub of coalesced) {
+          const local = clientToLocalCoords(sub.clientX, sub.clientY, rect, forceRotated);
+          const wx = Math.round(((local.x - pan.x) / zoom) * 10) / 10;
+          const wy = Math.round(((local.y - pan.y) / zoom) * 10) / 10;
+          const prev = draft.points[draft.points.length - 1];
+          if (!prev || Math.hypot(wx - prev.x, wy - prev.y) >= 1.2) {
+            draft.points.push({ x: wx, y: wy });
+          }
+        }
+      } else {
+        const prev = draft.points[draft.points.length - 1];
+        if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 1.2) {
+          draft.points.push(pt);
+        }
+      }
+      // Hold-to-Snap: pausing ~380ms at stroke end snaps freehand shape live!
+      if (autoShapeEnabled && (draft.tool === 'pen' || draft.tool === 'pencil') && !hasHoldSnappedRef.current) {
+        if (holdSnapTimerRef.current !== null) window.clearTimeout(holdSnapTimerRef.current);
+        holdSnapTimerRef.current = window.setTimeout(() => {
+          const cur = draftRef.current;
+          if (!cur || !isDrawingRef.current) return;
+          const snapped = detectSmartShape(cur);
+          if (snapped) {
+            draftRef.current = snapped;
+            hasHoldSnappedRef.current = true;
+            scheduleActiveOverlay();
+          }
+        }, 380);
+      }
     } else {
-      setDraftElement({ ...draftElement, x2: pt.x, y2: pt.y });
+      draft.x2 = pt.x;
+      draft.y2 = pt.y;
     }
+    scheduleActiveOverlay();
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!isTeacher) return;
+    if (viewMode) {
+      lastPanPointerRef.current = null;
+      return;
+    }
+    if (holdSnapTimerRef.current !== null) {
+      window.clearTimeout(holdSnapTimerRef.current);
+      holdSnapTimerRef.current = null;
+    }
     if (tool === 'pan') {
       lastPanPointerRef.current = null;
       return;
     }
     if (tool === 'select' && dragStateRef.current) {
+      const committed = dragPreviewElRef.current;
       dragStateRef.current = null;
+      dragPreviewElRef.current = null;
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {}
-      persistBoard(pages, safePageIndex, true);
+      scheduleActiveOverlay();
+      if (committed) {
+        replaceElement(committed, true);
+      }
       return;
     }
     if (tool === 'eraser' && eraserMode === 'object') {
@@ -1799,28 +2700,39 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {}
+      scheduleActiveOverlay();
       return;
     }
     if (tool === 'laser') {
-      setLaserPos(null);
-      setLaserTrail([]);
+      laserPosRef.current = null;
+      laserTrailRef.current = [];
+      scheduleActiveOverlay();
       return;
     }
-    if (!isDrawingRef.current || !draftElement) return;
+    const draft = draftRef.current;
+    if (!isDrawingRef.current || !draft) return;
     isDrawingRef.current = false;
+    draftRef.current = null;
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {}
-    let finalElement = draftElement;
+    let finalElement = draft;
     if (
       autoShapeEnabled &&
-      (draftElement.tool === 'pen' || draftElement.tool === 'pencil')
+      !hasHoldSnappedRef.current &&
+      (draft.tool === 'pen' || draft.tool === 'pencil')
     ) {
-      const snapped = detectSmartShape(draftElement);
+      const snapped = detectSmartShape(draft);
       if (snapped) finalElement = snapped;
     }
+    // Disappearing Annotator Ink mode: fades smoothly after 2.4s without cluttering notes!
+    if (fadeInkMode && (finalElement.tool === 'pen' || finalElement.tool === 'pencil' || finalElement.tool === 'highlighter' || SHAPE_SET.has(finalElement.tool as WhiteboardTool))) {
+      fadingStrokesRef.current.push({ el: finalElement, expiresAt: performance.now() + 2400 });
+      scheduleActiveOverlay();
+      return;
+    }
     commitElement(finalElement);
-    setDraftElement(null);
+    scheduleActiveOverlay();
   };
 
   const handlePlaceText = () => {
@@ -1906,9 +2818,11 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
   const resetTransientDrawing = () => {
     isDrawingRef.current = false;
     dragStateRef.current = null;
-    setDraftElement(null);
-    setLaserPos(null);
-    setLaserTrail([]);
+    draftRef.current = null;
+    dragPreviewElRef.current = null;
+    laserPosRef.current = null;
+    laserTrailRef.current = [];
+    scheduleActiveOverlay();
     setSelectedId(null);
   };
 
@@ -1977,11 +2891,13 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
     persistBoard(next, Math.max(0, nextIdx), true);
   };
 
-  const handleChangeBackground = (bg: WhiteboardBackground) => {
+  const handleChangeBackground = (bg: WhiteboardBackground, customBgColor?: string) => {
     if (!isTeacher) return;
-    const next = pages.map((p, idx) => (idx === safePageIndex ? { ...p, background: bg } : p));
+    const next = pages.map((p, idx) =>
+      idx === safePageIndex ? { ...p, background: bg, ...(customBgColor ? { customBgColor } : {}) } : p
+    );
     setPages(next);
-    const isDark = bg === 'chalk' || bg === 'greenboard';
+    const isDark = bg === 'chalk' || bg === 'greenboard' || bg === 'blackboard';
     if (isDark && color === '#0f172a') {
       setColor('#ffffff');
       setToolStyles((prev) => ({
@@ -2036,20 +2952,38 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
         handleRedo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && selectedElement) {
+        clipboardElRef.current = selectedElement;
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboardElRef.current) {
+        e.preventDefault();
+        const src = clipboardElRef.current;
+        const pasted: WhiteboardElement = {
+          ...translateElement(src, 28, 28),
+          id: `${src.tool}_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          createdAt: Date.now(),
+        };
+        commitElement(pasted);
+        setSelectedId(pasted.id);
       } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         const k = e.key.toLowerCase();
-        if (k === 'v') setTool('select');
+        if (k === 'v' || k === 's') setTool('select');
         else if (k === 'p') setTool('pen');
         else if (k === 'h') setTool('highlighter');
         else if (k === 'e') setTool('eraser');
         else if (k === 't') setTool('text');
         else if (k === 'n') setTool('note');
         else if (k === 'l') setTool('laser');
+        else if (k === 'g') setGridSnap((v) => !v);
+        else if (k === 'm') setSymmetryMode((m) => (m === 'off' ? 'h' : m === 'h' ? 'v' : m === 'v' ? '4way' : 'off'));
+        else if (k === 'f') setFocusZenMode((v) => !v);
+        else if (k === '?') setShowShortcutsModal((v) => !v);
+        else if (k === '[') updateActiveStyle({ width: Math.max(1, toolStyles[styleKey].width - 1) });
+        else if (k === ']') updateActiveStyle({ width: Math.min(40, toolStyles[styleKey].width + 1) });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isTeacher, safePageIndex, pages.length, selectedId, deleteElementById, handleSwitchPage, handleUndo, handleRedo]);
+  }, [isTeacher, safePageIndex, pages.length, selectedId, selectedElement, styleKey, toolStyles, updateActiveStyle, deleteElementById, handleSwitchPage, handleUndo, handleRedo]);
 
   // Upload a dataUrl to /api/upload/media; falls back cleanly to the dataUrl if offline
   const uploadDataUrlOrFallback = async (
@@ -2299,7 +3233,17 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
     return tmp.toDataURL('image/png');
   };
 
-  const handleExportPng = async () => {
+  const handleExportPng = async (transparent = false) => {
+    if (transparent) {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const a = document.createElement('a');
+      a.href = canvas.toDataURL('image/png');
+      a.download = `edunova-${classId}-page-${safePageIndex + 1}-transparent.png`;
+      a.click();
+      flashToast('Exported transparent PNG');
+      return;
+    }
     const url = await renderFlatSnapshotDataUrl();
     if (!url) return;
     const a = document.createElement('a');
@@ -2307,6 +3251,103 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
     a.download = `edunova-${classId}-page-${safePageIndex + 1}.png`;
     a.click();
     setOpenMenu(null);
+    flashToast('Saved page as PNG');
+  };
+
+  // Pure-client multi-page PDF generator (embeds each board page as a crisp JPEG inside PDF 1.4)
+  const handleExportMultipagePdf = async () => {
+    try {
+      const W = 960;
+      const H = 540;
+      const pageJpegs: Array<{ bytes: Uint8Array; w: number; h: number }> = [];
+      for (const pg of pages) {
+        const tmp = document.createElement('canvas');
+        tmp.width = W;
+        tmp.height = H;
+        const ctx = tmp.getContext('2d');
+        if (!ctx) continue;
+        drawBackgroundOnContext(ctx, W, H, pg.background || 'blank', pg.customBgColor);
+        const hiddenIds = new Set((pg.layers || []).filter((l) => !l.visible).map((l) => l.id));
+        for (const el of pg.elements || []) {
+          if (el.hidden || (el.layerId && hiddenIds.has(el.layerId))) continue;
+          if (el.tool === 'image' && el.imageUrl) {
+            try {
+              const im = await new Promise<HTMLImageElement>((res, rej) => {
+                const img = new Image();
+                img.crossOrigin = 'anonymous';
+                img.onload = () => res(img);
+                img.onerror = rej;
+                img.src = el.imageUrl!;
+              });
+              const x = el.x1 ?? 40, y = el.y1 ?? 40;
+              const bw = Math.max(40, (el.x2 ?? x + 320) - x);
+              const bh = Math.max(40, (el.y2 ?? y + 240) - y);
+              ctx.drawImage(im, x, y, bw, bh);
+            } catch {}
+          } else {
+            drawElement(ctx, el);
+          }
+        }
+        const dataUrl = tmp.toDataURL('image/jpeg', 0.88);
+        const b64 = dataUrl.split(',')[1] || '';
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        pageJpegs.push({ bytes, w: W, h: H });
+      }
+      if (pageJpegs.length === 0) return;
+
+      const encoder = new TextEncoder();
+      const chunks: Uint8Array[] = [];
+      const offsets: number[] = [0];
+      let cursor = 0;
+      const pushStr = (s: string) => { const b = encoder.encode(s); chunks.push(b); cursor += b.length; };
+      const pushBytes = (b: Uint8Array) => { chunks.push(b); cursor += b.length; };
+
+      pushStr('%PDF-1.4\n');
+      const totalObjs = 2 + pageJpegs.length * 3; // Catalog, Pages, then per-page [Page, Content, Image]
+      // Obj 1: Catalog
+      offsets.push(cursor);
+      pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+      // Obj 2: Pages
+      const kids = pageJpegs.map((_, i) => `${3 + i * 3} 0 R`).join(' ');
+      offsets.push(cursor);
+      pushStr(`2 0 obj\n<< /Type /Pages /Kids [ ${kids} ] /Count ${pageJpegs.length} >>\nendobj\n`);
+
+      pageJpegs.forEach((p, idx) => {
+        const pageObj = 3 + idx * 3;
+        const contentObj = pageObj + 1;
+        const imgObj = pageObj + 2;
+        const contentStr = `q\n${p.w} 0 0 ${p.h} 0 0 cm\n/Im0 Do\nQ\n`;
+        offsets.push(cursor);
+        pushStr(`${pageObj} 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im0 ${imgObj} 0 R >> >> /MediaBox [0 0 ${p.w} ${p.h}] /Contents ${contentObj} 0 R >>\nendobj\n`);
+        offsets.push(cursor);
+        pushStr(`${contentObj} 0 obj\n<< /Length ${contentStr.length} >>\nstream\n${contentStr}endstream\nendobj\n`);
+        offsets.push(cursor);
+        pushStr(`${imgObj} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${p.w} /Height ${p.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.bytes.length} >>\nstream\n`);
+        pushBytes(p.bytes);
+        pushStr('\nendstream\nendobj\n');
+      });
+
+      const xrefPos = cursor;
+      pushStr(`xref\n0 ${totalObjs + 1}\n`);
+      pushStr('0000000000 65535 f \n');
+      for (let i = 1; i <= totalObjs; i++) {
+        pushStr(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
+      }
+      pushStr(`trailer\n<< /Size ${totalObjs + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF`);
+
+      const blob = new Blob(chunks as BlobPart[], { type: 'application/pdf' });
+      const dlUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.download = `edunova-${classId}-lesson-${pages.length}pages.pdf`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(dlUrl), 3000);
+      flashToast(`Exported ${pages.length}-page PDF`);
+    } catch {
+      flashToast('PDF export failed — try PNG export');
+    }
   };
 
   const handleSendWrittenNotes = async () => {
@@ -2433,19 +3474,59 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
           backgroundImage: 'linear-gradient(to bottom, rgba(255,255,255,0.05) 1px, transparent 1px)',
           backgroundSize: '100% 38px',
         }
+      : activePage?.background === 'blackboard'
+      ? {
+          backgroundColor: '#0b0f17',
+          backgroundImage:
+            'linear-gradient(to right, rgba(255,255,255,0.04) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.04) 1px, transparent 1px)',
+          backgroundSize: '48px 48px',
+        }
+      : activePage?.background === 'sepia'
+      ? {
+          backgroundColor: '#f6eedb',
+          backgroundImage: 'linear-gradient(to bottom, rgba(180,130,60,0.16) 1px, transparent 1px)',
+          backgroundSize: '100% 34px',
+        }
       : { backgroundColor: '#ffffff' };
 
   const boardImages = (activePage?.elements || []).filter((el) => el.tool === 'image' && el.imageUrl);
   const topBarOffsetClass = chromeVisible ? 'top-[54px]' : 'top-2';
-  const currentShapeMeta = SHAPE_TOOLS.find((s) => s.id === lastShapeVariant) || SHAPE_TOOLS[4];
-  const laserColor = toolStyles.laser.color || '#f43f5e';
-  const laserGlowSize = Math.max(10, toolStyles.laser.width + 4);
+  const currentShapeMeta = SHAPE_TOOLS.find((s) => s.id === lastShapeVariant) || SHAPE_TOOLS[5];
+
+  const handleInsertSvgImage = (dataUrl: string, label: string) => {
+    const cw = containerRef.current?.clientWidth || 720;
+    const ch = containerRef.current?.clientHeight || 420;
+    const imgW = Math.min(420, cw * 0.48);
+    const imgH = Math.min(280, ch * 0.48);
+    const x1 = Math.round(((cw - imgW) / 2 - pan.x) / zoom);
+    const y1 = Math.round(((ch - imgH) / 2 - pan.y) / zoom);
+    const el: WhiteboardElement = {
+      id: `stamp_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      tool: 'image',
+      color: '#0f172a',
+      width: 2,
+      imageUrl: dataUrl,
+      x1,
+      y1,
+      x2: x1 + imgW,
+      y2: y1 + imgH,
+      pageLabel: label,
+      fitMode: 'contain',
+      createdAt: Date.now(),
+    };
+    commitElement(el);
+    setTool('select');
+    setSelectedId(el.id);
+  };
 
   const handleInsertFormulaStamp = (stampText: string) => {
     const cx = Math.round((containerRef.current?.clientWidth || 640) * 0.25);
     const cy = Math.round((containerRef.current?.clientHeight || 360) * 0.3 + Math.random() * 60);
     const st = toolStyles.text;
-    const isDark = activePage?.background === 'chalk' || activePage?.background === 'greenboard';
+    const isDark =
+      activePage?.background === 'chalk' ||
+      activePage?.background === 'greenboard' ||
+      activePage?.background === 'blackboard';
     commitElement({
       id: `formula_${Date.now()}`,
       tool: 'text',
@@ -2600,17 +3681,31 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
         );
       })}
 
-      {/* Interactive Drawing Canvas */}
+      {/* Static Committed Drawing Canvas (only redraws on commit/pan/zoom) */}
       <canvas
         ref={canvasRef}
+        style={{ touchAction: 'none' }}
+        className="pointer-events-none absolute inset-0 w-full h-full"
+      />
+
+      {/* High-Frequency Active Ink, Drag Preview, Laser & Eraser Overlay Canvas (zero React re-renders!) */}
+      <canvas
+        ref={activeCanvasRef}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         onPointerLeave={() => {
-          setLaserPos(null);
-          setLaserTrail([]);
-          setEraserCursor(null);
+          laserPosRef.current = null;
+          laserTrailRef.current = [];
+          eraserCursorRef.current = null;
+          scheduleActiveOverlay();
+        }}
+        onWheel={(e) => {
+          if (!isTeacher) return;
+          if (Math.abs(e.deltaY) < 1) return;
+          const factor = e.deltaY < 0 ? 1.08 : 0.92;
+          setZoom((z) => Math.max(0.5, Math.min(3, Math.round(z * factor * 100) / 100)));
         }}
         style={{ touchAction: 'none' }}
         className={`absolute inset-0 w-full h-full ${
@@ -2707,10 +3802,36 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
             <button
               type="button"
               onClick={handleDuplicateSelected}
-              title="Duplicate"
+              title="Duplicate (Ctrl+C/V)"
               className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
             >
               <Copy className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => replaceElement({ ...selectedElement, flipX: !selectedElement.flipX }, true)}
+              title="Flip Horizontal"
+              className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+            >
+              <FlipHorizontal2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => replaceElement({ ...selectedElement, flipY: !selectedElement.flipY }, true)}
+              title="Flip Vertical"
+              className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+            >
+              <FlipVertical2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                replaceElement({ ...selectedElement, rotation: ((selectedElement.rotation || 0) + 90) % 360 }, true)
+              }
+              title="Rotate 90°"
+              className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
@@ -2741,54 +3862,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
         </div>
       )}
 
-      {/* Live Eraser Cursor Ring */}
-      {isTeacher && tool === 'eraser' && eraserCursor && (
-        <div
-          className="pointer-events-none absolute rounded-full border-2 shadow-sm z-[15]"
-          style={{
-            left: pan.x + eraserCursor.x * zoom - (toolStyles.eraser.width * zoom) / 2,
-            top: pan.y + eraserCursor.y * zoom - (toolStyles.eraser.width * zoom) / 2,
-            width: Math.max(12, toolStyles.eraser.width * zoom),
-            height: Math.max(12, toolStyles.eraser.width * zoom),
-            borderColor: eraserMode === 'object' ? '#ef4444' : '#3b82f6',
-            backgroundColor: eraserMode === 'object' ? 'rgba(239,68,68,0.12)' : 'rgba(59,130,246,0.14)',
-          }}
-        />
-      )}
-
-      {/* Laser Pointer trail */}
-      {laserTrail.map((pt, idx) => {
-        const ratio = (idx + 1) / laserTrail.length;
-        return (
-          <div
-            key={`${idx}-${pt.x}-${pt.y}`}
-            className="pointer-events-none absolute rounded-full"
-            style={{
-              backgroundColor: laserColor,
-              left: pan.x + pt.x * zoom - (ratio * laserGlowSize) / 2,
-              top: pan.y + pt.y * zoom - (ratio * laserGlowSize) / 2,
-              width: Math.max(3, ratio * laserGlowSize),
-              height: Math.max(3, ratio * laserGlowSize),
-              opacity: ratio * 0.55,
-            }}
-          />
-        );
-      })}
-      {laserPos ? (
-        <div
-          className="pointer-events-none absolute rounded-full"
-          style={{
-            backgroundColor: laserColor,
-            width: laserGlowSize,
-            height: laserGlowSize,
-            marginLeft: -laserGlowSize / 2,
-            marginTop: -laserGlowSize / 2,
-            boxShadow: `0 0 18px 7px ${laserColor}cc`,
-            left: pan.x + laserPos.x * zoom,
-            top: pan.y + laserPos.y * zoom,
-          }}
-        />
-      ) : null}
+      {/* Laser pointer trail & eraser cursor now render at 120fps on activeCanvasRef above! */}
 
       {/* =====================================================================
           INTERACTIVE TEACHING OVERLAYS (Ruler, Protractor, Set Square, Spotlight, Curtain, Timer, Formulas)
@@ -2834,6 +3908,130 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
           onClose={() => setShowTimer(false)}
           forceRotated={forceRotated}
         />
+      )}
+      {showCalculator && (
+        <FloatingCalculatorWidget
+          onClose={() => setShowCalculator(false)}
+          onInsertResult={(text) => handleInsertFormulaStamp(text)}
+          forceRotated={forceRotated}
+        />
+      )}
+      {showFunctionPlotter && (
+        <FunctionPlotterModal
+          defaultColor={color}
+          onInsertSvgImage={handleInsertSvgImage}
+          onClose={() => setShowFunctionPlotter(false)}
+        />
+      )}
+      {showTableModal && (
+        <TableAndNumberLineModal
+          onInsertSvgImage={handleInsertSvgImage}
+          onClose={() => setShowTableModal(false)}
+        />
+      )}
+      {showStickersModal && (
+        <StickerAndDiagramPicker
+          onInsertSvgImage={handleInsertSvgImage}
+          onClose={() => setShowStickersModal(false)}
+        />
+      )}
+      {showShortcutsModal && (
+        <KeyboardShortcutsModal onClose={() => setShowShortcutsModal(false)} />
+      )}
+      {showSplitDivider && (
+        <div
+          className="absolute top-0 bottom-0 z-10 pointer-events-none"
+          style={{ left: `${splitPct}%` }}
+        >
+          <div className="h-full w-0.5 bg-indigo-500/80 relative">
+            <div
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                if (!(e.buttons & 1)) return;
+                const rect = containerRef.current?.getBoundingClientRect();
+                if (!rect || rect.width === 0) return;
+                const pct = ((e.clientX - rect.left) / rect.width) * 100;
+                setSplitPct(Math.max(15, Math.min(85, pct)));
+              }}
+              className="pointer-events-auto absolute top-1/2 -translate-y-1/2 -left-3 w-6 h-12 rounded-full bg-indigo-600 text-white shadow-lg flex items-center justify-center cursor-ew-resize text-[10px] font-bold"
+              title="Drag to resize Dual-Board Split"
+            >
+              ⋮
+            </div>
+          </div>
+        </div>
+      )}
+      {showResourcesDrawer && (
+        <div
+          data-no-autohide
+          onPointerDown={(e) => e.stopPropagation()}
+          className={`absolute ${topBarOffsetClass} mt-11 right-2.5 z-40 w-72 max-h-[60vh] rounded-2xl bg-slate-900 border border-white/15 shadow-2xl p-3 text-white flex flex-col gap-2`}
+        >
+          <div className="flex items-center justify-between pb-1.5 border-b border-white/10">
+            <span className="text-xs font-bold flex items-center gap-1.5">
+              <Paperclip className="w-3.5 h-3.5 text-sky-400" /> Class Notes & Slides ({classResources.length})
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowResourcesDrawer(false)}
+              className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {classResources.length === 0 ? (
+            <p className="text-[11px] text-slate-400 py-4 text-center">
+              No pre-class notes attached yet. Attach PDFs or images when scheduling a class or in the Resources tab.
+            </p>
+          ) : (
+            <div className="space-y-1.5 overflow-y-auto pr-1">
+              {classResources.map((res) => {
+                const isImg = res.fileType?.startsWith('image/') || /\.(png|jpe?g|webp|gif)(\?|$)/i.test(res.fileUrl);
+                return (
+                  <div
+                    key={res.id}
+                    className="p-2 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <span className="truncate font-semibold text-slate-100">{res.name}</span>
+                    {isImg ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleInsertSvgImage(res.fileUrl, res.name);
+                          setShowResourcesDrawer(false);
+                        }}
+                        className="px-2 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-[10px] font-bold shrink-0 cursor-pointer"
+                      >
+                        Drop
+                      </button>
+                    ) : (
+                      <a
+                        href={res.fileUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[10px] font-bold shrink-0"
+                      >
+                        Open
+                      </a>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+      {focusZenMode && isTeacher && (
+        <button
+          type="button"
+          onClick={() => setFocusZenMode(false)}
+          className="fixed top-3 right-3 z-50 px-3 py-1.5 rounded-full bg-slate-900 border border-white/20 text-white text-xs font-bold shadow-xl flex items-center gap-1.5 cursor-pointer"
+        >
+          <Eye className="w-3.5 h-3.5 text-sky-400" /> Exit Zen
+        </button>
       )}
       {isTeacher && openMenu === 'formulas' && (
         <FormulaStampPicker
@@ -2954,12 +4152,16 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
           {isTeacher && (
             <button
               type="button"
-              onClick={handleCycleBackground}
-              className="h-9 px-2.5 rounded-2xl bg-slate-900/95 hover:bg-slate-800 text-white text-[11px] font-semibold flex items-center gap-1.5 shadow-xl border border-white/15 cursor-pointer"
-              title="Cycle board background"
+              onClick={() => setViewMode((v) => !v)}
+              className={`h-9 px-2.5 rounded-2xl text-[11px] font-bold flex items-center gap-1.5 shadow-xl border cursor-pointer whitespace-nowrap ${
+                viewMode
+                  ? 'bg-amber-500 border-amber-300 text-slate-950'
+                  : 'bg-slate-900/95 hover:bg-slate-800 border-white/15 text-white'
+              }`}
+              title={viewMode ? 'View Mode active — tap to resume editing' : 'Switch to View Mode (lock editing)'}
             >
-              <Grid3X3 className="w-3.5 h-3.5 text-sky-300" />
-              <span className="hidden lg:inline capitalize">{activePage.background}</span>
+              {viewMode ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5 text-slate-300" />}
+              <span className="hidden lg:inline">{viewMode ? 'View Mode' : 'View'}</span>
             </button>
           )}
 
@@ -3002,25 +4204,13 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
               <div className="absolute right-0 top-11 w-60 rounded-2xl bg-slate-900 text-white border border-white/15 shadow-2xl p-2 space-y-1.5 z-40">
                 {isTeacher && (
                   <>
-                    <div className="px-2 pt-1 pb-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                      Board Background
-                    </div>
-                    <div className="grid grid-cols-4 gap-1 px-1">
-                      {BACKGROUNDS.map((b) => (
-                        <button
-                          key={b.id}
-                          type="button"
-                          onClick={() => handleChangeBackground(b.id)}
-                          className={`py-1.5 rounded-lg text-[9px] font-semibold cursor-pointer ${
-                            activePage.background === b.id
-                              ? 'bg-blue-600 text-white'
-                              : 'bg-white/10 text-slate-200 hover:bg-white/20'
-                          }`}
-                        >
-                          {b.label}
-                        </button>
-                      ))}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => { setOpenMenu(null); setActivePanel('more'); }}
+                      className="w-full h-8 px-2.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/35 text-blue-100 text-xs font-bold flex items-center gap-2 cursor-pointer"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" /> Board Settings &amp; More Tools
+                    </button>
                     <div className="h-px bg-white/10 my-1" />
                     <div className="flex items-center justify-between px-2 py-1 sm:hidden">
                       <span className="text-[11px] text-slate-300 font-medium">Zoom</span>
@@ -3054,7 +4244,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
 
                 <button
                   type="button"
-                  onClick={handleExportPng}
+                  onClick={() => handleExportPng(false)}
                   className="w-full h-8 px-2.5 rounded-xl hover:bg-white/10 text-xs font-medium flex items-center gap-2 cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5 text-slate-300" /> Save Page as PNG
@@ -3169,7 +4359,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
                     className={`w-full h-14 rounded-lg border ${bgMeta.previewClass} flex flex-col items-center justify-center cursor-pointer relative overflow-hidden`}
                   >
                     {thumbImg ? (
-                      <img src={thumbImg} alt={p.title} className="w-full h-full object-contain bg-[#0b1220]" />
+                      <img src={thumbImg} alt={p.title} loading="lazy" decoding="async" className="w-full h-full object-contain bg-[#0b1220]" />
                     ) : (
                       <>
                         <span className={`text-sm font-extrabold ${p.background === 'chalk' ? 'text-white' : 'text-slate-800'}`}>
@@ -3190,38 +4380,72 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
                     )}
                   </button>
                   {isTeacher && (
-                    <div className="mt-1 flex items-center justify-between gap-0.5">
-                      <button
-                        type="button"
-                        onClick={() => handleMovePage(idx, -1)}
-                        disabled={idx === 0}
-                        className="w-6 h-5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-25 flex items-center justify-center cursor-pointer"
-                      >
-                        <ChevronLeft className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDuplicatePage(idx)}
-                        className="w-6 h-5 rounded bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
-                      >
-                        <Copy className="w-2.5 h-2.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeletePage(idx)}
-                        disabled={pages.length <= 1}
-                        className="w-6 h-5 rounded bg-white/10 hover:bg-rose-500/50 disabled:opacity-25 flex items-center justify-center text-rose-300 cursor-pointer"
-                      >
-                        <Trash2 className="w-2.5 h-2.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleMovePage(idx, 1)}
-                        disabled={idx === pages.length - 1}
-                        className="w-6 h-5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-25 flex items-center justify-center cursor-pointer"
-                      >
-                        <ChevronRight className="w-3 h-3" />
-                      </button>
+                    <div className="mt-1 space-y-1">
+                      {editingPageTitleIdx === idx ? (
+                        <input
+                          type="text"
+                          value={pageTitleDraft}
+                          autoFocus
+                          onChange={(e) => setPageTitleDraft(e.target.value)}
+                          onBlur={() => {
+                            const next = pages.map((pg, i) =>
+                              i === idx ? { ...pg, title: pageTitleDraft.trim() || `Page ${idx + 1}` } : pg
+                            );
+                            setPages(next);
+                            persistBoard(next, safePageIndex, true);
+                            setEditingPageTitleIdx(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                          }}
+                          className="w-full px-1.5 py-0.5 rounded bg-slate-950 border border-sky-400 text-[10px] text-white"
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPageTitleIdx(idx);
+                            setPageTitleDraft(p.title || `Page ${idx + 1}`);
+                          }}
+                          className="w-full text-left text-[9px] font-bold text-slate-300 hover:text-white truncate px-0.5 cursor-pointer"
+                          title="Tap to rename page"
+                        >
+                          {p.title || `Page ${idx + 1}`}
+                        </button>
+                      )}
+                      <div className="flex items-center justify-between gap-0.5">
+                        <button
+                          type="button"
+                          onClick={() => handleMovePage(idx, -1)}
+                          disabled={idx === 0}
+                          className="w-6 h-5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-25 flex items-center justify-center cursor-pointer"
+                        >
+                          <ChevronLeft className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDuplicatePage(idx)}
+                          className="w-6 h-5 rounded bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+                        >
+                          <Copy className="w-2.5 h-2.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeletePage(idx)}
+                          disabled={pages.length <= 1}
+                          className="w-6 h-5 rounded bg-white/10 hover:bg-rose-500/50 disabled:opacity-25 flex items-center justify-center text-rose-300 cursor-pointer"
+                        >
+                          <Trash2 className="w-2.5 h-2.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleMovePage(idx, 1)}
+                          disabled={idx === pages.length - 1}
+                          className="w-6 h-5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-25 flex items-center justify-center cursor-pointer"
+                        >
+                          <ChevronRight className="w-3 h-3" />
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -3232,702 +4456,652 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
       )}
 
       {/* =====================================================================
-          SLEEK LEFT VERTICAL SIDE TOOLBAR RAIL
-          Tap once to select • Tap again OR Double-click to open per-tool settings popover
+          VIEW MODE BANNER (When Eye View Mode is locked ON)
          ===================================================================== */}
-      {isTeacher && (
+      {isTeacher && viewMode && (
         <div
           data-no-autohide
-          className={`absolute ${chromeVisible ? 'top-[100px] bottom-[68px]' : 'top-[52px] bottom-2.5'} left-2 z-25 flex items-start gap-2 pointer-events-none`}
+          className={`absolute ${chromeVisible ? "top-[102px]" : "top-14"} left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3.5 py-1.5 rounded-2xl bg-amber-500 text-slate-950 border border-amber-300 shadow-2xl text-xs font-bold whitespace-nowrap`}
         >
-          {/* Vertical Scrollable Icon Rail */}
-          <div className="pointer-events-auto flex flex-col items-center gap-1 py-2 px-1.5 rounded-2xl bg-slate-900/96 text-white border border-white/15 shadow-2xl max-h-full overflow-y-auto no-scrollbar">
-            {/* Active Color Dot Preview */}
-            <button
-              type="button"
-              onClick={() => {
-                const grp = getStyleGroupForTool(tool);
-                const pop: DockPopover =
-                  SHAPE_SET.has(tool)
-                    ? 'shapes'
-                    : grp === 'pen' || grp === 'pencil' || grp === 'calligraphy' || grp === 'highlighter' || grp === 'compass' || grp === 'eraser' || grp === 'text' || grp === 'note' || grp === 'laser'
-                    ? grp
-                    : 'pen';
-                setOpenMenu((m) => (m === pop ? null : pop));
-              }}
-              title="Tap to customize active tool color, size & opacity"
-              className="w-6 h-6 rounded-full border-2 border-white/70 shadow-inner mb-0.5 shrink-0 cursor-pointer hover:scale-110 transition"
-              style={{
-                backgroundColor:
-                  tool === 'eraser'
-                    ? '#ef4444'
-                    : toolStyles[getStyleGroupForTool(tool)].color,
-              }}
-            />
+          <Eye className="w-3.5 h-3.5 shrink-0" />
+          <span>View Mode — Editing Locked</span>
+          <button
+            type="button"
+            onClick={() => setViewMode(false)}
+            className="ml-1 px-2 py-0.5 rounded-lg bg-slate-950 text-white text-[10px] font-bold hover:bg-slate-800 cursor-pointer"
+          >
+            Edit Mode
+          </button>
+        </div>
+      )}
 
-            {/* Select */}
-            <button
-              type="button"
-              onClick={() => { switchTool('select'); setOpenMenu(null); }}
-              title="Select / Move / Resize (V)"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition ${
-                tool === 'select' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <MousePointer2 className="w-4 h-4" />
-            </button>
+      {/* =====================================================================
+          STATUS TOAST (Export / Snapshot confirmations)
+         ===================================================================== */}
+      {statusToast && (
+        <div
+          data-no-autohide
+          className="absolute bottom-16 left-1/2 -translate-x-1/2 z-40 px-3.5 py-1.5 rounded-xl bg-slate-900/95 border border-sky-400/40 text-sky-100 text-xs font-bold shadow-2xl whitespace-nowrap"
+        >
+          {statusToast}
+        </div>
+      )}
 
-            {/* Pen (Tap again or double-click for styles) */}
-            <button
-              type="button"
-              onClick={() => handleRailToolClick('pen', 'pen')}
-              onDoubleClick={() => {
-                switchTool('pen');
-                setOpenMenu('pen');
-              }}
-              title="Smooth Pen (tap again or double-click for style)"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition relative ${
-                tool === 'pen' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <Pen className="w-4 h-4" />
-              <span className="w-1.5 h-1.5 rounded-full absolute bottom-1 right-1 border border-slate-900" style={{ backgroundColor: toolStyles.pen.color }} />
-            </button>
+      {/* =====================================================================
+          REORGANIZED MAIN PROFESSIONAL TOOLBAR
+          Select | Drawing | Eraser | Undo | Redo | Geometry | Math | Calc | Text | Insert | Enhancer | View | Pages | More + Layers + Search
+         ===================================================================== */}
+      {isTeacher && !focusZenMode && !viewMode && (
+        <div
+          data-no-autohide
+          className={`absolute ${chromeVisible ? "bottom-[68px]" : "bottom-3"} left-1/2 -translate-x-1/2 z-30 max-w-[97vw] pointer-events-auto`}
+        >
+          <div className="flex items-center gap-1 px-2 py-1.5 rounded-2xl bg-slate-900/[0.97] text-white border border-white/15 shadow-2xl overflow-x-auto no-scrollbar">
+            {toolbarPrefs.order
+              .filter((id) => !toolbarPrefs.hidden.includes(id))
+              .map((id) => {
+                const meta = TOOLBAR_META[id];
+                const btnBase = "h-9 px-2 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 cursor-pointer transition whitespace-nowrap";
 
-            {/* Fine Pencil */}
-            <button
-              type="button"
-              onClick={() => handleRailToolClick('pencil', 'pencil')}
-              onDoubleClick={() => {
-                switchTool('pencil');
-                setOpenMenu('pencil');
-              }}
-              title="Fine Pencil (double-click for style)"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition relative ${
-                tool === 'pencil' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <Pencil className="w-4 h-4" />
-              <span className="w-1.5 h-1.5 rounded-full absolute bottom-1 right-1 border border-slate-900" style={{ backgroundColor: toolStyles.pencil.color }} />
-            </button>
-
-            {/* Calligraphy Feather Pen */}
-            <button
-              type="button"
-              onClick={() => handleRailToolClick('calligraphy', 'calligraphy')}
-              onDoubleClick={() => {
-                switchTool('calligraphy');
-                setOpenMenu('calligraphy');
-              }}
-              title="Calligraphy Flat Nib (double-click for style)"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition relative ${
-                tool === 'calligraphy' ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <Feather className="w-4 h-4" />
-              <span className="w-1.5 h-1.5 rounded-full absolute bottom-1 right-1 border border-slate-900" style={{ backgroundColor: toolStyles.calligraphy.color }} />
-            </button>
-
-            {/* Highlighter */}
-            <button
-              type="button"
-              onClick={() => handleRailToolClick('highlighter', 'highlighter')}
-              onDoubleClick={() => {
-                switchTool('highlighter');
-                setOpenMenu('highlighter');
-              }}
-              title="Highlighter (double-click for style)"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition relative ${
-                tool === 'highlighter' ? 'bg-amber-400 text-slate-950 shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <Highlighter className="w-4 h-4" />
-              <span className="w-1.5 h-1.5 rounded-full absolute bottom-1 right-1 border border-slate-900" style={{ backgroundColor: toolStyles.highlighter.color }} />
-            </button>
-
-            {/* Eraser */}
-            <button
-              type="button"
-              onClick={() => handleRailToolClick('eraser', 'eraser')}
-              onDoubleClick={() => {
-                switchTool('eraser');
-                setOpenMenu('eraser');
-              }}
-              title="Eraser: Stroke / Mask (double-click for size)"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition ${
-                tool === 'eraser' ? 'bg-rose-600 text-white shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <Eraser className="w-4 h-4" />
-            </button>
-
-            <div className="w-5 h-px bg-white/15 my-0.5 shrink-0" />
-
-            {/* Shapes Group */}
-            <button
-              type="button"
-              onClick={() => {
-                if (isShapeActive) {
-                  setOpenMenu((m) => (m === 'shapes' ? null : 'shapes'));
-                } else {
-                  switchTool(lastShapeVariant);
-                  setOpenMenu('shapes');
+                if (id === "select") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => switchTool("select")} className={`${btnBase} ${tool === "select" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                      <MousePointer2 className="w-4 h-4" />
+                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                    </button>
+                  );
                 }
-              }}
-              onDoubleClick={() => {
-                switchTool(lastShapeVariant);
-                setOpenMenu('shapes');
-              }}
-              title="Shapes & XY Axes (double-click for options)"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition ${
-                isShapeActive ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              {isShapeActive ? currentShapeMeta.icon : <Shapes className="w-4 h-4" />}
+                if (id === "drawing") {
+                  const active = activePanel === "drawing" || (STROKE_TOOLS_SET.has(tool) && tool !== "eraser");
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => { if (!STROKE_TOOLS_SET.has(tool) || tool === "eraser") switchTool("pen"); openOrTogglePanel("drawing"); }} className={`${btnBase} ${active ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                      <Pen className="w-4 h-4" />
+                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                if (id === "eraser") {
+                  const active = activePanel === "eraser" || tool === "eraser" || tool === "areaEraser";
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => { if (tool !== "eraser" && tool !== "areaEraser") switchTool("eraser"); openOrTogglePanel("eraser"); }} className={`${btnBase} ${active ? "bg-rose-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                      <Eraser className="w-4 h-4" />
+                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                if (id === "undo") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} disabled={activePage.elements.length === 0} onClick={handleUndo} className={`${btnBase} text-slate-200 hover:bg-white/10 disabled:opacity-30`}>
+                      <Undo2 className="w-4 h-4" />
+                    </button>
+                  );
+                }
+                if (id === "redo") {
+                  return (
+                    <React.Fragment key={id}>
+                      <button type="button" title={meta.tooltip} disabled={(redoStack[activePage.id] || []).length === 0} onClick={handleRedo} className={`${btnBase} text-slate-200 hover:bg-white/10 disabled:opacity-30`}>
+                        <Redo2 className="w-4 h-4" />
+                      </button>
+                      <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
+                    </React.Fragment>
+                  );
+                }
+                if (id === "geometry") {
+                  const active = activePanel === "geometry" || SHAPE_SET.has(tool) || tool === "compass";
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("geometry")} className={`${btnBase} ${active ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                      <Shapes className="w-4 h-4" />
+                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                if (id === "math") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("math")} className={`${btnBase} ${activePanel === "math" ? "bg-indigo-600 text-white" : "text-amber-300 hover:bg-white/10"}`}>
+                      <Sigma className="w-4 h-4" />
+                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                if (id === "calculator") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => setShowCalculator((v) => !v)} className={`${btnBase} ${showCalculator ? "bg-cyan-600 text-white" : "text-cyan-300 hover:bg-white/10"}`}>
+                      <Calculator className="w-4 h-4" />
+                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                if (id === "text") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => switchTool("text")} className={`${btnBase} ${tool === "text" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                      <Type className="w-4 h-4" />
+                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                if (id === "insert") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("insert")} className={`${btnBase} ${activePanel === "insert" ? "bg-teal-600 text-white" : "text-teal-300 hover:bg-white/10"}`}>
+                      <Plus className="w-4 h-4" />
+                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                if (id === "enhancer") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("enhancer")} className={`${btnBase} ${activePanel === "enhancer" ? "bg-indigo-600 text-white" : "text-indigo-300 hover:bg-white/10"}`}>
+                      <Wand2 className="w-4 h-4" />
+                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                if (id === "viewMode") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => setViewMode(true)} className={`${btnBase} text-slate-200 hover:bg-amber-500/20 hover:text-amber-200`}>
+                      <Eye className="w-4 h-4" />
+                    </button>
+                  );
+                }
+                if (id === "pages") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => setOpenMenu((m) => (m === "pages" ? null : "pages"))} className={`${btnBase} ${openMenu === "pages" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                      <Layers className="w-4 h-4" />
+                    </button>
+                  );
+                }
+                if (id === "more") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("more")} className={`${btnBase} ${activePanel === "more" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                      <SlidersHorizontal className="w-4 h-4" />
+                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                return null;
+              })}
+
+            <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
+
+            <button type="button" title="Layers & Object Properties" onClick={() => openOrTogglePanel("layers")} className={`h-9 px-2 rounded-xl flex items-center justify-center shrink-0 cursor-pointer ${activePanel === "layers" ? "bg-purple-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+              <Layers className="w-4 h-4" />
             </button>
 
-            {/* Geometry Compass */}
-            <button
-              type="button"
-              onClick={() => handleRailToolClick('compass', 'compass')}
-              onDoubleClick={() => {
-                switchTool('compass');
-                setOpenMenu('compass');
-              }}
-              title="Geometry Compass (draw circles with radius)"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition ${
-                tool === 'compass' ? 'bg-emerald-600 text-white shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <Compass className="w-4 h-4" />
-            </button>
-
-            {/* Text */}
-            <button
-              type="button"
-              onClick={() => handleRailToolClick('text', 'text')}
-              onDoubleClick={() => {
-                switchTool('text');
-                setOpenMenu('text');
-              }}
-              title="Text / Equation (T)"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition ${
-                tool === 'text' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <Type className="w-4 h-4" />
-            </button>
-
-            {/* Sticky Note */}
-            <button
-              type="button"
-              onClick={() => handleRailToolClick('note', 'note')}
-              onDoubleClick={() => {
-                switchTool('note');
-                setOpenMenu('note');
-              }}
-              title="Sticky Note (N)"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition ${
-                tool === 'note' ? 'bg-amber-300 text-slate-950 shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <StickyNote className="w-4 h-4" />
-            </button>
-
-            {/* Eyedropper */}
-            <button
-              type="button"
-              onClick={() => { switchTool('eyedropper'); setOpenMenu(null); }}
-              title="Eyedropper Color Picker (sample from board)"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition ${
-                tool === 'eyedropper' ? 'bg-cyan-500 text-slate-950 shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <Pipette className="w-4 h-4" />
-            </button>
-
-            {/* Laser Pointer */}
-            <button
-              type="button"
-              onClick={() => handleRailToolClick('laser', 'laser')}
-              onDoubleClick={() => {
-                switchTool('laser');
-                setOpenMenu('laser');
-              }}
-              title="Laser Pointer (tap again for color & glow)"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition ${
-                tool === 'laser' ? 'bg-rose-600 text-white shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <Pointer className="w-4 h-4" />
-            </button>
-
-            {/* Pan */}
-            <button
-              type="button"
-              onClick={() => { switchTool('pan'); setOpenMenu(null); }}
-              title="Pan / Move Canvas"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition ${
-                tool === 'pan' ? 'bg-blue-600 text-white shadow-md' : 'text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <Hand className="w-4 h-4" />
-            </button>
-
-            <div className="w-5 h-px bg-white/15 my-0.5 shrink-0" />
-
-            {/* Teaching Tools Panel Trigger (Ruler, Protractor, Set Square, Spotlight, Curtain, Timer, Formulas, Auto-Shape) */}
-            <button
-              type="button"
-              onClick={() => setOpenMenu((m) => (m === 'tools' ? null : 'tools'))}
-              title="Teaching Tools: Ruler, Protractor, Set Square, Spotlight, Shade, Timer, Auto-Shape"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition ${
-                openMenu === 'tools' || showRuler || showProtractor || showSetSquare || showSpotlight || showCurtain || showTimer || autoShapeEnabled
-                  ? 'bg-gradient-to-br from-indigo-500 to-purple-600 text-white shadow-md'
-                  : 'text-indigo-300 hover:bg-white/15'
-              }`}
-            >
-              <Wrench className="w-4 h-4" />
-            </button>
-
-            {/* Formula Stamp Quick Button */}
-            <button
-              type="button"
-              onClick={() => setOpenMenu((m) => (m === 'formulas' ? null : 'formulas'))}
-              title="Math & Physics Formula Stamps"
-              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition ${
-                openMenu === 'formulas' ? 'bg-indigo-600 text-white shadow-md' : 'text-amber-300 hover:bg-white/15'
-              }`}
-            >
-              <Sigma className="w-4 h-4" />
-            </button>
-
-            {/* Import PDF/Img */}
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              title="Import PDF or Image"
-              className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0 text-sky-300 hover:bg-sky-500/20 cursor-pointer transition"
-            >
-              <FileUp className="w-4 h-4" />
-            </button>
-
-            <div className="w-5 h-px bg-white/15 my-0.5 shrink-0" />
-
-            {/* Undo / Redo / Clear */}
-            <button
-              type="button"
-              onClick={handleUndo}
-              disabled={activePage.elements.length === 0}
-              className="w-8 h-7 rounded-xl hover:bg-white/15 disabled:opacity-25 flex items-center justify-center shrink-0 cursor-pointer"
-              title="Undo (Ctrl+Z)"
-            >
-              <Undo2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={handleRedo}
-              disabled={(redoStack[activePage.id] || []).length === 0}
-              className="w-8 h-7 rounded-xl hover:bg-white/15 disabled:opacity-25 flex items-center justify-center shrink-0 cursor-pointer"
-              title="Redo (Ctrl+Y)"
-            >
-              <Redo2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setConfirmClear(true)}
-              disabled={activePage.elements.length === 0}
-              className="w-8 h-7 rounded-xl hover:bg-rose-500/30 disabled:opacity-25 text-rose-300 flex items-center justify-center shrink-0 cursor-pointer"
-              title="Clear Page"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
+            <button type="button" title="Search any tool, shape, formula or command" onClick={() => { setToolSearchOpen((v) => !v); setToolSearchQuery(""); }} className={`h-9 px-2 rounded-xl flex items-center justify-center shrink-0 cursor-pointer ${toolSearchOpen ? "bg-sky-600 text-white" : "text-sky-300 hover:bg-white/10"}`}>
+              <SearchIcon className="w-4 h-4" />
             </button>
           </div>
-
-          {/* =================================================================
-              ADJACENT SIDE POPOVERS (Independent Per-Tool Settings!)
-             ================================================================= */}
-          {(openMenu === 'pen' ||
-            openMenu === 'pencil' ||
-            openMenu === 'calligraphy' ||
-            openMenu === 'highlighter' ||
-            openMenu === 'compass' ||
-            openMenu === 'text' ||
-            openMenu === 'note' ||
-            openMenu === 'laser') && (() => {
-            const grp: StyleGroupKey = openMenu;
-            const st = toolStyles[grp];
-            const meta = SLIDER_BOUNDS[grp];
-            const palette = grp === 'laser' ? LASER_COLORS : COLORS;
-            return (
-              <div className="pointer-events-auto p-3 rounded-2xl bg-slate-900 text-white border border-white/15 shadow-2xl space-y-2.5 w-56">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-bold capitalize text-sky-300">
-                    {grp === 'calligraphy' ? 'Calligraphy Nib' : `${grp} Style`}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setOpenMenu(null)}
-                    className="w-5 h-5 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </div>
-
-                {/* Color Swatches + Custom Color Picker */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {palette.map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      onClick={() => {
-                        setColor(c);
-                        updateActiveStyle({ color: c }, grp);
-                      }}
-                      className={`w-6 h-6 rounded-full border-2 cursor-pointer transition ${
-                        st.color === c ? 'border-sky-400 scale-110 shadow' : 'border-white/25 hover:scale-105'
-                      }`}
-                      style={{ backgroundColor: c }}
-                    />
-                  ))}
-                  {grp !== 'laser' && (
-                    <label
-                      className="w-6 h-6 rounded-full border border-dashed border-white/40 flex items-center justify-center cursor-pointer overflow-hidden"
-                      title="Custom Color"
-                    >
-                      <input
-                        type="color"
-                        value={st.color}
-                        onChange={(e) => {
-                          setColor(e.target.value);
-                          updateActiveStyle({ color: e.target.value }, grp);
-                        }}
-                        className="w-8 h-8 cursor-pointer opacity-100 border-0 p-0"
-                      />
-                    </label>
-                  )}
-                </div>
-
-                {/* Note Card Color Selector */}
-                {grp === 'note' && (
-                  <div className="flex items-center gap-1.5 pt-1 border-t border-white/10">
-                    <span className="text-[9px] text-slate-400 font-bold uppercase">Paper</span>
-                    {NOTE_COLORS.map((nc) => (
-                      <button
-                        key={nc}
-                        type="button"
-                        onClick={() => setNoteColor(nc)}
-                        className={`w-5 h-5 rounded border cursor-pointer ${
-                          noteColor === nc ? 'border-white scale-110' : 'border-transparent'
-                        }`}
-                        style={{ backgroundColor: nc }}
-                      />
-                    ))}
-                  </div>
-                )}
-
-                {/* Width / Size Slider */}
-                <div className="flex items-center gap-2 text-[10px] font-bold text-slate-300">
-                  <span className="w-11">{meta.label}</span>
-                  <input
-                    type="range"
-                    min={meta.min}
-                    max={meta.max}
-                    step={meta.step}
-                    value={st.width}
-                    onChange={(e) => updateActiveStyle({ width: Number(e.target.value) }, grp)}
-                    className="flex-1 accent-blue-500 h-1.5 cursor-pointer"
-                  />
-                  <span className="w-9 text-right tabular-nums">{st.width}px</span>
-                </div>
-
-                {/* Opacity Slider */}
-                {grp !== 'laser' && (
-                  <div className="flex items-center gap-2 text-[10px] font-bold text-slate-300">
-                    <span className="w-11">Opacity</span>
-                    <input
-                      type="range"
-                      min={0.1}
-                      max={1}
-                      step={0.05}
-                      value={st.opacity}
-                      onChange={(e) => updateActiveStyle({ opacity: Number(e.target.value) }, grp)}
-                      className="flex-1 accent-sky-400 h-1.5 cursor-pointer"
-                    />
-                    <span className="w-9 text-right tabular-nums">{Math.round(st.opacity * 100)}%</span>
-                  </div>
-                )}
-
-                {/* Auto-Shape hint for pen/pencil */}
-                {(grp === 'pen' || grp === 'pencil') && (
-                  <button
-                    type="button"
-                    onClick={() => setAutoShapeEnabled((v) => !v)}
-                    className={`w-full h-7 rounded-xl text-[10px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition ${
-                      autoShapeEnabled
-                        ? 'bg-emerald-600/80 text-white'
-                        : 'bg-white/10 text-slate-300 hover:bg-white/15'
-                    }`}
-                  >
-                    <Wand2 className="w-3 h-3" />
-                    Smart Auto-Shape: {autoShapeEnabled ? 'ON' : 'OFF'}
-                  </button>
-                )}
-              </div>
-            );
-          })()}
-
-          {openMenu === 'shapes' && (
-            <div className="pointer-events-auto p-3 rounded-2xl bg-slate-900 text-white border border-white/15 shadow-2xl space-y-2.5 w-64">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-bold text-sky-300">Shapes & Lines</span>
-                <button
-                  type="button"
-                  onClick={() => setOpenMenu(null)}
-                  className="w-5 h-5 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-              <div className="grid grid-cols-5 gap-1">
-                {SHAPE_TOOLS.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setLastShapeVariant(item.id);
-                      switchTool(item.id);
-                    }}
-                    title={item.label}
-                    className={`py-1.5 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[8px] font-semibold cursor-pointer transition ${
-                      tool === item.id ? 'bg-blue-600 text-white' : 'bg-white/10 text-slate-200 hover:bg-white/20'
-                    }`}
-                  >
-                    {item.icon}
-                    <span className="truncate max-w-full px-0.5">{item.label}</span>
-                  </button>
-                ))}
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {COLORS.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    onClick={() => {
-                      setColor(c);
-                      updateActiveStyle({ color: c }, 'shapes');
-                    }}
-                    className={`w-5 h-5 rounded-full border-2 cursor-pointer ${
-                      toolStyles.shapes.color === c ? 'border-sky-400 scale-110' : 'border-white/25'
-                    }`}
-                    style={{ backgroundColor: c }}
-                  />
-                ))}
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShapeFilled((v) => !v)}
-                  className={`h-7 px-2.5 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer shrink-0 ${
-                    shapeFilled ? 'bg-indigo-500 text-white' : 'bg-white/10 text-slate-200'
-                  }`}
-                >
-                  {shapeFilled ? <PaintBucket className="w-3 h-3" /> : <Slash className="w-3 h-3" />}
-                  {shapeFilled ? 'Filled' : 'Outline'}
-                </button>
-                <input
-                  type="range"
-                  min={SLIDER_BOUNDS.shapes.min}
-                  max={SLIDER_BOUNDS.shapes.max}
-                  step={SLIDER_BOUNDS.shapes.step}
-                  value={toolStyles.shapes.width}
-                  onChange={(e) => updateActiveStyle({ width: Number(e.target.value) }, 'shapes')}
-                  className="flex-1 accent-blue-500 h-1.5"
-                />
-                <span className="text-[10px] tabular-nums w-8 text-right">{toolStyles.shapes.width}px</span>
-              </div>
-              <div className="flex items-center gap-2 text-[10px] font-bold text-slate-300">
-                <span className="w-11">Opacity</span>
-                <input
-                  type="range"
-                  min={0.1}
-                  max={1}
-                  step={0.05}
-                  value={toolStyles.shapes.opacity}
-                  onChange={(e) => updateActiveStyle({ opacity: Number(e.target.value) }, 'shapes')}
-                  className="flex-1 accent-sky-400 h-1.5"
-                />
-                <span className="w-9 text-right tabular-nums">{Math.round(toolStyles.shapes.opacity * 100)}%</span>
-              </div>
-            </div>
-          )}
-
-          {openMenu === 'eraser' && (
-            <div className="pointer-events-auto p-3 rounded-2xl bg-slate-900 text-white border border-white/15 shadow-2xl space-y-2.5 w-56">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-bold text-rose-300">Eraser Options</span>
-                <button
-                  type="button"
-                  onClick={() => setOpenMenu(null)}
-                  className="w-5 h-5 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => { setEraserMode('object'); switchTool('eraser'); }}
-                  className={`h-8 rounded-xl text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
-                    eraserMode === 'object' ? 'bg-rose-600 text-white' : 'bg-white/10 text-slate-200 hover:bg-white/20'
-                  }`}
-                >
-                  <Scissors className="w-3 h-3" />
-                  <span>Stroke</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setEraserMode('pixel'); switchTool('eraser'); }}
-                  className={`h-8 rounded-xl text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
-                    eraserMode === 'pixel' ? 'bg-blue-600 text-white' : 'bg-white/10 text-slate-200 hover:bg-white/20'
-                  }`}
-                >
-                  <Eraser className="w-3 h-3" />
-                  <span>Mask</span>
-                </button>
-              </div>
-              <div className="flex items-center gap-2 text-[10px] font-bold text-slate-300">
-                <span className="w-9">Size</span>
-                <input
-                  type="range"
-                  min={SLIDER_BOUNDS.eraser.min}
-                  max={SLIDER_BOUNDS.eraser.max}
-                  step={SLIDER_BOUNDS.eraser.step}
-                  value={toolStyles.eraser.width}
-                  onChange={(e) => updateActiveStyle({ width: Number(e.target.value) }, 'eraser')}
-                  className="flex-1 accent-rose-500 h-1.5"
-                />
-                <span className="w-9 text-right tabular-nums">{toolStyles.eraser.width}px</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => { setOpenMenu(null); setConfirmClear(true); }}
-                className="w-full h-8 rounded-xl bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 text-[10px] font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Trash2 className="w-3 h-3" /> Clear Entire Page
-              </button>
-            </div>
-          )}
-
-          {openMenu === 'tools' && (
-            <div className="pointer-events-auto p-3 rounded-2xl bg-slate-900 text-white border border-white/15 shadow-2xl space-y-2 w-60 max-h-full overflow-y-auto">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-bold text-indigo-300">Teaching Tools Suite</span>
-                <button
-                  type="button"
-                  onClick={() => setOpenMenu(null)}
-                  className="w-5 h-5 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setShowRuler((v) => !v)}
-                  className={`p-2 rounded-xl text-[10px] font-bold flex items-center gap-1.5 cursor-pointer border transition ${
-                    showRuler ? 'bg-amber-500/25 border-amber-400 text-amber-200' : 'bg-white/5 border-white/10 hover:bg-white/10'
-                  }`}
-                >
-                  <Ruler className="w-3.5 h-3.5" /> Ruler
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowProtractor((v) => !v)}
-                  className={`p-2 rounded-xl text-[10px] font-bold flex items-center gap-1.5 cursor-pointer border transition ${
-                    showProtractor ? 'bg-sky-500/25 border-sky-400 text-sky-200' : 'bg-white/5 border-white/10 hover:bg-white/10'
-                  }`}
-                >
-                  <Compass className="w-3.5 h-3.5" /> Protractor
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowSetSquare((v) => !v)}
-                  className={`p-2 rounded-xl text-[10px] font-bold flex items-center gap-1.5 cursor-pointer border transition ${
-                    showSetSquare ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200' : 'bg-white/5 border-white/10 hover:bg-white/10'
-                  }`}
-                >
-                  <TriangleRight className="w-3.5 h-3.5" /> Set Square
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowSpotlight((v) => !v)}
-                  className={`p-2 rounded-xl text-[10px] font-bold flex items-center gap-1.5 cursor-pointer border transition ${
-                    showSpotlight ? 'bg-yellow-500/25 border-yellow-400 text-yellow-200' : 'bg-white/5 border-white/10 hover:bg-white/10'
-                  }`}
-                >
-                  <Sun className="w-3.5 h-3.5" /> Spotlight
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowCurtain((v) => !v)}
-                  className={`p-2 rounded-xl text-[10px] font-bold flex items-center gap-1.5 cursor-pointer border transition ${
-                    showCurtain ? 'bg-indigo-500/30 border-indigo-400 text-indigo-200' : 'bg-white/5 border-white/10 hover:bg-white/10'
-                  }`}
-                >
-                  <PanelTopClose className="w-3.5 h-3.5" /> Shade
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowTimer((v) => !v)}
-                  className={`p-2 rounded-xl text-[10px] font-bold flex items-center gap-1.5 cursor-pointer border transition ${
-                    showTimer ? 'bg-rose-500/25 border-rose-400 text-rose-200' : 'bg-white/5 border-white/10 hover:bg-white/10'
-                  }`}
-                >
-                  <Timer className="w-3.5 h-3.5" /> Timer
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAutoShapeEnabled((v) => !v)}
-                  className={`col-span-2 p-2 rounded-xl text-[10px] font-bold flex items-center justify-center gap-1.5 cursor-pointer border transition ${
-                    autoShapeEnabled ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200' : 'bg-white/5 border-white/10 hover:bg-white/10'
-                  }`}
-                >
-                  <Wand2 className="w-3.5 h-3.5" /> Smart Auto-Shape: {autoShapeEnabled ? 'ON' : 'OFF'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOpenMenu('formulas')}
-                  className="col-span-2 p-2 rounded-xl text-[10px] font-bold flex items-center justify-center gap-1.5 cursor-pointer border bg-indigo-600/25 border-indigo-400/50 text-indigo-200 hover:bg-indigo-600/40 transition"
-                >
-                  <Sigma className="w-3.5 h-3.5" /> Formula & Equation Stamps
-                </button>
-              </div>
-              <div className="pt-1.5 border-t border-white/10">
-                <div className="text-[9px] font-bold uppercase text-slate-400 mb-1">Board Surface</div>
-                <div className="grid grid-cols-4 gap-1">
-                  {BACKGROUNDS.map((b) => (
-                    <button
-                      key={b.id}
-                      type="button"
-                      onClick={() => handleChangeBackground(b.id)}
-                      className={`py-1 rounded-lg text-[9px] font-bold cursor-pointer ${
-                        activePage.background === b.id
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-white/10 text-slate-200 hover:bg-white/20'
-                      }`}
-                    >
-                      {b.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <p className="text-[9px] text-slate-400 leading-snug">
-                Tip: Tap an active tool again or double-click any tool on the left rail to edit its color, size, and opacity.
-              </p>
-            </div>
-          )}
         </div>
+      )}
+
+      {/* Universal Tool Search Popover */}
+      {isTeacher && toolSearchOpen && !viewMode && (
+        <div
+          data-no-autohide
+          className={`absolute ${chromeVisible ? "bottom-[126px]" : "bottom-[68px]"} left-1/2 -translate-x-1/2 z-40 w-[min(92vw,380px)] rounded-2xl bg-slate-900 border border-white/15 shadow-2xl p-3 text-white space-y-2`}
+        >
+          <div className="flex items-center gap-2">
+            <SearchIcon className="w-4 h-4 text-sky-400 shrink-0" />
+            <input autoFocus type="text" value={toolSearchQuery} onChange={(e) => setToolSearchQuery(e.target.value)} placeholder="Search tools: pen, cube, periodic, qr, pdf, ruler..." className="flex-1 bg-transparent text-xs text-white outline-none placeholder:text-slate-400" />
+            <button type="button" onClick={() => setToolSearchOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="max-h-60 overflow-y-auto space-y-1">
+            {(() => {
+              const q = toolSearchQuery.trim().toLowerCase();
+              const entries = [
+                ...DRAWING_TOOL_LIST.map((d) => ({ key: "draw-" + d.id, label: d.label, cat: "Drawing", run: () => { switchTool(d.id); setActivePanel("drawing"); } })),
+                ...GEOMETRY_TOOLS.map((g) => ({ key: "geo-" + g.id, label: g.label, cat: "Geometry · " + g.category, run: () => { switchTool(g.id); } })),
+                { key: "inst-ruler", label: "Digital Ruler / Scale", cat: "Instruments", run: () => setShowRuler((v) => !v) },
+                { key: "inst-pro", label: "Protractor (Angles)", cat: "Instruments", run: () => setShowProtractor((v) => !v) },
+                { key: "inst-set", label: "Set Square", cat: "Instruments", run: () => setShowSetSquare((v) => !v) },
+                { key: "inst-comp", label: "Compass", cat: "Instruments", run: () => switchTool("compass") },
+                { key: "p-math", label: "Equation Editor & Symbols", cat: "Mathematics", run: () => setActivePanel("math") },
+                { key: "p-calc", label: "Scientific / Graphing / Matrix Calculator", cat: "Mathematics", run: () => setShowCalculator(true) },
+                { key: "p-plot", label: "Function Graph Plotter", cat: "Mathematics", run: () => setShowFunctionPlotter(true) },
+                { key: "p-chem", label: "Periodic Table & Chemistry", cat: "Chemistry", run: () => setActivePanel("math") },
+                { key: "p-enh", label: "AI Handwriting Enhancer", cat: "Teaching", run: () => setActivePanel("enhancer") },
+                { key: "p-ins", label: "Insert QR Code / Chart / Rich Text / Template", cat: "Insert", run: () => setActivePanel("insert") },
+                { key: "p-pdf", label: "Import PDF / Image", cat: "Insert", run: () => fileInputRef.current?.click() },
+                { key: "p-exp", label: "Export All Pages as PDF", cat: "Export", run: handleExportMultipagePdf },
+                { key: "p-png", label: "Export Transparent PNG", cat: "Export", run: () => handleExportPng(true) },
+                { key: "p-lay", label: "Layers & Object Properties", cat: "Objects", run: () => setActivePanel("layers") },
+                { key: "p-spot", label: "Spotlight Focus Mask", cat: "Teaching", run: () => setShowSpotlight((v) => !v) },
+                { key: "p-curt", label: "Screen Shade Curtain", cat: "Teaching", run: () => setShowCurtain((v) => !v) },
+                { key: "p-timer", label: "Countdown Teaching Timer", cat: "Teaching", run: () => setShowTimer((v) => !v) },
+                { key: "p-eye", label: "Eye View Mode (Lock Editing)", cat: "View", run: () => setViewMode(true) },
+              ].filter((it) => !q || it.label.toLowerCase().includes(q) || it.cat.toLowerCase().includes(q));
+              if (entries.length === 0) return <p className="text-center text-[11px] text-slate-400 py-4">No matching tool found</p>;
+              return entries.slice(0, 24).map((it) => (
+                <button key={it.key} type="button" onClick={() => { it.run(); setToolSearchOpen(false); }} className="w-full px-2.5 py-2 rounded-xl hover:bg-white/10 flex items-center justify-between gap-2 text-left cursor-pointer">
+                  <span className="text-xs font-semibold truncate">{it.label}</span>
+                  <span className="text-[9px] font-bold text-slate-400 uppercase shrink-0">{it.cat}</span>
+                </button>
+              ));
+            })()}
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          FLOATING & DOCKABLE TOOL PANELS (One active unless pinned!)
+         ===================================================================== */}
+      {isTeacher && !viewMode && (activePanel === "drawing" || activePanel === "eraser" || pinnedPanels.includes("drawing") || pinnedPanels.includes("eraser")) && (() => {
+        const panelMode: "draw" | "eraser" = activePanel === "eraser" || (activePanel !== "drawing" && pinnedPanels.includes("eraser")) ? "eraser" : "draw";
+        const grp = getStyleGroupForTool(tool);
+        const curStyle = toolStyles[grp];
+        return (
+          <FloatingToolPanel
+            panelId={panelMode === "eraser" ? "eraser" : "drawing"}
+            title={panelMode === "eraser" ? "Eraser & Clear" : "Drawing Tools"}
+            icon={panelMode === "eraser" ? <Eraser className="w-3.5 h-3.5" /> : <Pen className="w-3.5 h-3.5" />}
+            defaultPos={{ x: 16, y: 74 }}
+            defaultSize={{ w: 300, h: 490 }}
+            pinned={pinnedPanels.includes(panelMode === "eraser" ? "eraser" : "drawing")}
+            onTogglePin={() => togglePinPanel(panelMode === "eraser" ? "eraser" : "drawing")}
+            onClose={() => {
+              setActivePanel(null);
+              setPinnedPanels((p) => p.filter((x) => x !== "drawing" && x !== "eraser"));
+            }}
+            forceRotated={forceRotated}
+          >
+            <DrawingToolsPanel
+              mode={panelMode}
+              onSwitchMode={(m) => setActivePanel(m === "eraser" ? "eraser" : "drawing")}
+              activeTool={tool}
+              onSelectTool={(t) => switchTool(t)}
+              color={curStyle.color || color}
+              onChangeColor={(c) => { setColor(c); setToolStyles((prev) => ({ ...prev, [grp]: { ...prev[grp], color: c } })); }}
+              strokeWidth={curStyle.width}
+              onChangeStrokeWidth={(w) => setToolStyles((prev) => ({ ...prev, [grp]: { ...prev[grp], width: w } }))}
+              opacity={curStyle.opacity}
+              onChangeOpacity={(o) => setToolStyles((prev) => ({ ...prev, [grp]: { ...prev[grp], opacity: o } }))}
+              strokeStyle={strokeStyle}
+              onChangeStrokeStyle={setStrokeStyle}
+              gradientColor={gradientColor}
+              onChangeGradientColor={setGradientColor}
+              smoothness={strokeSmoothness}
+              onChangeSmoothness={setStrokeSmoothness}
+              pressureSensitive={pressureSensitive}
+              onTogglePressure={() => setPressureSensitive((v) => !v)}
+              eraserMode={eraserMode === "object" ? "stroke" : "partial"}
+              onChangeEraserMode={(m) => setEraserMode(m === "stroke" ? "object" : "pixel")}
+              eraserSize={toolStyles.eraser.width}
+              onChangeEraserSize={(w) => setToolStyles((prev) => ({ ...prev, eraser: { ...prev.eraser, width: w } }))}
+              selectedCount={selectedId ? 1 : selectedIds.length}
+              onClearSelected={() => {
+                if (selectedId) deleteElementById(selectedId);
+                else if (selectedIds.length > 0) {
+                  const idSet = new Set(selectedIds);
+                  const next = pages.map((pg, idx) => idx === safePageIndex ? { ...pg, elements: pg.elements.filter((el) => !idSet.has(el.id)) } : pg);
+                  setPages(next);
+                  setSelectedIds([]);
+                  persistBoard(next, safePageIndex, true);
+                }
+              }}
+              onClearPage={handleClearConfirmed}
+              onClearBoard={() => {
+                const next = pages.map((pg) => ({ ...pg, elements: [] }));
+                setPages(next);
+                setSelectedId(null);
+                setSelectedIds([]);
+                persistBoard(next, safePageIndex, true);
+                flashToast("Cleared entire board");
+              }}
+              customPresets={customPresets}
+              onSavePreset={(preset) => {
+                const next = [...customPresets, preset].slice(-8);
+                setCustomPresets(next);
+                try { localStorage.setItem(FAV_BRUSHES_KEY, JSON.stringify(next)); } catch {}
+                flashToast("Saved brush preset");
+              }}
+              onApplyPreset={(p) => {
+                switchTool(p.tool);
+                setColor(p.color);
+                setStrokeStyle(p.strokeStyle);
+                const g = getStyleGroupForTool(p.tool);
+                setToolStyles((prev) => ({ ...prev, [g]: { color: p.color, width: p.width, opacity: p.opacity } }));
+              }}
+            />
+          </FloatingToolPanel>
+        );
+      })()}
+
+      {isTeacher && !viewMode && (activePanel === "geometry" || pinnedPanels.includes("geometry")) && (
+        <FloatingToolPanel
+          panelId="geometry"
+          title="Geometry & 55+ Shapes"
+          icon={<Shapes className="w-3.5 h-3.5" />}
+          defaultPos={{ x: 24, y: 74 }}
+          defaultSize={{ w: 320, h: 480 }}
+          pinned={pinnedPanels.includes("geometry")}
+          onTogglePin={() => togglePinPanel("geometry")}
+          onClose={() => { setActivePanel((c) => (c === "geometry" ? null : c)); setPinnedPanels((p) => p.filter((x) => x !== "geometry")); }}
+          forceRotated={forceRotated}
+        >
+          <GeometryPanel
+            activeTool={tool}
+            onSelectTool={(t) => switchTool(t)}
+            showRuler={showRuler}
+            onToggleRuler={() => setShowRuler((v) => !v)}
+            showProtractor={showProtractor}
+            onToggleProtractor={() => setShowProtractor((v) => !v)}
+            showSetSquare={showSetSquare}
+            onToggleSetSquare={() => setShowSetSquare((v) => !v)}
+            showMeasurementsDefault={showMeasurementsDefault}
+            onToggleMeasurementsDefault={() => setShowMeasurementsDefault((v) => !v)}
+            fillStyle={fillStyle}
+            onChangeFillStyle={(m) => { setFillStyle(m); setShapeFilled(m !== "none"); }}
+          />
+        </FloatingToolPanel>
+      )}
+
+      {isTeacher && !viewMode && (activePanel === "math" || pinnedPanels.includes("math")) && (
+        <FloatingToolPanel
+          panelId="math"
+          title="Math, Equations & Science"
+          icon={<Sigma className="w-3.5 h-3.5" />}
+          defaultPos={{ x: 34, y: 74 }}
+          defaultSize={{ w: 332, h: 500 }}
+          pinned={pinnedPanels.includes("math")}
+          onTogglePin={() => togglePinPanel("math")}
+          onClose={() => { setActivePanel((c) => (c === "math" ? null : c)); setPinnedPanels((p) => p.filter((x) => x !== "math")); }}
+          forceRotated={forceRotated}
+        >
+          <MathAndEquationPanel
+            onInsertText={(txt) => handleInsertFormulaStamp(txt)}
+            onInsertImage={(url, label) => handleInsertSvgImage(url, label)}
+          />
+        </FloatingToolPanel>
+      )}
+
+      {isTeacher && !viewMode && (activePanel === "insert" || pinnedPanels.includes("insert")) && (
+        <FloatingToolPanel
+          panelId="insert"
+          title="Insert Content & Templates"
+          icon={<Plus className="w-3.5 h-3.5" />}
+          defaultPos={{ x: 40, y: 74 }}
+          defaultSize={{ w: 312, h: 460 }}
+          pinned={pinnedPanels.includes("insert")}
+          onTogglePin={() => togglePinPanel("insert")}
+          onClose={() => { setActivePanel((c) => (c === "insert" ? null : c)); setPinnedPanels((p) => p.filter((x) => x !== "insert")); }}
+          forceRotated={forceRotated}
+        >
+          <InsertPanel
+            onSelectTool={(t) => { switchTool(t); setActivePanel(null); }}
+            onTriggerImageUpload={() => fileInputRef.current?.click()}
+            onTriggerPdfUpload={() => fileInputRef.current?.click()}
+            onOpenTableModal={() => setShowTableModal(true)}
+            onOpenPlotterModal={() => setShowFunctionPlotter(true)}
+            onOpenStickersModal={() => setShowStickersModal(true)}
+            onInsertImage={(url, label) => handleInsertSvgImage(url, label)}
+            onInsertRichText={(text, opts) => {
+              commitElement({
+                id: "txt_" + Date.now(),
+                tool: "text",
+                color,
+                width: opts.fontSize,
+                fontSize: opts.fontSize,
+                fontWeight: opts.bold ? "bold" : "normal",
+                fontStyle: opts.italic ? "italic" : "normal",
+                textUnderline: opts.underline,
+                textAlign: opts.align,
+                textBg: opts.bg || undefined,
+                x1: 120,
+                y1: 120,
+                text,
+                layerId: activeLayerId,
+                createdAt: Date.now(),
+              });
+              flashToast("Inserted formatted text");
+            }}
+          />
+        </FloatingToolPanel>
+      )}
+
+      {isTeacher && !viewMode && (activePanel === "enhancer" || pinnedPanels.includes("enhancer")) && (
+        <FloatingToolPanel
+          panelId="enhancer"
+          title="Handwriting Enhancer"
+          icon={<Wand2 className="w-3.5 h-3.5" />}
+          defaultPos={{ x: 48, y: 74 }}
+          defaultSize={{ w: 300, h: 440 }}
+          pinned={pinnedPanels.includes("enhancer")}
+          onTogglePin={() => togglePinPanel("enhancer")}
+          onClose={() => {
+            setEnhancerPreview(null);
+            setActivePanel((c) => (c === "enhancer" ? null : c));
+            setPinnedPanels((p) => p.filter((x) => x !== "enhancer"));
+          }}
+          forceRotated={forceRotated}
+        >
+          <HandwritingEnhancerPanel
+            strength={enhancerStrength}
+            onChangeStrength={setEnhancerStrength}
+            smoothCurves={enhancerSmooth}
+            onToggleSmooth={() => setEnhancerSmooth((v) => !v)}
+            straightenBaseline={enhancerBaseline}
+            onToggleBaseline={() => setEnhancerBaseline((v) => !v)}
+            normalizeSpacing={enhancerSpacing}
+            onToggleSpacing={() => setEnhancerSpacing((v) => !v)}
+            autoMode={enhancerAutoMode}
+            onToggleAutoMode={() => setEnhancerAutoMode((v) => !v)}
+            scope={enhancerScope}
+            onChangeScope={setEnhancerScope}
+            selectedCount={selectedId ? 1 : selectedIds.length}
+            hasPreview={Boolean(enhancerPreview && enhancerPreview.pageId === activePage.id)}
+            previewCount={enhancerPreview?.modifiedCount || 0}
+            onPreview={() => {
+              const targetIds = enhancerScope === "selected" ? (selectedId ? [selectedId] : selectedIds) : undefined;
+              const result = enhanceHandwritingElements(activePage.elements, {
+                strength: enhancerStrength,
+                smoothCurves: enhancerSmooth,
+                straightenBaseline: enhancerBaseline,
+                normalizeSpacing: enhancerSpacing,
+                selectedIds: targetIds,
+              });
+              if (result.modifiedCount === 0) {
+                flashToast("No handwriting strokes found to enhance");
+                return;
+              }
+              setEnhancerPreview({ pageId: activePage.id, elements: result.elements, modifiedCount: result.modifiedCount });
+            }}
+            onAccept={() => {
+              if (!enhancerPreview || enhancerPreview.pageId !== activePage.id) return;
+              const next = pages.map((pg, i) => (i === safePageIndex ? { ...pg, elements: enhancerPreview.elements } : pg));
+              setPages(next);
+              setEnhancerPreview(null);
+              persistBoard(next, safePageIndex, true);
+              flashToast("Enhanced " + enhancerPreview.modifiedCount + " strokes");
+            }}
+            onCancelPreview={() => setEnhancerPreview(null)}
+          />
+        </FloatingToolPanel>
+      )}
+
+      {isTeacher && !viewMode && (activePanel === "layers" || pinnedPanels.includes("layers")) && (
+        <FloatingToolPanel
+          panelId="layers"
+          title="Layers & Object Properties"
+          icon={<Layers className="w-3.5 h-3.5" />}
+          defaultPos={{ x: 56, y: 74 }}
+          defaultSize={{ w: 300, h: 470 }}
+          pinned={pinnedPanels.includes("layers")}
+          onTogglePin={() => togglePinPanel("layers")}
+          onClose={() => { setActivePanel((c) => (c === "layers" ? null : c)); setPinnedPanels((p) => p.filter((x) => x !== "layers")); }}
+          forceRotated={forceRotated}
+        >
+          <LayersAndObjectPanel
+            layers={activePage.layers && activePage.layers.length > 0 ? activePage.layers : [{ id: "layer-default", name: "Main Layer", visible: true, locked: false }]}
+            activeLayerId={activeLayerId}
+            onSelectLayer={setActiveLayerId}
+            onAddLayer={() => {
+              const curLayers: WhiteboardLayer[] = activePage.layers && activePage.layers.length > 0
+                ? activePage.layers
+                : [{ id: "layer-default", name: "Main Layer", visible: true, locked: false }];
+              const newL: WhiteboardLayer = { id: "layer-" + Date.now(), name: "Layer " + (curLayers.length + 1), visible: true, locked: false };
+              const next = pages.map((pg, i) => (i === safePageIndex ? { ...pg, layers: [...curLayers, newL] } : pg));
+              setPages(next);
+              setActiveLayerId(newL.id);
+              persistBoard(next, safePageIndex, true);
+            }}
+            onRenameLayer={(lid, name) => {
+              const curLayers = activePage.layers || [{ id: "layer-default", name: "Main Layer", visible: true, locked: false }];
+              const next = pages.map((pg, i) => (i === safePageIndex ? { ...pg, layers: curLayers.map((l) => (l.id === lid ? { ...l, name } : l)) } : pg));
+              setPages(next);
+              persistBoard(next, safePageIndex, true);
+            }}
+            onToggleLayerVisible={(lid) => {
+              const curLayers = activePage.layers || [{ id: "layer-default", name: "Main Layer", visible: true, locked: false }];
+              const next = pages.map((pg, i) => (i === safePageIndex ? { ...pg, layers: curLayers.map((l) => (l.id === lid ? { ...l, visible: !l.visible } : l)) } : pg));
+              setPages(next);
+              persistBoard(next, safePageIndex, true);
+            }}
+            onToggleLayerLocked={(lid) => {
+              const curLayers = activePage.layers || [{ id: "layer-default", name: "Main Layer", visible: true, locked: false }];
+              const next = pages.map((pg, i) => (i === safePageIndex ? { ...pg, layers: curLayers.map((l) => (l.id === lid ? { ...l, locked: !l.locked } : l)) } : pg));
+              setPages(next);
+              persistBoard(next, safePageIndex, true);
+            }}
+            onDeleteLayer={(lid) => {
+              const curLayers = (activePage.layers || []).filter((l) => l.id !== lid);
+              if (curLayers.length === 0) return;
+              const next = pages.map((pg, i) => (i === safePageIndex ? { ...pg, layers: curLayers, elements: pg.elements.filter((el) => el.layerId !== lid) } : pg));
+              setPages(next);
+              setActiveLayerId(curLayers[0].id);
+              persistBoard(next, safePageIndex, true);
+            }}
+            onMoveLayer={(lid, dir) => {
+              const curLayers = [...(activePage.layers || [{ id: "layer-default", name: "Main Layer", visible: true, locked: false }])];
+              const idx = curLayers.findIndex((l) => l.id === lid);
+              const target = idx + dir;
+              if (idx < 0 || target < 0 || target >= curLayers.length) return;
+              const [moved] = curLayers.splice(idx, 1);
+              curLayers.splice(target, 0, moved);
+              const next = pages.map((pg, i) => (i === safePageIndex ? { ...pg, layers: curLayers } : pg));
+              setPages(next);
+              persistBoard(next, safePageIndex, true);
+            }}
+            selectedElements={selectedElement ? [selectedElement] : activePage.elements.filter((el) => selectedIds.includes(el.id))}
+            onAlign={(mode) => {
+              if (!selectedElement) return;
+              const box = getElementBounds(selectedElement);
+              if (!box) return;
+              const W = 900, H = 520;
+              let dx = 0, dy = 0;
+              if (mode === "left") dx = 24 - box.x1;
+              if (mode === "center") dx = W / 2 - (box.x1 + box.x2) / 2;
+              if (mode === "right") dx = W - 24 - box.x2;
+              if (mode === "top") dy = 60 - box.y1;
+              if (mode === "middle") dy = H / 2 - (box.y1 + box.y2) / 2;
+              if (mode === "bottom") dy = H - 60 - box.y2;
+              replaceElement({
+                ...selectedElement,
+                x1: selectedElement.x1 !== undefined ? selectedElement.x1 + dx : undefined,
+                x2: selectedElement.x2 !== undefined ? selectedElement.x2 + dx : undefined,
+                y1: selectedElement.y1 !== undefined ? selectedElement.y1 + dy : undefined,
+                y2: selectedElement.y2 !== undefined ? selectedElement.y2 + dy : undefined,
+                points: selectedElement.points?.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+              }, true);
+            }}
+            onDistribute={() => flashToast("Select 3+ objects to distribute evenly")}
+            onZOrder={(mode) => { if (mode === "front" || mode === "forward") handleLayerMove("front"); else handleLayerMove("back"); }}
+            onGroupToggle={() => {
+              if (!selectedElement) return;
+              replaceElement({ ...selectedElement, groupId: selectedElement.groupId ? undefined : "grp_" + Date.now() }, true);
+            }}
+            onDuplicate={() => {
+              if (!selectedElement) return;
+              commitElement({
+                ...selectedElement,
+                id: "dup_" + Date.now(),
+                x1: selectedElement.x1 !== undefined ? selectedElement.x1 + 22 : undefined,
+                x2: selectedElement.x2 !== undefined ? selectedElement.x2 + 22 : undefined,
+                y1: selectedElement.y1 !== undefined ? selectedElement.y1 + 22 : undefined,
+                y2: selectedElement.y2 !== undefined ? selectedElement.y2 + 22 : undefined,
+                points: selectedElement.points?.map((p) => ({ x: p.x + 22, y: p.y + 22 })),
+                createdAt: Date.now(),
+              });
+            }}
+            onDeleteSelected={() => { if (selectedElement) deleteElementById(selectedElement.id); }}
+            onToggleLockSelected={() => {
+              if (!selectedElement) return;
+              replaceElement({ ...selectedElement, locked: !selectedElement.locked }, true);
+            }}
+            onPatchSelected={(patch) => {
+              if (!selectedElement) return;
+              replaceElement({ ...selectedElement, ...patch }, true);
+            }}
+          />
+        </FloatingToolPanel>
+      )}
+
+      {isTeacher && !viewMode && (activePanel === "more" || pinnedPanels.includes("more")) && (
+        <FloatingToolPanel
+          panelId="more"
+          title="Board Settings & More Tools"
+          icon={<SlidersHorizontal className="w-3.5 h-3.5" />}
+          defaultPos={{ x: 60, y: 74 }}
+          defaultSize={{ w: 320, h: 490 }}
+          pinned={pinnedPanels.includes("more")}
+          onTogglePin={() => togglePinPanel("more")}
+          onClose={() => { setActivePanel((c) => (c === "more" ? null : c)); setPinnedPanels((p) => p.filter((x) => x !== "more")); }}
+          forceRotated={forceRotated}
+        >
+          <MoreToolsPanel
+            background={activePage.background}
+            customBgColor={activePage.customBgColor || "#ffffff"}
+            onChangeBg={handleChangeBackground}
+            snapToGrid={gridSnap}
+            onToggleSnap={() => setGridSnap((v) => !v)}
+            mirrorMode={symmetryMode !== "off"}
+            onToggleMirror={() => setSymmetryMode((m) => (m === "off" ? "v" : "off"))}
+            splitBoard={showSplitDivider}
+            onToggleSplit={() => setShowSplitDivider((v) => !v)}
+            showSpotlight={showSpotlight}
+            onToggleSpotlight={() => setShowSpotlight((v) => !v)}
+            showCurtain={showCurtain}
+            onToggleCurtain={() => setShowCurtain((v) => !v)}
+            showTimer={showTimer}
+            onToggleTimer={() => setShowTimer((v) => !v)}
+            onExportPng={handleExportPng}
+            onExportPdf={handleExportMultipagePdf}
+            snapshots={snapshots.map(({ id, label, timestamp, pageCount }) => ({ id, label, timestamp, pageCount }))}
+            onSaveSnapshot={() => {
+              const snap = {
+                id: "snap_" + Date.now(),
+                label: "Checkpoint " + (snapshots.length + 1),
+                timestamp: Date.now(),
+                pageCount: pages.length,
+                pages: JSON.parse(JSON.stringify(pages)),
+              };
+              setSnapshots((prev) => [snap, ...prev].slice(0, 8));
+              flashToast("Saved board checkpoint");
+            }}
+            onRestoreSnapshot={(id) => {
+              const found = snapshots.find((s) => s.id === id);
+              if (!found) return;
+              const restored = JSON.parse(JSON.stringify(found.pages));
+              setPages(restored);
+              setActivePageIndex(0);
+              persistBoard(restored, 0, true);
+              flashToast("Restored " + found.label);
+            }}
+            hiddenToolbarItems={toolbarPrefs.hidden}
+            onToggleToolbarItem={(id) => {
+              const hidden = toolbarPrefs.hidden.includes(id)
+                ? toolbarPrefs.hidden.filter((x) => x !== id)
+                : [...toolbarPrefs.hidden, id];
+              updateToolbarPrefs({ ...toolbarPrefs, hidden });
+            }}
+            onResetToolbar={() => {
+              updateToolbarPrefs({ order: [...DEFAULT_TOOLBAR_ORDER], hidden: [], favorites: [], recent: [] });
+              flashToast("Reset toolbar layout");
+            }}
+            onOpenShortcuts={() => setShowShortcutsModal(true)}
+            onOpenResources={classResources.length > 0 ? () => setShowResourcesDrawer(true) : undefined}
+          />
+        </FloatingToolPanel>
       )}
 
       {/* Text / Equation / Sticky Note Input Popover */}
@@ -4091,4 +5265,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = ({
       )}
     </div>
   );
-};
+});
+
+LiveWhiteboard.displayName = 'LiveWhiteboard';

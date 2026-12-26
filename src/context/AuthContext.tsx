@@ -6,6 +6,8 @@ import {
   db,
   ensureAuthPersistence,
   isInIframe,
+  isEmbeddedWebView,
+  consumeGoogleRedirectPending,
   loginWithGoogle,
   loginWithGoogleRedirect,
   checkGoogleRedirectResult,
@@ -26,6 +28,7 @@ interface AuthContextType {
   authError: string | null;
   authErrorCode: string | null;
   canUseRedirectFallback: boolean;
+  isAndroidWebView: boolean;
   sessionToken: string | null;
   teacherAssignments: TeacherAssignment[];
   activeAssignment: TeacherAssignment | null;
@@ -48,7 +51,15 @@ interface AuthContextType {
   setupAdminPassword: (
     password: string,
     confirmPassword: string
-  ) => Promise<{ success: boolean; error?: string }>;
+  ) => Promise<{ success: boolean; error?: string; message?: string }>;
+  enterAdminAsOwner: () => Promise<{ success: boolean; error?: string }>;
+  updateUserProfile: (updates: {
+    displayName?: string;
+    grade?: string;
+    stream?: string;
+    photoURL?: string;
+    bio?: string;
+  }) => Promise<{ success: boolean; error?: string }>;
   verifyAssignmentCode: (
     code: string,
     teacherName?: string
@@ -190,6 +201,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const roleLoginInProgressRef = useRef(false);
   const googleLoginInProgressRef = useRef(false);
   const canUseRedirectFallback = !isInIframe();
+  const isAndroidWebView = isEmbeddedWebView();
 
   const openClassPicker = () => {
     setHasSelectedClass(false);
@@ -284,14 +296,49 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     }, 6500);
 
-    // Check if returning from a Google redirect sign-in flow
+    // Check if returning from a Google redirect sign-in flow and hydrate immediately (prevents white-screen hangs in APK/WebView)
     let persistenceSettled = false;
+    const hadPendingRedirect = consumeGoogleRedirectPending();
     ensureAuthPersistence()
       .then(() => {
         if (!isInIframe()) {
           return checkGoogleRedirectResult();
         }
         return null;
+      })
+      .then((redirectUser) => {
+        if (!isMounted) return;
+        if (redirectUser && !googleLoginInProgressRef.current) {
+          setCurrentUser(redirectUser);
+          const cachedRaw = safeStorageGet(`edunova_cached_profile_${redirectUser.uid}`);
+          let cachedProfile: UserProfile | null = null;
+          if (cachedRaw) {
+            try {
+              cachedProfile = JSON.parse(cachedRaw) as UserProfile;
+            } catch {
+              cachedProfile = null;
+            }
+          }
+          const immediateProfile: UserProfile = cachedProfile || {
+            id: redirectUser.uid,
+            email: redirectUser.email || '',
+            displayName: redirectUser.displayName || '',
+            ...(redirectUser.photoURL ? { photoURL: redirectUser.photoURL } : {}),
+            role: 'student',
+            createdAt: new Date().toISOString(),
+            onboarded: false,
+          };
+          setUserProfile(immediateProfile);
+          setRole('student');
+          setNeedsOnboarding(!immediateProfile.onboarded);
+          initialResolved = true;
+          setLoading(false);
+        } else if (hadPendingRedirect && !auth.currentUser) {
+          setAuthError(
+            'Google Sign-In could not return to this app window. Please retry or open EduNova in Chrome.'
+          );
+          setAuthErrorCode('auth/popup-blocked');
+        }
       })
       .finally(() => {
         persistenceSettled = true;
@@ -319,70 +366,70 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
         setCurrentUser(firebaseUser);
 
-        // First check local cache for instantaneous restoration without flicker
+        // Instant optimistic hydration so users NEVER stare at a loading screen
         const cachedRaw = safeStorageGet(`edunova_cached_profile_${firebaseUser.uid}`);
         let cachedProfile: UserProfile | null = null;
         if (cachedRaw) {
           try {
             cachedProfile = JSON.parse(cachedRaw) as UserProfile;
-            setUserProfile(cachedProfile);
-            setRole('student');
-            setNeedsOnboarding(!cachedProfile.onboarded);
           } catch {
             cachedProfile = null;
           }
         }
 
-        try {
-          const userRef = doc(db, 'users', firebaseUser.uid);
-          const snap = await withTimeout(getDoc(userRef), 4500, 'Firestore profile lookup');
+        if (cachedProfile) {
+          setUserProfile(cachedProfile);
+          setRole('student');
+          setNeedsOnboarding(!cachedProfile.onboarded);
+          initialResolved = true;
+          if (isMounted) setLoading(false);
+        }
 
-          if (!isMounted || googleLoginInProgressRef.current) return;
+        // Sync authoritative profile from Firestore in the background (never blocks UI when cached!)
+        const userRef = doc(db, 'users', firebaseUser.uid);
+        withTimeout(getDoc(userRef), 3500, 'Firestore profile lookup')
+          .then((snap) => {
+            if (!isMounted || googleLoginInProgressRef.current) return;
 
-          if (snap.exists()) {
-            const data = snap.data() as UserProfile;
-            if (data.onboarded) {
-              setUserProfile(data);
-              setRole('student');
-              setNeedsOnboarding(false);
-              safeStorageSet(`edunova_cached_profile_${firebaseUser.uid}`, JSON.stringify(data));
-            } else {
-              // Exists in Firestore but incomplete onboarding
-              const partial: UserProfile = {
+            if (snap.exists()) {
+              const data = snap.data() as UserProfile;
+              if (data.onboarded) {
+                setUserProfile(data);
+                setRole('student');
+                setNeedsOnboarding(false);
+                safeStorageSet(`edunova_cached_profile_${firebaseUser.uid}`, JSON.stringify(data));
+              } else {
+                const partial: UserProfile = {
+                  id: firebaseUser.uid,
+                  email: firebaseUser.email || '',
+                  displayName: data.displayName || firebaseUser.displayName || '',
+                  photoURL: data.photoURL || firebaseUser.photoURL || undefined,
+                  role: 'student',
+                  createdAt: data.createdAt || new Date().toISOString(),
+                  onboarded: false,
+                };
+                setUserProfile(partial);
+                setRole('student');
+                setNeedsOnboarding(true);
+              }
+            } else if (!cachedProfile?.onboarded) {
+              const initial: UserProfile = {
                 id: firebaseUser.uid,
                 email: firebaseUser.email || '',
-                displayName: data.displayName || firebaseUser.displayName || '',
-                photoURL: data.photoURL || firebaseUser.photoURL || undefined,
+                displayName: firebaseUser.displayName || '',
+                photoURL: firebaseUser.photoURL || undefined,
                 role: 'student',
-                createdAt: data.createdAt || new Date().toISOString(),
+                createdAt: new Date().toISOString(),
                 onboarded: false,
               };
-              setUserProfile(partial);
+              setUserProfile(initial);
               setRole('student');
               setNeedsOnboarding(true);
             }
-          } else if (cachedProfile?.onboarded) {
-            setUserProfile(cachedProfile);
-            setRole('student');
-            setNeedsOnboarding(false);
-          } else {
-            // New student user - profile does not exist yet in Firestore
-            const initial: UserProfile = {
-              id: firebaseUser.uid,
-              email: firebaseUser.email || '',
-              displayName: firebaseUser.displayName || '',
-              photoURL: firebaseUser.photoURL || undefined,
-              role: 'student',
-              createdAt: new Date().toISOString(),
-              onboarded: false,
-            };
-            setUserProfile(initial);
-            setRole('student');
-            setNeedsOnboarding(true);
-          }
-        } catch (err: any) {
-          console.warn('Failed to load student profile from Firestore, using fallback:', err);
-          if (!cachedProfile) {
+          })
+          .catch((err: any) => {
+            console.warn('Background Firestore profile sync notice:', err?.message || err);
+            if (!isMounted || cachedProfile) return;
             setUserProfile({
               id: firebaseUser.uid,
               email: firebaseUser.email || '',
@@ -394,11 +441,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             });
             setRole('student');
             setNeedsOnboarding(true);
-          }
-        }
-
-        initialResolved = true;
-        if (isMounted) setLoading(false);
+          })
+          .finally(() => {
+            initialResolved = true;
+            if (isMounted) setLoading(false);
+          });
       } else {
         // Avoid racing with an active teacher/admin login transition
         if (roleLoginInProgressRef.current) {
@@ -537,45 +584,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
 
-      try {
-        const userRef = doc(db, 'users', user.uid);
-        const snap = await withTimeout(getDoc(userRef), 4500, 'Firestore profile lookup');
-        if (snap.exists() && (snap.data() as UserProfile).onboarded) {
-          const existingProfile = snap.data() as UserProfile;
-          safeStorageSet(`edunova_cached_profile_${user.uid}`, JSON.stringify(existingProfile));
-          setUserProfile(existingProfile);
-          setRole('student');
-          setNeedsOnboarding(false);
-          setLoading(false);
-          return { success: true, needsOnboarding: false };
-        }
-      } catch (firestoreErr) {
-        console.warn('Firestore profile lookup after Google sign-in fell back:', firestoreErr);
-        if (cachedProfile?.onboarded) {
-          setUserProfile(cachedProfile);
-          setRole('student');
-          setNeedsOnboarding(false);
-          setLoading(false);
-          return { success: true, needsOnboarding: false };
-        }
-      }
-
-      const initialProfile: UserProfile = {
+      // Immediately enter the app with cached profile (or fresh Google profile) — ZERO Firestore blocking wait!
+      const immediateProfile: UserProfile = cachedProfile || {
         id: user.uid,
         email: user.email || '',
-        displayName: user.displayName || cachedProfile?.displayName || '',
-        ...(user.photoURL || cachedProfile?.photoURL
-          ? { photoURL: user.photoURL || cachedProfile?.photoURL }
-          : {}),
+        displayName: user.displayName || '',
+        ...(user.photoURL ? { photoURL: user.photoURL } : {}),
         role: 'student',
-        createdAt: cachedProfile?.createdAt || new Date().toISOString(),
+        createdAt: new Date().toISOString(),
         onboarded: false,
       };
-      setUserProfile(initialProfile);
+      const immediateNeedsOnboarding = !immediateProfile.onboarded;
+
+      setUserProfile(immediateProfile);
       setRole('student');
-      setNeedsOnboarding(true);
+      setNeedsOnboarding(immediateNeedsOnboarding);
       setLoading(false);
-      return { success: true, needsOnboarding: true };
+
+      // Background Firestore profile sync so returning users on a new device skip onboarding smoothly
+      const userRef = doc(db, 'users', user.uid);
+      withTimeout(getDoc(userRef), 3500, 'Firestore profile lookup')
+        .then((snap) => {
+          if (snap.exists() && (snap.data() as UserProfile).onboarded) {
+            const existingProfile = snap.data() as UserProfile;
+            safeStorageSet(`edunova_cached_profile_${user.uid}`, JSON.stringify(existingProfile));
+            setUserProfile(existingProfile);
+            setRole('student');
+            setNeedsOnboarding(false);
+          }
+        })
+        .catch(() => {
+          // Offline or slow network; immediateProfile remains active
+        });
+
+      return { success: true, needsOnboarding: immediateNeedsOnboarding };
     } catch (err: any) {
       const formatted = formatGoogleAuthError(err);
       console.warn('Google Sign-In error:', formatted.code, err);
@@ -756,14 +798,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  // First-run one-time Admin password setup (only active when ADMIN_ACCESS_CODE is unset and no hash exists)
+  // Owner/Admin-only Admin Access Code setup or rotation (sends Firebase ID token or Admin session token)
   const setupAdminPassword = async (
     password: string,
     confirmPassword: string
-  ): Promise<{ success: boolean; error?: string }> => {
-    roleLoginInProgressRef.current = true;
+  ): Promise<{ success: boolean; error?: string; message?: string }> => {
     try {
       setAuthError(null);
+      let bearer = safeStorageGet(SESSION_TOKEN_KEY) || sessionToken || '';
+      if (currentUser) {
+        try {
+          bearer = await currentUser.getIdToken();
+        } catch {
+          // fallback to existing session token
+        }
+      }
       const res = await fetchWithRetry(
         '/api/auth/admin-setup',
         {
@@ -771,6 +820,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           headers: {
             'Content-Type': 'application/json',
             Accept: 'application/json',
+            ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
           },
           body: JSON.stringify({ password: password.trim(), confirmPassword: confirmPassword.trim() }),
         },
@@ -780,29 +830,58 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const { okJson, data } = await safeReadJson(res);
       if (!okJson || !data) {
-        const msg =
-          res.status === 404 || res.status === 405
-            ? 'Backend API (/api) is not running on this host.'
-            : 'Unable to reach admin setup service. Please try again.';
+        const msg = 'Unable to reach admin configuration service. Please try again.';
         setAuthError(msg);
         return { success: false, error: msg };
       }
 
-      if (!res.ok || !data.success || !data.token || !data.userProfile) {
-        const msg = data.error || 'Failed to save admin password.';
+      if (!res.ok || !data.success) {
+        const msg = data.error || 'Failed to save admin access code.';
         setAuthError(msg);
         return { success: false, error: msg };
       }
 
-      if (currentUser) {
-        try {
-          await logoutUser();
-        } catch {
-          // ignore
-        }
-        setCurrentUser(null);
+      if (data.token && role === 'admin') {
+        safeStorageSet(SESSION_TOKEN_KEY, data.token);
+        setSessionToken(data.token);
       }
 
+      return { success: true, message: data.message };
+    } catch (err: any) {
+      const msg =
+        err?.name === 'AbortError'
+          ? 'Request timed out. Please try again.'
+          : 'Unable to reach the server. Please try again.';
+      setAuthError(msg);
+      return { success: false, error: msg };
+    }
+  };
+
+  // Verified Owner Google Account -> Admin Console direct sign-in
+  const enterAdminAsOwner = async (): Promise<{ success: boolean; error?: string }> => {
+    if (!currentUser) {
+      return { success: false, error: 'Please sign in with your owner Google account first.' };
+    }
+    roleLoginInProgressRef.current = true;
+    try {
+      const idToken = await currentUser.getIdToken();
+      const res = await fetchWithRetry(
+        '/api/auth/owner-admin-login',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+        },
+        0,
+        10000
+      );
+      const { okJson, data } = await safeReadJson(res);
+      if (!res.ok || !okJson || !data?.success || !data?.token || !data?.userProfile) {
+        return { success: false, error: data?.error || 'This account is not authorized as an administrator.' };
+      }
       safeStorageSet(SESSION_TOKEN_KEY, data.token);
       safeStorageSet(SESSION_ROLE_KEY, 'admin');
       setSessionToken(data.token);
@@ -812,21 +891,96 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setTeacherAssignments([]);
       setActiveAssignment(null);
       setPermissionStatus('active');
-
-      setDoc(doc(db, 'users', data.userProfile.id), data.userProfile, { merge: true }).catch(() => {});
-      setDoc(doc(db, 'admins', data.userProfile.id), { role: 'admin', active: true }, { merge: true }).catch(() => {});
-
       return { success: true };
     } catch (err: any) {
-      const msg =
-        err?.name === 'AbortError'
-          ? 'Setup request timed out. Please try again.'
-          : 'Unable to reach the authentication server. Please try again.';
-      setAuthError(msg);
-      return { success: false, error: msg };
+      return { success: false, error: err?.message || 'Unable to verify owner admin session.' };
     } finally {
       roleLoginInProgressRef.current = false;
     }
+  };
+
+  // Edit User Profile with Annual Limits:
+  // - Name: max 2 changes per calendar year
+  // - Class (grade/stream): max 2 changes per calendar year
+  // - Photo: unlimited changes anytime
+  const updateUserProfile = async (updates: {
+    displayName?: string;
+    grade?: string;
+    stream?: string;
+    photoURL?: string;
+    bio?: string;
+  }): Promise<{ success: boolean; error?: string }> => {
+    if (!userProfile) {
+      return { success: false, error: 'No active profile found.' };
+    }
+
+    const currentYear = new Date().getFullYear();
+    const filterThisYear = (dates?: string[]) =>
+      Array.isArray(dates)
+        ? dates.filter((iso) => {
+            const yr = new Date(iso).getFullYear();
+            return Number.isFinite(yr) && yr === currentYear;
+          })
+        : [];
+
+    const existingNameDates = filterThisYear(userProfile.nameChangeDates);
+    const existingClassDates = filterThisYear(userProfile.classChangeDates);
+
+    const nextName = updates.displayName !== undefined ? updates.displayName.trim() : userProfile.displayName;
+    const nextGrade = updates.grade !== undefined ? updates.grade.trim() : userProfile.grade;
+    const nextStream = updates.stream !== undefined ? updates.stream.trim() : userProfile.stream;
+
+    const nameChanged = updates.displayName !== undefined && nextName !== (userProfile.displayName || '').trim();
+    const classChanged =
+      (updates.grade !== undefined && nextGrade !== (userProfile.grade || '').trim()) ||
+      (updates.stream !== undefined && nextStream !== (userProfile.stream || '').trim());
+
+    if (nameChanged && !nextName) {
+      return { success: false, error: 'Name cannot be empty.' };
+    }
+    if (nameChanged && existingNameDates.length >= 2) {
+      return {
+        success: false,
+        error: `You have already changed your name 2 times in ${currentYear}. You can change it again in ${currentYear + 1}.`,
+      };
+    }
+    if (classChanged && existingClassDates.length >= 2) {
+      return {
+        success: false,
+        error: `You have already changed your class 2 times in ${currentYear}. You can change it again in ${currentYear + 1}.`,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedNameDates = nameChanged ? [...existingNameDates, nowIso] : existingNameDates;
+    const updatedClassDates = classChanged ? [...existingClassDates, nowIso] : existingClassDates;
+
+    const nextProfile: UserProfile = {
+      ...userProfile,
+      displayName: nextName,
+      ...(nextGrade !== undefined ? { grade: nextGrade } : {}),
+      ...(nextStream !== undefined ? { stream: nextStream } : {}),
+      ...(updates.photoURL !== undefined ? { photoURL: updates.photoURL } : {}),
+      ...(updates.bio !== undefined ? { bio: updates.bio.trim() } : {}),
+      nameChangeDates: updatedNameDates,
+      classChangeDates: updatedClassDates,
+    };
+
+    // Optimistic local save so UI reflects changes immediately
+    setUserProfile(nextProfile);
+    if (currentUser?.uid || userProfile.id) {
+      safeStorageSet(`edunova_cached_profile_${currentUser?.uid || userProfile.id}`, JSON.stringify(nextProfile));
+    }
+
+    if (currentUser?.uid) {
+      try {
+        await setDoc(doc(db, 'users', currentUser.uid), nextProfile, { merge: true });
+      } catch (err: any) {
+        console.warn('Profile Firestore sync notice:', err?.message || err);
+      }
+    }
+
+    return { success: true };
   };
 
   // Verify unique Admin-issued Teacher Assignment Code (backend scrypt verification)
@@ -995,6 +1149,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         authError,
         authErrorCode,
         canUseRedirectFallback,
+        isAndroidWebView,
         sessionToken,
         teacherAssignments,
         activeAssignment,
@@ -1007,6 +1162,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         completeStudentOnboarding,
         loginWithRoleCode,
         setupAdminPassword,
+        enterAdminAsOwner,
+        updateUserProfile,
         verifyAssignmentCode,
         selectAssignment,
         refreshAssignments,

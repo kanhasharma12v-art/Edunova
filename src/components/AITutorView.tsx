@@ -39,6 +39,8 @@ import {
   Square,
   Copy,
   Globe,
+  Clock,
+  Upload,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { askAITutor, speakText, stopSpeaking, generateAIFlashcards, generateAIQuiz } from '../lib/ai';
@@ -49,7 +51,10 @@ import {
 } from '../lib/speechToText';
 import { humanizeAIText } from '../lib/humanizeText';
 import { SUBJECTS } from '../lib/constants';
-import { Flashcard, Quiz, QuizAttempt, MistakeItem } from '../types';
+import { Flashcard, Quiz, QuizAttempt, QuizQuestion, MistakeItem } from '../types';
+import { useAuth } from '../context/AuthContext';
+import { TestRunnerPage, TestCompletionResult } from './TestRunnerPage';
+import { CreateCustomTestModal } from './CreateCustomTestModal';
 import tutorBot3d from '../assets/images/edunova_tutor_bot_3d_1797853635708.jpg';
 
 interface Message {
@@ -185,6 +190,9 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   onBack,
 }) => {
   // Top Workspace Tabs: 'doubt' | 'flashcards' | 'quiz' | 'mistakes'
+  const { role, userProfile } = useAuth();
+  const canUploadCustomTest = role === 'teacher' || role === 'admin';
+  const [showCustomTestModal, setShowCustomTestModal] = useState(false);
   const [activeTab, setActiveTab] = useState<'doubt' | 'flashcards' | 'quiz' | 'mistakes'>(initialTab);
   const [diagnoses, setDiagnoses] = useState<Record<number, string>>({});
   const [diagnosingIdx, setDiagnosingIdx] = useState<number | null>(null);
@@ -788,6 +796,8 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
         title: `${params.topic} ${params.isCalculation ? 'Calculation Problem Set' : 'Practice Test'}`,
         subject: params.subject,
         chapter: params.topic,
+        source: 'ai',
+        durationMinutes: Math.max(5, questions.length * 2),
         questions,
         isCalculation: params.isCalculation,
       };
@@ -964,35 +974,37 @@ Please diagnose the student misconception clearly. Explain why this is a common 
   };
 
   return (
-    <div className="space-y-4 pb-56 max-w-4xl mx-auto min-h-[82vh] flex flex-col">
-      {/* 1. CLEAN HEADER (no redundant subject dropdown) */}
-      <header className="space-y-3 pt-1">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            {onBack && (
-              <button
-                type="button"
-                onClick={onBack}
-                className="w-10 h-10 rounded-xl bg-white/85 dark:bg-slate-800/85 border border-slate-200/80 dark:border-slate-700/70 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:text-blue-600 shadow-xs transition cursor-pointer shrink-0"
-                title="Go back"
-                aria-label="Go back"
-              >
-                <ArrowLeft className="w-4 h-4" />
-              </button>
-            )}
-            <div className="min-w-0">
-              <h1 className="text-2xl sm:text-[28px] font-extrabold text-slate-900 dark:text-white tracking-tight leading-tight">
-                AI Tutor
-              </h1>
-              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                Smart study companion · Auto-saved chat
-              </p>
+    <div className="min-h-dvh w-full bg-slate-50/70 dark:bg-slate-950/90 flex flex-col">
+      {/* Sticky Full-Screen Header with prominent Back button */}
+      <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 px-3 sm:px-6 pt-2.5 pb-3">
+        <div className="max-w-4xl mx-auto space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+              {onBack && (
+                <button
+                  type="button"
+                  onClick={onBack}
+                  className="h-9 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-white text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+                  title="Go back"
+                  aria-label="Go back"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Back</span>
+                </button>
+              )}
+              <div className="min-w-0">
+                <h1 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight leading-tight truncate">
+                  AI Tutor
+                </h1>
+                <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">
+                  Smart study companion · Auto-saved chat
+                </p>
+              </div>
             </div>
           </div>
-        </div>
 
-        {/* 2. MODE SWITCHER TABS */}
-        <div className="glass-panel rounded-2xl p-1 grid grid-cols-4 gap-1">
+          {/* 2. MODE SWITCHER TABS */}
+          <div className="glass-panel rounded-2xl p-1 grid grid-cols-4 gap-1">
           <button
             type="button"
             onClick={() => setActiveTab('doubt')}
@@ -1047,6 +1059,9 @@ Please diagnose the student misconception clearly. Explain why this is a common 
             )}
           </button>
         </div>
+        </div>
+      </header>
+      <div className="flex-1 max-w-4xl w-full mx-auto px-3 sm:px-6 pt-4 pb-48 space-y-4">
 
         {/* Helpful Gemini Key Notice (only shown if server reports aiConfigured === false) */}
         {aiConfigured === false && (
@@ -1057,7 +1072,6 @@ Please diagnose the student misconception clearly. Explain why this is a common 
             जोड़ें। तब तक लाइव माइक (Voice-to-Text) सीधे चलता रहेगा।
           </div>
         )}
-      </header>
 
       {/* ===================================================================== */}
       {/* VIEW 1: AI DOUBT WORKSPACE                                            */}
@@ -1354,7 +1368,7 @@ Please diagnose the student misconception clearly. Explain why this is a common 
               {isLoading && (
                 <div className="flex items-start gap-2.5 animate-in fade-in duration-200">
                   <div className="w-9 h-9 rounded-xl overflow-hidden border border-blue-200/80 dark:border-sky-500/30 ai-orb-glow shrink-0">
-                    <img src={tutorBot3d} alt="AI Tutor" className="w-full h-full object-cover" />
+                    <img src={tutorBot3d} alt="AI Tutor" loading="lazy" decoding="async" className="w-full h-full object-cover" />
                   </div>
                   <div className="glass-panel rounded-2xl px-4 py-3 flex items-center gap-3.5 max-w-sm">
                     <div className="flex items-center gap-1 h-5" aria-hidden="true">
@@ -1435,7 +1449,7 @@ Please diagnose the student misconception clearly. Explain why this is a common 
 
             {imagePreview && (
               <div className="mb-1.5 p-1.5 bg-white dark:bg-slate-900 rounded-xl shadow-md border border-slate-200 dark:border-slate-700 flex items-center gap-2 w-fit">
-                <img src={imagePreview} alt="Preview" className="w-9 h-9 object-cover rounded-lg" />
+                <img src={imagePreview} alt="Preview" loading="lazy" decoding="async" className="w-9 h-9 object-cover rounded-lg" />
                 <button
                   type="button"
                   onClick={() => {
@@ -1814,10 +1828,22 @@ Please diagnose the student misconception clearly. Explain why this is a common 
 
           <div className="bg-white dark:bg-slate-900 rounded-3xl p-5 border border-slate-200/90 dark:border-slate-800 shadow-xs space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-1 border-b border-slate-100 dark:border-slate-800">
-              <h3 className="font-extrabold text-slate-900 dark:text-white text-sm flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-emerald-600" />
-                <span>AI Quiz Generator</span>
-              </h3>
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <h3 className="font-extrabold text-slate-900 dark:text-white text-sm flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-emerald-600" />
+                  <span>AI Quiz Generator</span>
+                </h3>
+                {canUploadCustomTest && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCustomTestModal(true)}
+                    className="h-7 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition"
+                  >
+                    <Upload className="w-3 h-3" />
+                    <span>Upload Custom Test</span>
+                  </button>
+                )}
+              </div>
 
               {/* Mode Switcher: Conceptual vs Human Calculation */}
               <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl text-[11px] font-bold">
@@ -1945,236 +1971,14 @@ Please diagnose the student misconception clearly. Explain why this is a common 
             </form>
           </div>
 
-          {/* Active Quiz Viewport or Directory */}
-          {activeQuizSession ? (
-            <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 shadow-md space-y-4">
-              <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-                <div>
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-0.5 rounded-full">
-                    {activeQuizSession.subject}
-                  </span>
-                  <h3 className="text-base font-bold text-slate-900 dark:text-white mt-1">
-                    {activeQuizSession.title}
-                  </h3>
-                </div>
-                <button
-                  onClick={() => setActiveQuizSession(null)}
-                  className="text-xs text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 font-semibold cursor-pointer"
-                >
-                  Exit Quiz
-                </button>
-              </div>
-
-              {quizSubmitted ? (
-                <div className="text-center space-y-4 py-4 animate-in fade-in">
-                  <div className="w-16 h-16 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto shadow-inner">
-                    <Award className="w-8 h-8" />
-                  </div>
-                  <div>
-                    <h4 className="text-lg font-black text-slate-900 dark:text-white">Quiz Completed!</h4>
-                    <p className="text-xs text-slate-500 mt-1">Review question explanations below.</p>
-                  </div>
-
-                  {lastQuizMistakeCount > 0 && (
-                    <div className="mx-auto max-w-md px-4 py-2.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 flex items-center justify-between gap-3 text-left">
-                      <span className="text-xs font-semibold text-rose-800 dark:text-rose-200">
-                        {lastQuizMistakeCount} wrong {lastQuizMistakeCount === 1 ? 'question' : 'questions'} saved to Mistakes
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('mistakes')}
-                        className="px-3 py-1 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] shrink-0 cursor-pointer"
-                      >
-                        View Mistakes
-                      </button>
-                    </div>
-                  )}
-
-                  <div className="text-left space-y-3 pt-3 border-t border-slate-100 dark:border-slate-800 max-h-80 overflow-y-auto">
-                    {activeQuizSession.questions.map((q, idx) => {
-                      const userPick = quizAnswers[idx];
-                      const isCorrect = userPick === q.correctOption;
-                      return (
-                        <div
-                          key={idx}
-                          className={`p-4 rounded-2xl border space-y-2 text-xs transition ${
-                            isCorrect
-                              ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800/40'
-                              : 'bg-rose-50/40 dark:bg-rose-950/20 border-rose-200 dark:border-rose-900/40'
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <p className="font-bold text-slate-900 dark:text-white">
-                              {idx + 1}. {q.question}
-                            </p>
-                            <span
-                              className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full shrink-0 ${
-                                isCorrect
-                                  ? 'bg-emerald-500 text-white'
-                                  : 'bg-rose-500 text-white'
-                              }`}
-                            >
-                              {isCorrect ? 'Correct' : 'Missed'}
-                            </span>
-                          </div>
-
-                          <p className={`font-semibold ${isCorrect ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'}`}>
-                            Your answer: {userPick !== undefined ? q.options[userPick] : 'None'} (
-                            {isCorrect ? 'Correct ✓' : `Correct: ${q.options[q.correctOption]}`})
-                          </p>
-
-                          <div className="p-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-200/80 dark:border-slate-800 text-slate-600 dark:text-slate-400 text-[11px] leading-relaxed whitespace-pre-wrap">
-                            <strong className="text-indigo-600 dark:text-indigo-400">Explanation: </strong>{' '}
-                            {humanizeAIText(q.explanation)}
-                          </div>
-
-                          {/* Misconception Diagnostic & Action Loop for Incorrect Answers */}
-                          {!isCorrect && (
-                            <div className="space-y-2 pt-2 border-t border-rose-200/60 dark:border-rose-900/40">
-                              {diagnoses[idx] ? (
-                                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs space-y-1 animate-in fade-in">
-                                  <div className="flex items-center gap-1.5 font-bold text-amber-800 dark:text-amber-300">
-                                    <Lightbulb className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                                    <span>AI Tutor Misconception Diagnosis:</span>
-                                  </div>
-                                  <p className="leading-relaxed text-[11px] whitespace-pre-wrap">
-                                    {humanizeAIText(diagnoses[idx])}
-                                  </p>
-                                </div>
-                              ) : null}
-
-                              <div className="flex flex-wrap items-center gap-2">
-                                {!diagnoses[idx] && (
-                                  <button
-                                    onClick={() => handleDiagnoseMisconception(idx, q)}
-                                    disabled={diagnosingIdx === idx}
-                                    className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white font-bold text-[11px] flex items-center gap-1.5 shadow-xs transition cursor-pointer"
-                                  >
-                                    {diagnosingIdx === idx ? (
-                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                    ) : (
-                                      <Lightbulb className="w-3.5 h-3.5" />
-                                    )}
-                                    <span>
-                                      {diagnosingIdx === idx
-                                        ? 'Diagnosing...'
-                                        : 'AI Diagnose Misconception'}
-                                    </span>
-                                  </button>
-                                )}
-
-                                <button
-                                  onClick={() => handleConvertMistakeToFlashcard(idx, q)}
-                                  disabled={Boolean(convertedToFlashcard[idx])}
-                                  className={`px-3 py-1.5 rounded-xl font-bold text-[11px] flex items-center gap-1.5 transition cursor-pointer ${
-                                    convertedToFlashcard[idx]
-                                      ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300'
-                                      : 'bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 border border-indigo-200/60 dark:border-indigo-800/60'
-                                  }`}
-                                >
-                                  {convertedToFlashcard[idx] ? (
-                                    <>
-                                      <Check className="w-3.5 h-3.5" />
-                                      <span>Added to Flashcard Deck</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Plus className="w-3.5 h-3.5" />
-                                      <span>Convert to Revision Flashcard</span>
-                                    </>
-                                  )}
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  <button
-                    onClick={() => setActiveQuizSession(null)}
-                    className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow transition cursor-pointer"
-                  >
-                    Done
-                  </button>
-                </div>
-              ) : (
-                /* Question View */
-                <div className="space-y-4">
-                  {(() => {
-                    const q = activeQuizSession.questions[quizQuestionIndex];
-                    if (!q) return null;
-                    return (
-                      <>
-                        <div className="flex items-center justify-between text-xs text-slate-400">
-                          <span>
-                            Question {quizQuestionIndex + 1} of {activeQuizSession.questions.length}
-                          </span>
-                        </div>
-                        <h4 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
-                          {q.question}
-                        </h4>
-                        <div className="space-y-2">
-                          {q.options.map((opt, optIdx) => {
-                            const isPicked = quizAnswers[quizQuestionIndex] === optIdx;
-                            return (
-                              <button
-                                key={optIdx}
-                                onClick={() =>
-                                  setQuizAnswers((prev) => ({ ...prev, [quizQuestionIndex]: optIdx }))
-                                }
-                                className={`w-full p-3 rounded-2xl text-left text-xs font-semibold border transition flex items-center gap-3 cursor-pointer ${
-                                  isPicked
-                                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-500 text-emerald-950 dark:text-emerald-200'
-                                    : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100'
-                                }`}
-                              >
-                                <span className="w-6 h-6 rounded-lg bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 flex items-center justify-center font-bold text-xs">
-                                  {String.fromCharCode(65 + optIdx)}
-                                </span>
-                                <span>{opt}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </>
-                    );
-                  })()}
-
-                  <div className="flex items-center justify-between pt-3 border-t border-slate-100 dark:border-slate-800">
-                    <button
-                      onClick={() => setQuizQuestionIndex((prev) => Math.max(0, prev - 1))}
-                      disabled={quizQuestionIndex === 0}
-                      className="px-4 py-2 text-xs font-bold text-slate-500 disabled:opacity-40 hover:bg-slate-100 rounded-xl transition cursor-pointer"
-                    >
-                      Previous
-                    </button>
-                    {quizQuestionIndex < activeQuizSession.questions.length - 1 ? (
-                      <button
-                        onClick={() => setQuizQuestionIndex((prev) => prev + 1)}
-                        className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow transition cursor-pointer"
-                      >
-                        Next Question
-                      </button>
-                    ) : (
-                      <button
-                        onClick={handleQuizSubmit}
-                        className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow transition cursor-pointer"
-                      >
-                        Submit Assessment
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-          ) : quizzes.length === 0 ? (
+          {/* Tests Directory (both AI-generated and Teacher-uploaded open in full-page TestRunnerPage) */}
+          {quizzes.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 rounded-3xl p-10 text-center border border-slate-200 dark:border-slate-800 text-slate-500 space-y-3">
               <FileQuestion className="w-10 h-10 text-emerald-500 mx-auto" />
-              <h4 className="font-bold text-slate-900 dark:text-white text-sm">No quizzes generated yet</h4>
+              <h4 className="font-bold text-slate-900 dark:text-white text-sm">No tests available yet</h4>
               <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                Enter any topic or chapter above to generate a practice quiz from your curriculum.
+                Enter any topic or chapter above to generate a full-page practice test
+                {canUploadCustomTest ? ', or click "Upload Custom Test" to publish your own test.' : '.'}
               </p>
             </div>
           ) : (
@@ -2182,14 +1986,40 @@ Please diagnose the student misconception clearly. Explain why this is a common 
               {quizzes.map((quiz) => (
                 <div
                   key={quiz.id}
-                  className="bg-white dark:bg-slate-900 rounded-3xl p-5 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3"
+                  className="bg-white dark:bg-slate-900 rounded-3xl p-5 border border-slate-200 dark:border-slate-800 shadow-xs space-y-3 flex flex-col justify-between"
                 >
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 rounded-full">
-                    {quiz.subject}
-                  </span>
-                  <h4 className="font-extrabold text-sm text-slate-900 dark:text-white">{quiz.title}</h4>
-                  <p className="text-xs text-slate-500">{quiz.questions.length} MCQ Questions</p>
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 rounded-full">
+                        {quiz.subject}
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${
+                          quiz.source === 'teacher'
+                            ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                            : 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
+                        }`}
+                      >
+                        {quiz.source === 'teacher' ? 'Teacher Test' : 'AI Test'}
+                      </span>
+                      {quiz.attachmentUrl && (
+                        <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300">
+                          PDF Paper
+                        </span>
+                      )}
+                    </div>
+                    <h4 className="font-extrabold text-sm text-slate-900 dark:text-white leading-snug">{quiz.title}</h4>
+                    <p className="text-xs text-slate-500 flex items-center gap-2">
+                      <span>{quiz.questions.length} MCQ Questions</span>
+                      <span>·</span>
+                      <span className="inline-flex items-center gap-1 tabular-nums">
+                        <Clock className="w-3 h-3" />
+                        {quiz.durationMinutes || Math.max(5, quiz.questions.length * 2)} min
+                      </span>
+                    </p>
+                  </div>
                   <button
+                    type="button"
                     onClick={() => {
                       setActiveQuizSession(quiz);
                       setQuizQuestionIndex(0);
@@ -2198,7 +2028,7 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                     }}
                     className="w-full py-2.5 bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:bg-black font-bold text-xs rounded-xl transition shadow cursor-pointer"
                   >
-                    Start Practice Quiz
+                    Start Full-Page Test
                   </button>
                 </div>
               ))}
@@ -2402,6 +2232,78 @@ Please diagnose the student misconception clearly. Explain why this is a common 
           )}
         </div>
       )}
+      {/* Dedicated Full-Page Test Runner for AI & Teacher-uploaded Tests */}
+      {activeQuizSession && (
+        <TestRunnerPage
+          quiz={activeQuizSession}
+          onClose={() => setActiveQuizSession(null)}
+          onOpenMistakesTab={() => setActiveTab('mistakes')}
+          onComplete={async (result: TestCompletionResult) => {
+            if (onRecordMistake) {
+              for (const m of result.mistakes) {
+                await onRecordMistake({
+                  userId: currentUserId,
+                  quizId: activeQuizSession.id,
+                  subject: activeQuizSession.subject || selectedSubject,
+                  chapter: activeQuizSession.chapter,
+                  topic: activeQuizSession.title,
+                  question: m.question,
+                  selectedAnswer: m.selectedAnswer,
+                  correctAnswer: m.correctAnswer,
+                  explanation: m.explanation,
+                  resolved: false,
+                });
+              }
+            }
+            await onSaveAttempt({
+              quizId: activeQuizSession.id,
+              quizTitle: activeQuizSession.title,
+              userId: currentUserId,
+              score: result.score,
+              total: result.total,
+              answers: result.answers,
+            });
+          }}
+          onDiagnoseMistake={async (_idx, q: QuizQuestion, selectedOptionIdx) => {
+            const pickedText =
+              selectedOptionIdx !== undefined && selectedOptionIdx >= 0
+                ? q.options[selectedOptionIdx]
+                : 'No answer selected';
+            const prompt = `Student Question: ${q.question}
+Student's Chosen Wrong Option: ${pickedText}
+Correct Option: ${q.options[q.correctOption]}
+Explanation: ${q.explanation}
+
+Please diagnose the student misconception. Explain why picking "${pickedText}" is a common conceptual trap, state the direct truth, and give a 1-step rule to never miss this again.`;
+            const res = await askAITutor({
+              prompt,
+              mode: 'diagnosis',
+              subject: activeQuizSession.subject,
+              chapter: activeQuizSession.chapter,
+            });
+            const matchingMistake = mistakes.find(
+              (m) => m.question.trim().toLowerCase() === String(q.question || '').trim().toLowerCase()
+            );
+            if (matchingMistake && onUpdateMistakeDiagnosis) {
+              await onUpdateMistakeDiagnosis(matchingMistake.id, res);
+            }
+            return res;
+          }}
+          onConvertToFlashcard={async (idx, q: QuizQuestion) => {
+            await handleConvertMistakeToFlashcard(idx, q);
+          }}
+        />
+      )}
+
+      {/* Custom Test Upload Modal for Teachers / Admins */}
+      <CreateCustomTestModal
+        isOpen={showCustomTestModal}
+        onClose={() => setShowCustomTestModal(false)}
+        onSaveQuiz={onSaveQuiz}
+        defaultSubject={qzSubject}
+        createdBy={userProfile?.displayName}
+      />
+      </div>
     </div>
   );
 };

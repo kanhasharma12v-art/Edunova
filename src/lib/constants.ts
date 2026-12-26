@@ -43,4 +43,37 @@ export const INITIAL_MATERIALS: StudyMaterial[] = [];
 
 export const INITIAL_TOPICS: TopicItem[] = [];
 
+/**
+ * Normalizes varied class labels (e.g. "11", "Class 11", "class 11th", "GRADE 11")
+ * into a canonical lowercase token ("class 11").
+ */
+export function normalizeClassLevel(value?: string | null): string {
+  const raw = String(value || '').trim().toLowerCase();
+  if (!raw) return '';
+  if (raw === 'all' || raw === 'all classes' || raw === 'all class') return 'all';
+  const numMatch = raw.match(/(?:class|grade|std)?\s*(\d{1,2})(?:st|nd|rd|th)?/i);
+  if (numMatch && numMatch[1]) {
+    return `class ${numMatch[1]}`;
+  }
+  return raw.replace(/\s+/g, ' ');
+}
 
+/**
+ * Returns true if an item's assigned classLevels strictly include the student's class.
+ * Empty/missing classLevels do NOT leak across classes when strict is true.
+ */
+export function matchesStudentClass(
+  classLevels: string[] | undefined | null,
+  studentClass: string | undefined | null,
+  options?: { allowUnscoped?: boolean }
+): boolean {
+  const target = normalizeClassLevel(studentClass);
+  if (!target || target === 'all') return true;
+  if (!Array.isArray(classLevels) || classLevels.length === 0) {
+    return Boolean(options?.allowUnscoped);
+  }
+  return classLevels.some((c) => {
+    const norm = normalizeClassLevel(c);
+    return norm === 'all' || norm === target;
+  });
+}

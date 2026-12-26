@@ -1,47 +1,127 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   BookOpen,
-  Layers,
+  Folder,
+  FolderPlus,
   FileText,
   Bookmark,
   BookmarkCheck,
   Search,
   Plus,
+  ArrowLeft,
   ArrowRight,
   ExternalLink,
-  Box,
-  Atom,
-  FlaskConical,
-  Dna,
-  Calculator,
-  Cpu,
   X,
   Loader2,
-  ChevronRight,
-  Sparkles,
   Pencil,
   Trash2,
   AlertTriangle,
+  Upload,
+  Download,
+  ClipboardList,
+  Clock,
+  Video,
+  CheckCircle2,
+  ImagePlus,
+  Play,
+  Layers,
+  GraduationCap,
 } from 'lucide-react';
-import { StudyMaterial } from '../types';
-import { SUBJECTS } from '../lib/constants';
-import { humanizeAIText } from '../lib/humanizeText';
-import { CellViewer3D } from './CellViewer3D';
-import { useAuth } from '../context/AuthContext';
 import {
-  Button,
-  Card,
-  Badge,
-  PageTitle,
-  SectionTitle,
-  CardTitle,
-  Body,
-  Caption,
-  EmptyState,
-} from '../design-system';
+  SubjectFolder,
+  ChapterFolder,
+  StudyMaterial,
+  MaterialCategory,
+  Quiz,
+  QuizAttempt,
+  MistakeItem,
+  LiveClass,
+} from '../types';
+import { humanizeAIText } from '../lib/humanizeText';
+import { convertImageFileToWebP } from '../lib/imageOptimizer';
+import { CellViewer3D } from './CellViewer3D';
+import { PdfViewerPage } from './PdfViewerPage';
+import { CreateCustomTestModal } from './CreateCustomTestModal';
+import { TestRunnerPage, TestCompletionResult } from './TestRunnerPage';
+import { PostClassHubModal } from './PostClassHubModal';
+import { useAuth } from '../context/AuthContext';
+import { useDebounce } from '../hooks/useDebounce';
+import { matchesStudentClass } from '../lib/constants';
+
+const CLASS_LEVEL_OPTIONS = ['Class 9', 'Class 10', 'Class 11', 'Class 12'];
+
+type ChapterTab = 'lectures' | 'notes' | 'dpp' | 'dpp_solution' | 'tests';
+
+const CHAPTER_TABS: Array<{ id: ChapterTab; label: string }> = [
+  { id: 'lectures', label: 'Lectures' },
+  { id: 'notes', label: 'Notes' },
+  { id: 'dpp', label: 'DPP / Quiz' },
+  { id: 'dpp_solution', label: 'DPP Solution' },
+  { id: 'tests', label: 'Tests' },
+];
+
+const FOLDER_GRADIENTS = [
+  'from-blue-600 to-indigo-700',
+  'from-emerald-600 to-teal-700',
+  'from-sky-600 to-blue-700',
+  'from-amber-500 to-orange-600',
+  'from-rose-500 to-pink-600',
+  'from-violet-600 to-purple-700',
+];
+
+function getGradient(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
+  }
+  return FOLDER_GRADIENTS[Math.abs(hash) % FOLDER_GRADIENTS.length];
+}
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function normalizeKey(value?: string): string {
+  return String(value || '').trim().toLowerCase();
+}
+
+function isClassVisible(classLevels: string[] | undefined, filterClass: string, strict = false): boolean {
+  if (filterClass === 'ALL') return true;
+  if (!strict && (!classLevels || classLevels.length === 0)) return true;
+  return matchesStudentClass(classLevels, filterClass, { allowUnscoped: !strict });
+}
+
+function formatClassSummary(classLevels?: string[]): string {
+  if (!classLevels || classLevels.length === 0 || classLevels.includes('All Classes')) {
+    return 'All Classes';
+  }
+  return classLevels.join(', ');
+}
+
+function matchesSubject(matSubject: string, folder: SubjectFolder): boolean {
+  const a = normalizeKey(matSubject);
+  const b = normalizeKey(folder.name);
+  return a === b || (a.length >= 4 && b.length >= 4 && (a.includes(b) || b.includes(a)));
+}
+
+function matchesChapter(
+  itemChapter: string | undefined,
+  folder: ChapterFolder
+): boolean {
+  if (!itemChapter) return false;
+  const a = normalizeKey(itemChapter);
+  const b = normalizeKey(folder.name);
+  return a === b || (a.length >= 4 && b.length >= 4 && (a.includes(b) || b.includes(a)));
+}
 
 interface MaterialsViewProps {
   materials: StudyMaterial[];
+  subjectFolders?: SubjectFolder[];
+  chapterFolders?: ChapterFolder[];
+  liveClasses?: LiveClass[];
   selectedSubjectId?: string;
   onSelectSubjectId?: (id: string) => void;
   onToggleBookmark?: (material: StudyMaterial) => void;
@@ -49,620 +129,2188 @@ interface MaterialsViewProps {
   onAddMaterial?: (mat: Omit<StudyMaterial, 'id' | 'createdAt'>) => Promise<void>;
   onUpdateMaterial?: (materialId: string, updates: Partial<StudyMaterial>) => Promise<void> | void;
   onDeleteMaterial?: (materialId: string) => Promise<void> | void;
+  onAddSubjectFolder?: (folder: Omit<SubjectFolder, 'id' | 'createdAt'>) => Promise<SubjectFolder | void>;
+  onUpdateSubjectFolder?: (folderId: string, updates: Partial<SubjectFolder>) => Promise<void> | void;
+  onDeleteSubjectFolder?: (folderId: string) => Promise<void> | void;
+  onAddChapterFolder?: (folder: Omit<ChapterFolder, 'id' | 'createdAt'>) => Promise<ChapterFolder | void>;
+  onUpdateChapterFolder?: (folderId: string, updates: Partial<ChapterFolder>) => Promise<void> | void;
+  onDeleteChapterFolder?: (folderId: string) => Promise<void> | void;
+  quizzes?: Quiz[];
+  onSaveQuiz?: (quiz: Omit<Quiz, 'id' | 'createdAt'>) => Promise<Quiz>;
+  onSaveAttempt?: (attempt: Omit<QuizAttempt, 'id' | 'completedAt'>) => Promise<void>;
+  onRecordMistake?: (mistake: Omit<MistakeItem, 'id' | 'createdAt'>) => Promise<void>;
+  onDeleteQuiz?: (quizId: string) => Promise<void> | void;
+  onFullScreenChange?: (active: boolean) => void;
+  initialMaterialId?: string | null;
+  onClearInitialMaterial?: () => void;
 }
 
 export const MaterialsView: React.FC<MaterialsViewProps> = ({
   materials,
-  selectedSubjectId: propSubjectId,
-  onSelectSubjectId,
+  subjectFolders = [],
+  chapterFolders = [],
+  liveClasses = [],
   onToggleBookmark,
   isBookmarked,
   onAddMaterial,
   onUpdateMaterial,
   onDeleteMaterial,
+  onAddSubjectFolder,
+  onUpdateSubjectFolder,
+  onDeleteSubjectFolder,
+  onAddChapterFolder,
+  onUpdateChapterFolder,
+  onDeleteChapterFolder,
+  quizzes = [],
+  onSaveQuiz,
+  onSaveAttempt,
+  onRecordMistake,
+  onDeleteQuiz,
+  onFullScreenChange,
+  initialMaterialId,
+  onClearInitialMaterial,
 }) => {
-  const { role, activeAssignment } = useAuth();
+  const { role, userProfile, sessionToken } = useAuth();
   const isTeacher = role === 'teacher' || role === 'admin';
-  const lockedSubjectId = role === 'teacher' ? activeAssignment?.subjectId || null : null;
-  const lockedSubjectName = role === 'teacher' ? activeAssignment?.subjectName || null : null;
-  const [selectedSubjectId, setSelectedSubjectId] = useState<string>(lockedSubjectId || propSubjectId || 'physics');
-  const [selectedMaterial, setSelectedMaterial] = useState<StudyMaterial | null>(
-    materials[0] || null
-  );
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [showAddModal, setShowAddModal] = useState<boolean>(false);
-  const [editingMaterial, setEditingMaterial] = useState<StudyMaterial | null>(null);
-  const [deletingMaterialId, setDeletingMaterialId] = useState<string | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const studentGrade = userProfile?.grade || 'Class 11';
 
-  // Sync prop / locked subject changes
+  // Navigation state: Level 1 (Subject Folders) -> Level 2 (Chapter Folders) -> Level 3 (Full-screen Chapter Workspace)
+  const [selectedSubjectFolderId, setSelectedSubjectFolderId] = useState<string | null>(null);
+  const [selectedChapterFolderId, setSelectedChapterFolderId] = useState<string | null>(null);
+  const [activeChapterTab, setActiveChapterTab] = useState<ChapterTab>('lectures');
+
+  // Filtering & search
+  const [classFilter, setClassFilter] = useState<string>(isTeacher ? 'ALL' : studentGrade);
+  const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearch = useDebounce(searchQuery, 220);
+
+  // Full-screen overlay viewers
+  const [viewingPdf, setViewingPdf] = useState<StudyMaterial | null>(null);
+  const [viewingLegacyMaterial, setViewingLegacyMaterial] = useState<StudyMaterial | null>(null);
+  const [runningQuiz, setRunningQuiz] = useState<Quiz | null>(null);
+  const [selectedHubClass, setSelectedHubClass] = useState<LiveClass | null>(null);
+
+  // Sync student grade default once loaded
   useEffect(() => {
-    const targetSub = lockedSubjectId || propSubjectId;
-    if (targetSub && targetSub !== selectedSubjectId) {
-      setSelectedSubjectId(targetSub);
-      const matching = materials.find(
-        (m) => m.subject.toLowerCase() === targetSub.toLowerCase()
-      );
-      setSelectedMaterial(matching || null);
+    if (!isTeacher && userProfile?.grade) {
+      setClassFilter(userProfile.grade);
     }
-  }, [propSubjectId, lockedSubjectId, materials]);
+  }, [isTeacher, userProfile?.grade]);
 
-  // New Material form state
-  const [newTitle, setNewTitle] = useState('');
-  const [newSubject, setNewSubject] = useState(lockedSubjectName || SUBJECTS[0].name);
-  const [newChapter, setNewChapter] = useState(SUBJECTS[0].chapters[0] || '');
-  const [newTopic, setNewTopic] = useState('');
-  const [newContent, setNewContent] = useState('');
-  const [newType, setNewType] = useState<'note' | 'formula' | '3d-model'>('note');
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  // Report full-screen mode to App.tsx so Navbar & BottomNav hide cleanly
+  const isFullScreenActive =
+    Boolean(selectedChapterFolderId) ||
+    Boolean(viewingPdf) ||
+    Boolean(viewingLegacyMaterial) ||
+    Boolean(runningQuiz);
 
-  const effectiveSubjectId = lockedSubjectId || selectedSubjectId;
-  const currentSubject = SUBJECTS.find((s) => s.id === effectiveSubjectId) || SUBJECTS[0];
+  useEffect(() => {
+    onFullScreenChange?.(isFullScreenActive);
+    return () => {
+      onFullScreenChange?.(false);
+    };
+  }, [isFullScreenActive, onFullScreenChange]);
 
-  const filteredMaterials = materials.filter((m) => {
-    const matchSub = m.subject.toLowerCase() === currentSubject.name.toLowerCase();
-    if (!matchSub) return false;
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
+  // Strict class scoping: students ONLY see subject folders, chapters, and materials assigned to their own class
+  const effectiveClassFilter = isTeacher ? classFilter : studentGrade;
+
+  // Only show explicit Subject Folders created by Teachers or Admins (never auto-generate from AI quizzes/flashcards)
+  const mergedSubjectFolders = useMemo<SubjectFolder[]>(() => {
+    const scoped = isTeacher
+      ? subjectFolders
+      : subjectFolders.filter((f) => isClassVisible(f.classLevels, studentGrade, true));
+    return [...scoped].sort(
+      (a, b) => (a.order ?? 999) - (b.order ?? 999) || a.name.localeCompare(b.name)
+    );
+  }, [subjectFolders, isTeacher, studentGrade]);
+
+  const selectedSubjectFolder = useMemo(
+    () => mergedSubjectFolders.find((f) => f.id === selectedSubjectFolderId) || null,
+    [mergedSubjectFolders, selectedSubjectFolderId]
+  );
+
+  // Only show explicit Chapter Folders created by Teachers or Admins (never auto-generate from AI quizzes/flashcards)
+  const mergedChapterFolders = useMemo<ChapterFolder[]>(() => {
+    if (!selectedSubjectFolder) return [];
+    return chapterFolders
+      .filter((c) => c.subjectFolderId === selectedSubjectFolder.id)
+      .sort((a, b) => (a.order ?? 999) - (b.order ?? 999) || a.name.localeCompare(b.name));
+  }, [selectedSubjectFolder, chapterFolders]);
+
+  const selectedChapterFolder = useMemo(
+    () => mergedChapterFolders.find((c) => c.id === selectedChapterFolderId) || null,
+    [mergedChapterFolders, selectedChapterFolderId]
+  );
+
+  // Reset selected folder if student changes class and it is no longer allowed
+  useEffect(() => {
+    if (selectedSubjectFolderId && !selectedSubjectFolder) {
+      setSelectedSubjectFolderId(null);
+      setSelectedChapterFolderId(null);
+    }
+  }, [selectedSubjectFolderId, selectedSubjectFolder]);
+
+  // Unassigned uploaded materials (no matching explicit Subject Folder) — kept visible without creating fake folders
+  const unassignedMaterials = useMemo<StudyMaterial[]>(() => {
+    const validSubjectIds = new Set(mergedSubjectFolders.map((f) => f.id));
+    const q = normalizeKey(debouncedSearch);
+    return materials.filter((m) => {
+      if (m.subjectFolderId && validSubjectIds.has(m.subjectFolderId)) return false;
+      if (!m.subjectFolderId && mergedSubjectFolders.some((f) => matchesSubject(m.subject, f))) return false;
+      if (!isClassVisible(m.classLevels, effectiveClassFilter, !isTeacher)) return false;
+      if (!q) return true;
       return (
-        m.title.toLowerCase().includes(q) ||
-        m.chapter.toLowerCase().includes(q) ||
-        m.topic.toLowerCase().includes(q) ||
-        m.content.toLowerCase().includes(q)
+        normalizeKey(m.title).includes(q) ||
+        normalizeKey(m.subject).includes(q) ||
+        normalizeKey(m.chapter).includes(q) ||
+        normalizeKey(m.fileName).includes(q)
       );
-    }
-    return true;
-  });
+    });
+  }, [materials, mergedSubjectFolders, effectiveClassFilter, isTeacher, debouncedSearch]);
 
-  const handleSubjectChange = (subId: string) => {
-    setSelectedSubjectId(subId);
-    if (onSelectSubjectId) onSelectSubjectId(subId);
-    const first = materials.find((m) => m.subject.toLowerCase() === subId.toLowerCase());
-    if (first) setSelectedMaterial(first);
+  // Materials inside the selected Subject Folder that don't match an explicit Chapter Folder
+  const unassignedChapterMaterials = useMemo<StudyMaterial[]>(() => {
+    if (!selectedSubjectFolder) return [];
+    const validChapIds = new Set(mergedChapterFolders.map((c) => c.id));
+    const q = normalizeKey(debouncedSearch);
+    return materials.filter((m) => {
+      const subjOk =
+        m.subjectFolderId === selectedSubjectFolder.id ||
+        (!m.subjectFolderId && matchesSubject(m.subject, selectedSubjectFolder));
+      if (!subjOk) return false;
+      if (m.chapterFolderId && validChapIds.has(m.chapterFolderId)) return false;
+      if (!m.chapterFolderId && mergedChapterFolders.some((c) => matchesChapter(m.chapter || '', c))) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        normalizeKey(m.title).includes(q) ||
+        normalizeKey(m.chapter).includes(q) ||
+        normalizeKey(m.fileName).includes(q)
+      );
+    });
+  }, [materials, selectedSubjectFolder, mergedChapterFolders, debouncedSearch]);
+
+  // Handle deep-link from GlobalSearchModal or Profile bookmarks
+  useEffect(() => {
+    if (!initialMaterialId) return;
+    const mat = materials.find((m) => m.id === initialMaterialId);
+    if (mat) {
+      if (mat.type === 'pdf' || mat.fileUrl) {
+        setViewingPdf(mat);
+      } else {
+        setViewingLegacyMaterial(mat);
+      }
+    }
+    onClearInitialMaterial?.();
+  }, [initialMaterialId, materials, onClearInitialMaterial]);
+
+  // Helper: items belonging to a specific chapter
+  const getChapterItems = (folder: SubjectFolder, chapter: ChapterFolder) => {
+    const chMaterials = materials.filter((m) => {
+      if (m.chapterFolderId) return m.chapterFolderId === chapter.id;
+      const subjOk =
+        m.subjectFolderId === folder.id || (!m.subjectFolderId && matchesSubject(m.subject, folder));
+      return subjOk && matchesChapter(m.chapter || 'General', chapter);
+    });
+
+    const chQuizzes = quizzes.filter((q) => {
+      if (q.chapterFolderId) return q.chapterFolderId === chapter.id;
+      const subjOk =
+        q.subjectFolderId === folder.id || (!q.subjectFolderId && matchesSubject(q.subject, folder));
+      return subjOk && matchesChapter(q.chapter || 'General', chapter);
+    });
+
+    const chLectures = liveClasses.filter((lc) => {
+      const isRecordedOrEnded =
+        lc.status === 'ENDED' ||
+        lc.status === 'AVAILABLE' ||
+        lc.status === 'PROCESSING' ||
+        Boolean(lc.recordingUrl);
+      if (!isRecordedOrEnded) return false;
+      if (lc.chapterFolderId) return lc.chapterFolderId === chapter.id;
+      const subjOk =
+        lc.subjectFolderId === folder.id || (!lc.subjectFolderId && matchesSubject(lc.subjectName, folder));
+      return subjOk && matchesChapter(lc.chapterTitle || '', chapter);
+    });
+
+    return { chMaterials, chQuizzes, chLectures };
   };
 
-  const handleAddSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newTitle.trim() || !newContent.trim() || !onAddMaterial) return;
+  // Filtered subject folders for Level 1
+  const visibleSubjectFolders = useMemo(() => {
+    const q = normalizeKey(debouncedSearch);
+    return mergedSubjectFolders.filter((f) => {
+      if (!isClassVisible(f.classLevels, effectiveClassFilter, !isTeacher)) return false;
+      if (!q) return true;
+      return (
+        normalizeKey(f.name).includes(q) ||
+        normalizeKey(f.description).includes(q) ||
+        chapterFolders.some(
+          (c) => c.subjectFolderId === f.id && normalizeKey(c.name).includes(q)
+        )
+      );
+    });
+  }, [mergedSubjectFolders, effectiveClassFilter, isTeacher, debouncedSearch, chapterFolders]);
+
+  // Filtered chapter folders for Level 2
+  const visibleChapterFolders = useMemo(() => {
+    const q = normalizeKey(debouncedSearch);
+    if (!q) return mergedChapterFolders;
+    return mergedChapterFolders.filter(
+      (c) => normalizeKey(c.name).includes(q) || normalizeKey(c.description).includes(q)
+    );
+  }, [mergedChapterFolders, debouncedSearch]);
+
+  // Chapter workspace derived lists for Level 3
+  const chapterData = useMemo(() => {
+    if (!selectedSubjectFolder || !selectedChapterFolder) {
+      return {
+        lectureEntries: [] as StudyMaterial[],
+        lectureClasses: [] as LiveClass[],
+        noteItems: [] as StudyMaterial[],
+        dppItems: [] as StudyMaterial[],
+        dppQuizzes: [] as Quiz[],
+        dppSolutionItems: [] as StudyMaterial[],
+        testQuizzes: [] as Quiz[],
+        testMaterials: [] as StudyMaterial[],
+      };
+    }
+    const { chMaterials, chQuizzes, chLectures } = getChapterItems(
+      selectedSubjectFolder,
+      selectedChapterFolder
+    );
+    return {
+      lectureEntries: chMaterials.filter((m) => m.category === 'lecture'),
+      lectureClasses: chLectures.sort(
+        (a, b) => new Date(b.scheduledStartAt || b.createdAt).getTime() - new Date(a.scheduledStartAt || a.createdAt).getTime()
+      ),
+      noteItems: chMaterials.filter((m) => !m.category || m.category === 'note'),
+      dppItems: chMaterials.filter((m) => m.category === 'dpp'),
+      dppQuizzes: chQuizzes.filter((q) => q.category === 'dpp'),
+      dppSolutionItems: chMaterials.filter((m) => m.category === 'dpp_solution'),
+      testQuizzes: chQuizzes.filter((q) => q.category !== 'dpp'),
+      testMaterials: chMaterials.filter((m) => m.category === 'test'),
+    };
+  }, [selectedSubjectFolder, selectedChapterFolder, materials, quizzes, liveClasses]);
+
+  // ================= Modals State =================
+  // Subject Folder Modal
+  const [subjectModalOpen, setSubjectModalOpen] = useState(false);
+  const [editingSubjectFolder, setEditingSubjectFolder] = useState<SubjectFolder | null>(null);
+  const [subjName, setSubjName] = useState('');
+  const [subjDesc, setSubjDesc] = useState('');
+  const [subjClasses, setSubjClasses] = useState<string[]>(['Class 11']);
+  const [subjImageUrl, setSubjImageUrl] = useState('');
+  const [subjUploadingImg, setSubjUploadingImg] = useState(false);
+  const [subjSaving, setSubjSaving] = useState(false);
+  const [subjError, setSubjError] = useState<string | null>(null);
+
+  // Chapter Folder Modal
+  const [chapterModalOpen, setChapterModalOpen] = useState(false);
+  const [editingChapterFolder, setEditingChapterFolder] = useState<ChapterFolder | null>(null);
+  const [chapName, setChapName] = useState('');
+  const [chapDesc, setChapDesc] = useState('');
+  const [chapImageUrl, setChapImageUrl] = useState('');
+  const [chapUploadingImg, setChapUploadingImg] = useState(false);
+  const [chapSaving, setChapSaving] = useState(false);
+  const [chapError, setChapError] = useState<string | null>(null);
+
+  // PDF / Resource Upload Modal (PDF-only for notes, dpp, dpp_solution; video link or PDF for lecture)
+  const [uploadModalCategory, setUploadModalCategory] = useState<MaterialCategory | null>(null);
+  const [editingMaterial, setEditingMaterial] = useState<StudyMaterial | null>(null);
+  const [resTitle, setResTitle] = useState('');
+  const [resTopic, setResTopic] = useState('');
+  const [resVideoUrl, setResVideoUrl] = useState('');
+  const [resPdfUrl, setResPdfUrl] = useState('');
+  const [resPdfName, setResPdfName] = useState('');
+  const [resPdfSize, setResPdfSize] = useState<number>(0);
+  const [resUploadingPdf, setResUploadingPdf] = useState(false);
+  const [resPdfProgress, setResPdfProgress] = useState<number>(0);
+  const [resSaving, setResSaving] = useState(false);
+  const [resError, setResError] = useState<string | null>(null);
+
+  // Custom Test Modal (reused for both Tests and DPP Quizzes!)
+  const [customTestCategory, setCustomTestCategory] = useState<'test' | 'dpp' | null>(null);
+
+  // Inline Delete Confirmations (no window.confirm!)
+  const [confirmDelete, setConfirmDelete] = useState<{
+    kind: 'subject' | 'chapter' | 'material' | 'quiz';
+    id: string;
+    label: string;
+  } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
+  // Toast feedback
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const showToast = (text: string, type: 'success' | 'error' = 'success') => {
+    setFeedback({ type, text });
+    window.setTimeout(() => setFeedback((prev) => (prev?.text === text ? null : prev)), 3200);
+  };
+
+  // ================= Upload Helpers =================
+  const uploadCoverImage = async (
+    file: File,
+    setUrl: (url: string) => void,
+    setBusy: (b: boolean) => void,
+    setErr: (e: string | null) => void
+  ) => {
+    if (!file.type.startsWith('image/')) {
+      setErr('Please choose an image file (JPG, PNG, or WebP).');
+      return;
+    }
+    setErr(null);
+    setBusy(true);
     try {
-      setIsSubmitting(true);
-      await onAddMaterial({
-        title: newTitle.trim(),
-        subject: lockedSubjectName || newSubject,
-        chapter: newChapter,
-        topic: newTopic.trim() || 'Core Principles',
-        type: newType,
-        content: newContent.trim(),
-        summary: newContent.trim().slice(0, 100) + '...',
+      const optimized = await convertImageFileToWebP(file, { quality: 0.82, maxDimension: 1200 });
+      const res = await fetch('/api/upload/media', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dataUrl: optimized.dataUrl,
+          fileName: file.name.replace(/\.[^.]+$/, '.webp'),
+          mimeType: 'image/webp',
+          folder: 'images',
+          convertWebP: false,
+        }),
       });
-      setShowAddModal(false);
-      setNewTitle('');
-      setNewContent('');
-      setNewTopic('');
-    } catch (err) {
-      console.error('Error adding material:', err);
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.url) {
+        setUrl(data.url);
+      } else {
+        // Fallback to optimized WebP data URL so cover still works smoothly
+        setUrl(optimized.dataUrl);
+      }
+    } catch (err: any) {
+      setErr(err?.message || 'Could not process cover photo.');
     } finally {
-      setIsSubmitting(false);
+      setBusy(false);
     }
   };
 
-  return (
-    <div className="space-y-5 pb-28 animate-slide-up">
-      {/* 1. Header & Teacher Upload Action */}
-      <section className="glass-panel rounded-3xl p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <p className="text-xs font-bold uppercase tracking-widest text-blue-600 dark:text-sky-400">
-            {lockedSubjectName ? `${lockedSubjectName} Library` : 'Study Library'}
-          </p>
-          <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white">
-            Study Notes & 3D Models
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-            Chapter summaries, formula sheets, and interactive visualizers.
-          </p>
+  const handleUploadPdfFile = async (file: File) => {
+    const MAX_PDF_BYTES = 100 * 1024 * 1024;
+    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+      setResError('Only PDF files (.pdf) are allowed here.');
+      return;
+    }
+    if (file.size > MAX_PDF_BYTES) {
+      setResError('PDF file must be 100 MB or smaller.');
+      return;
+    }
+    setResError(null);
+    setResPdfProgress(0);
+    setResUploadingPdf(true);
+    try {
+      const token =
+        sessionToken ||
+        (() => {
+          try {
+            return localStorage.getItem('edunova_session_token') || '';
+          } catch {
+            return '';
+          }
+        })();
+
+      const data = await new Promise<{ url?: string; error?: string }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        const url = `/api/upload/media-binary?folder=materials&fileName=${encodeURIComponent(file.name)}`;
+        xhr.open('POST', url, true);
+        xhr.setRequestHeader('Content-Type', 'application/pdf');
+        if (token) {
+          xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        }
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable && evt.total > 0) {
+            setResPdfProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
+          }
+        };
+        xhr.onload = () => {
+          try {
+            const parsed = JSON.parse(xhr.responseText || '{}');
+            if (xhr.status >= 200 && xhr.status < 300 && parsed?.url) {
+              setResPdfProgress(100);
+              resolve(parsed);
+            } else {
+              reject(new Error(parsed?.error || 'PDF upload failed. Please try again.'));
+            }
+          } catch {
+            reject(new Error(`PDF upload failed (status ${xhr.status}).`));
+          }
+        };
+        xhr.onerror = () => reject(new Error('Network error while uploading PDF. Please check your connection.'));
+        xhr.send(file);
+      });
+
+      if (!data?.url) {
+        throw new Error(data?.error || 'PDF upload failed. Please try again.');
+      }
+      setResPdfUrl(data.url);
+      setResPdfName(file.name);
+      setResPdfSize(file.size);
+      if (!resTitle.trim()) {
+        setResTitle(file.name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' '));
+      }
+    } catch (err: any) {
+      setResError(err?.message || 'Could not upload PDF file.');
+    } finally {
+      setResUploadingPdf(false);
+    }
+  };
+
+  // ================= Modal Openers & Savers =================
+  const openNewSubjectModal = () => {
+    setEditingSubjectFolder(null);
+    setSubjName('');
+    setSubjDesc('');
+    setSubjClasses(classFilter === 'ALL' ? ['Class 11', 'Class 12'] : [classFilter]);
+    setSubjImageUrl('');
+    setSubjError(null);
+    setSubjectModalOpen(true);
+  };
+
+  const openEditSubjectModal = (folder: SubjectFolder) => {
+    setEditingSubjectFolder(folder);
+    setSubjName(folder.name);
+    setSubjDesc(folder.description || '');
+    setSubjClasses(folder.classLevels?.length ? folder.classLevels : ['All Classes']);
+    setSubjImageUrl(folder.imageUrl || '');
+    setSubjError(null);
+    setSubjectModalOpen(true);
+  };
+
+  const handleSaveSubjectFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!subjName.trim()) {
+      setSubjError('Please enter a subject name.');
+      return;
+    }
+    if (subjClasses.length === 0) {
+      setSubjError('Select at least one target class.');
+      return;
+    }
+    setSubjError(null);
+    setSubjSaving(true);
+    try {
+      const payload = {
+        name: subjName.trim(),
+        classLevels: subjClasses,
+        description: subjDesc.trim() || undefined,
+        imageUrl: subjImageUrl.trim() || undefined,
+      };
+      if (editingSubjectFolder && !editingSubjectFolder.id.startsWith('virtual-subj-') && onUpdateSubjectFolder) {
+        await onUpdateSubjectFolder(editingSubjectFolder.id, payload);
+        showToast('Subject folder updated.');
+      } else if (onAddSubjectFolder) {
+        await onAddSubjectFolder({
+          ...payload,
+          order: subjectFolders.length + 1,
+          createdBy: userProfile?.displayName || 'Faculty',
+        });
+        showToast('Subject folder created.');
+      }
+      setSubjectModalOpen(false);
+    } catch (err: any) {
+      setSubjError(err?.message || 'Could not save subject folder.');
+    } finally {
+      setSubjSaving(false);
+    }
+  };
+
+  const toggleClassChoice = (cls: string) => {
+    if (cls === 'All Classes') {
+      setSubjClasses(['All Classes']);
+      return;
+    }
+    setSubjClasses((prev) => {
+      const withoutAll = prev.filter((c) => c !== 'All Classes');
+      return withoutAll.includes(cls)
+        ? withoutAll.filter((c) => c !== cls)
+        : [...withoutAll, cls];
+    });
+  };
+
+  const openNewChapterModal = () => {
+    setEditingChapterFolder(null);
+    setChapName('');
+    setChapDesc('');
+    setChapImageUrl('');
+    setChapError(null);
+    setChapterModalOpen(true);
+  };
+
+  const openEditChapterModal = (chapter: ChapterFolder) => {
+    setEditingChapterFolder(chapter);
+    setChapName(chapter.name);
+    setChapDesc(chapter.description || '');
+    setChapImageUrl(chapter.imageUrl || '');
+    setChapError(null);
+    setChapterModalOpen(true);
+  };
+
+  const handleSaveChapterFolder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedSubjectFolder) return;
+    if (!chapName.trim()) {
+      setChapError('Please enter a chapter name.');
+      return;
+    }
+    setChapError(null);
+    setChapSaving(true);
+    try {
+      let targetSubjectFolderId = selectedSubjectFolder.id;
+      // Materialize virtual subject folder if teacher adds a chapter inside it
+      if (targetSubjectFolderId.startsWith('virtual-subj-') && onAddSubjectFolder) {
+        const created = await onAddSubjectFolder({
+          name: selectedSubjectFolder.name,
+          classLevels: selectedSubjectFolder.classLevels || ['All Classes'],
+          description: selectedSubjectFolder.description,
+          createdBy: userProfile?.displayName || 'Faculty',
+        });
+        if (created?.id) {
+          targetSubjectFolderId = created.id;
+          setSelectedSubjectFolderId(created.id);
+        }
+      }
+      const payload = {
+        subjectFolderId: targetSubjectFolderId,
+        subjectName: selectedSubjectFolder.name,
+        name: chapName.trim(),
+        description: chapDesc.trim() || undefined,
+        imageUrl: chapImageUrl.trim() || undefined,
+      };
+      if (editingChapterFolder && !editingChapterFolder.id.startsWith('virtual-chap-') && onUpdateChapterFolder) {
+        await onUpdateChapterFolder(editingChapterFolder.id, payload);
+        showToast('Chapter folder updated.');
+      } else if (onAddChapterFolder) {
+        await onAddChapterFolder({
+          ...payload,
+          order: mergedChapterFolders.length + 1,
+          createdBy: userProfile?.displayName || 'Faculty',
+        });
+        showToast('Chapter folder created.');
+      }
+      setChapterModalOpen(false);
+    } catch (err: any) {
+      setChapError(err?.message || 'Could not save chapter folder.');
+    } finally {
+      setChapSaving(false);
+    }
+  };
+
+  const openUploadModal = (category: MaterialCategory) => {
+    setEditingMaterial(null);
+    setUploadModalCategory(category);
+    setResTitle('');
+    setResTopic('');
+    setResVideoUrl('');
+    setResPdfUrl('');
+    setResPdfName('');
+    setResPdfSize(0);
+    setResError(null);
+  };
+
+  const openEditMaterialModal = (mat: StudyMaterial) => {
+    setEditingMaterial(mat);
+    setUploadModalCategory(mat.category || 'note');
+    setResTitle(mat.title);
+    setResTopic(mat.topic || '');
+    setResVideoUrl(mat.videoUrl || '');
+    setResPdfUrl(mat.fileUrl || '');
+    setResPdfName(mat.fileName || '');
+    setResPdfSize(mat.fileSizeBytes || 0);
+    setResError(null);
+  };
+
+  const handleSaveResource = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!uploadModalCategory) return;
+    if (!editingMaterial && (!selectedSubjectFolder || !selectedChapterFolder)) return;
+    if (!resTitle.trim()) {
+      setResError('Please enter a title.');
+      return;
+    }
+
+    const isLecture = uploadModalCategory === 'lecture';
+    const isSolution = uploadModalCategory === 'dpp_solution';
+    if (!isLecture && !isSolution && !resPdfUrl) {
+      setResError('Please upload a PDF file.');
+      return;
+    }
+    if ((isLecture || isSolution) && !resPdfUrl && !resVideoUrl.trim()) {
+      setResError(
+        isLecture
+          ? 'Please add a lecture video link or upload a PDF slide deck.'
+          : 'Please upload a solution PDF or paste a video solution link.'
+      );
+      return;
+    }
+
+    setResError(null);
+    setResSaving(true);
+    try {
+      const targetSubjectName = selectedSubjectFolder?.name || editingMaterial?.subject || 'General';
+      const targetChapterName = selectedChapterFolder?.name || editingMaterial?.chapter || 'General';
+      const payload: Omit<StudyMaterial, 'id' | 'createdAt'> = {
+        title: resTitle.trim(),
+        subject: targetSubjectName,
+        chapter: targetChapterName,
+        topic: resTopic.trim() || targetChapterName,
+        subjectFolderId: selectedSubjectFolder?.id || editingMaterial?.subjectFolderId,
+        chapterFolderId: selectedChapterFolder?.id || editingMaterial?.chapterFolderId,
+        category: uploadModalCategory,
+        classLevels: selectedSubjectFolder?.classLevels || editingMaterial?.classLevels || ['All Classes'],
+        type: resPdfUrl ? 'pdf' : 'note',
+        content: resVideoUrl.trim() ? `Video link: ${resVideoUrl.trim()}` : '',
+        fileUrl: resPdfUrl || undefined,
+        fileName: resPdfName || undefined,
+        fileSizeBytes: resPdfSize || undefined,
+        videoUrl: resVideoUrl.trim() || undefined,
+      };
+      if (editingMaterial && onUpdateMaterial) {
+        await onUpdateMaterial(editingMaterial.id, payload);
+        showToast('Updated successfully.');
+      } else if (onAddMaterial) {
+        await onAddMaterial(payload);
+        // Switch immediately to the matching tab so the uploaded PDF/resource is visible right away
+        if (uploadModalCategory === 'note') setActiveChapterTab('notes');
+        else if (uploadModalCategory === 'dpp') setActiveChapterTab('dpp');
+        else if (uploadModalCategory === 'dpp_solution') setActiveChapterTab('dpp_solution');
+        else if (uploadModalCategory === 'lecture') setActiveChapterTab('lectures');
+        else if (uploadModalCategory === 'test') setActiveChapterTab('tests');
+        showToast(
+          uploadModalCategory === 'note'
+            ? 'PDF notes uploaded.'
+            : uploadModalCategory === 'dpp'
+            ? 'DPP PDF uploaded.'
+            : uploadModalCategory === 'dpp_solution'
+            ? 'DPP solution uploaded.'
+            : 'Lecture added.'
+        );
+      }
+      setUploadModalCategory(null);
+      setEditingMaterial(null);
+    } catch (err: any) {
+      setResError(err?.message || 'Could not save resource.');
+    } finally {
+      setResSaving(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmDelete) return;
+    setDeleting(true);
+    try {
+      if (confirmDelete.kind === 'subject' && onDeleteSubjectFolder) {
+        await onDeleteSubjectFolder(confirmDelete.id);
+        if (selectedSubjectFolderId === confirmDelete.id) {
+          setSelectedSubjectFolderId(null);
+          setSelectedChapterFolderId(null);
+        }
+        showToast('Subject folder deleted.');
+      } else if (confirmDelete.kind === 'chapter' && onDeleteChapterFolder) {
+        await onDeleteChapterFolder(confirmDelete.id);
+        if (selectedChapterFolderId === confirmDelete.id) {
+          setSelectedChapterFolderId(null);
+        }
+        showToast('Chapter folder deleted.');
+      } else if (confirmDelete.kind === 'material' && onDeleteMaterial) {
+        await onDeleteMaterial(confirmDelete.id);
+        showToast('Item deleted.');
+      } else if (confirmDelete.kind === 'quiz' && onDeleteQuiz) {
+        await onDeleteQuiz(confirmDelete.id);
+        showToast('Test deleted.');
+      }
+      setConfirmDelete(null);
+    } catch (err: any) {
+      showToast(err?.message || 'Delete failed.', 'error');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleTestComplete = async (result: TestCompletionResult) => {
+    if (!runningQuiz) return;
+    if (onSaveAttempt) {
+      await onSaveAttempt({
+        quizId: runningQuiz.id,
+        quizTitle: runningQuiz.title,
+        userId: userProfile?.id || 'anonymous',
+        score: result.score,
+        total: result.total,
+        answers: result.answers,
+      });
+    }
+    if (onRecordMistake) {
+      for (const wrong of result.mistakes) {
+        await onRecordMistake({
+          quizId: runningQuiz.id,
+          subject: runningQuiz.subject,
+          chapter: runningQuiz.chapter,
+          topic: runningQuiz.chapter,
+          question: wrong.question,
+          studentAnswer: wrong.selectedAnswer,
+          correctAnswer: wrong.correctAnswer,
+          explanation: wrong.explanation,
+        });
+      }
+    }
+  };
+
+  // ================= Full-Screen Overlays =================
+  if (viewingPdf && viewingPdf.fileUrl) {
+    return (
+      <PdfViewerPage
+        url={viewingPdf.fileUrl}
+        title={viewingPdf.title}
+        subtitle={`${viewingPdf.subject} · ${viewingPdf.chapter}`}
+        fileName={viewingPdf.fileName}
+        onClose={() => setViewingPdf(null)}
+      />
+    );
+  }
+
+  if (runningQuiz) {
+    return (
+      <TestRunnerPage
+        quiz={runningQuiz}
+        onClose={() => setRunningQuiz(null)}
+        onComplete={handleTestComplete}
+      />
+    );
+  }
+
+  if (viewingLegacyMaterial) {
+    return (
+      <div className="fixed inset-0 z-[92] bg-slate-50 dark:bg-slate-950 flex flex-col">
+        <header className="h-14 sm:h-16 px-4 sm:px-6 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setViewingLegacyMaterial(null)}
+              className="h-9 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-900 dark:text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Back</span>
+            </button>
+            <div className="min-w-0">
+              <h1 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
+                {viewingLegacyMaterial.title}
+              </h1>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                {viewingLegacyMaterial.subject} · {viewingLegacyMaterial.chapter}
+              </p>
+            </div>
+          </div>
+          {onToggleBookmark && (
+            <button
+              type="button"
+              onClick={() => onToggleBookmark(viewingLegacyMaterial)}
+              className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              {isBookmarked?.(viewingLegacyMaterial.id) ? (
+                <BookmarkCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              ) : (
+                <Bookmark className="w-4 h-4" />
+              )}
+              <span className="hidden sm:inline">Save</span>
+            </button>
+          )}
+        </header>
+        <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6">
+          <div className="max-w-3xl mx-auto space-y-5">
+            {viewingLegacyMaterial.type === '3d-model' ? (
+              <CellViewer3D />
+            ) : (
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm">
+                <div className="prose prose-slate dark:prose-invert max-w-none whitespace-pre-wrap text-sm sm:text-[15px] leading-relaxed">
+                  {humanizeAIText(viewingLegacyMaterial.content || viewingLegacyMaterial.summary || 'No content available.')}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Helper to render a PDF/Link material row inside Chapter Workspace
+  const renderMaterialCard = (mat: StudyMaterial) => {
+    const isPdf = Boolean(mat.fileUrl) || mat.type === 'pdf';
+    const hasVideo = Boolean(mat.videoUrl);
+    const saved = isBookmarked?.(mat.id);
+    return (
+      <div
+        key={mat.id}
+        className="group bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:border-blue-300 dark:hover:border-blue-700/70 transition-colors"
+      >
+        <div className="flex items-start gap-3.5 min-w-0">
+          <div
+            className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${
+              hasVideo && !isPdf
+                ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400'
+                : 'bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400'
+            }`}
+          >
+            {hasVideo && !isPdf ? (
+              <Play className="w-5 h-5" />
+            ) : (
+              <FileText className="w-5 h-5" />
+            )}
+          </div>
+          <div className="min-w-0">
+            <h3 className="text-sm sm:text-[15px] font-bold text-slate-900 dark:text-white truncate">
+              {mat.title}
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
+              <span>{mat.topic || mat.chapter}</span>
+              {mat.fileSizeBytes ? (
+                <>
+                  <span>·</span>
+                  <span className="tabular-nums">{formatBytes(mat.fileSizeBytes)}</span>
+                </>
+              ) : null}
+              <span>·</span>
+              <span>{isPdf ? 'PDF' : hasVideo ? 'Video' : 'Note'}</span>
+            </p>
+          </div>
         </div>
 
-        {isTeacher && (
-          <Button
-            variant="primary"
-            size="sm"
-            icon={<Plus className="w-4 h-4" />}
-            onClick={() => setShowAddModal(true)}
-          >
-            Upload Notes
-          </Button>
-        )}
-      </section>
-
-      {/* 2. Subject Bar Selection */}
-      <div className="flex items-center gap-5 border-b border-slate-200 dark:border-slate-800 overflow-x-auto scrollbar-none px-1">
-        {(lockedSubjectId
-          ? SUBJECTS.filter((sub) => sub.id === lockedSubjectId)
-          : SUBJECTS
-        ).map((sub) => {
-          const isActive = sub.id === effectiveSubjectId;
-          return (
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          {isPdf && mat.fileUrl && (
             <button
-              key={sub.id}
-              onClick={() => handleSubjectChange(sub.id)}
-              className={`pb-2.5 pt-1 text-xs font-bold whitespace-nowrap border-b-2 transition cursor-pointer ${
-                isActive
-                  ? 'border-blue-600 dark:border-sky-400 text-blue-700 dark:text-sky-300'
-                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
+              type="button"
+              onClick={() => setViewingPdf(mat)}
+              className="h-9 px-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
             >
-              {sub.name}
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>Open PDF</span>
             </button>
-          );
-        })}
+          )}
+          {!isPdf && !hasVideo && (
+            <button
+              type="button"
+              onClick={() => setViewingLegacyMaterial(mat)}
+              className="h-9 px-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>Open</span>
+            </button>
+          )}
+          {hasVideo && mat.videoUrl && (
+            <a
+              href={mat.videoUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Watch</span>
+            </a>
+          )}
+          {isPdf && mat.fileUrl && (
+            <a
+              href={mat.fileUrl}
+              download={mat.fileName || `${mat.title}.pdf`}
+              className="h-9 w-9 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center shrink-0"
+              title="Download PDF"
+            >
+              <Download className="w-4 h-4" />
+            </a>
+          )}
+          {onToggleBookmark && (
+            <button
+              type="button"
+              onClick={() => onToggleBookmark(mat)}
+              className="h-9 w-9 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center cursor-pointer shrink-0"
+              title={saved ? 'Saved' : 'Save'}
+            >
+              {saved ? (
+                <BookmarkCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              ) : (
+                <Bookmark className="w-4 h-4" />
+              )}
+            </button>
+          )}
+          {isTeacher && onUpdateMaterial && (
+            <button
+              type="button"
+              onClick={() => openEditMaterialModal(mat)}
+              className="h-9 w-9 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center cursor-pointer shrink-0"
+              title="Edit"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {isTeacher && onDeleteMaterial && (
+            <button
+              type="button"
+              onClick={() =>
+                setConfirmDelete({ kind: 'material', id: mat.id, label: mat.title })
+              }
+              className="h-9 w-9 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center justify-center cursor-pointer shrink-0"
+              title="Delete"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       </div>
+    );
+  };
 
-      {/* 3. Search and 2-Column Split */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-        {/* Left: Materials Directory for Subject */}
-        <div className="space-y-3">
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              placeholder={`Search ${currentSubject.name} notes...`}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full h-10 bg-white/90 dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-700/80 rounded-2xl pl-10 pr-3.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 shadow-xs"
-            />
+  // Helper to render a Quiz / Test card
+  const renderQuizCard = (quiz: Quiz) => (
+    <div
+      key={quiz.id}
+      className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:border-indigo-300 dark:hover:border-indigo-700/70 transition-colors"
+    >
+      <div className="flex items-start gap-3.5 min-w-0">
+        <div className="w-11 h-11 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+          <ClipboardList className="w-5 h-5" />
+        </div>
+        <div className="min-w-0">
+          <h3 className="text-sm sm:text-[15px] font-bold text-slate-900 dark:text-white truncate">
+            {quiz.title}
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
+            <span className="tabular-nums">{quiz.questions?.length || 0} questions</span>
+            <span>·</span>
+            <span className="inline-flex items-center gap-1 tabular-nums">
+              <Clock className="w-3 h-3" />
+              {quiz.durationMinutes || 15} min
+            </span>
+            <span>·</span>
+            <span>{quiz.source === 'teacher' ? 'Faculty' : 'Practice'}</span>
+          </p>
+        </div>
+      </div>
+      <div className="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={() => setRunningQuiz(quiz)}
+          className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+        >
+          <Play className="w-3.5 h-3.5" />
+          <span>Start</span>
+        </button>
+        {isTeacher && onDeleteQuiz && (
+          <button
+            type="button"
+            onClick={() => setConfirmDelete({ kind: 'quiz', id: quiz.id, label: quiz.title })}
+            className="h-9 w-9 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center justify-center cursor-pointer shrink-0"
+            title="Delete Test"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  // ================= Level 3: Full-Screen Chapter Workspace =================
+  if (selectedSubjectFolder && selectedChapterFolder) {
+    const tabCount = (id: ChapterTab): number => {
+      switch (id) {
+        case 'lectures':
+          return chapterData.lectureClasses.length + chapterData.lectureEntries.length;
+        case 'notes':
+          return chapterData.noteItems.length;
+        case 'dpp':
+          return chapterData.dppItems.length + chapterData.dppQuizzes.length;
+        case 'dpp_solution':
+          return chapterData.dppSolutionItems.length;
+        case 'tests':
+          return chapterData.testQuizzes.length + chapterData.testMaterials.length;
+      }
+    };
+
+    return (
+      <div className="min-h-dvh w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
+        {/* Sticky Top Full-Screen Header */}
+        <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
+          <div className="max-w-6xl mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setSelectedChapterFolderId(null)}
+                className="h-9 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-900 dark:text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span>Back</span>
+              </button>
+              <div className="min-w-0">
+                <h1 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+                  {selectedChapterFolder.name}
+                </h1>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {selectedSubjectFolder.name} · {formatClassSummary(selectedSubjectFolder.classLevels)}
+                </p>
+              </div>
+            </div>
+
+            {isTeacher && (
+              <div className="flex items-center gap-2 shrink-0">
+                {activeChapterTab === 'lectures' && onAddMaterial && (
+                  <button
+                    type="button"
+                    onClick={() => openUploadModal('lecture')}
+                    className="h-9 px-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span className="hidden sm:inline">Add Lecture</span>
+                    <span className="sm:hidden">Add</span>
+                  </button>
+                )}
+                {activeChapterTab === 'notes' && onAddMaterial && (
+                  <button
+                    type="button"
+                    onClick={() => openUploadModal('note')}
+                    className="h-9 px-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Upload className="w-4 h-4" />
+                    <span className="hidden sm:inline">Upload PDF</span>
+                    <span className="sm:hidden">PDF</span>
+                  </button>
+                )}
+                {activeChapterTab === 'dpp' && (
+                  <>
+                    {onAddMaterial && (
+                      <button
+                        type="button"
+                        onClick={() => openUploadModal('dpp')}
+                        className="h-9 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Upload DPP PDF</span>
+                        <span className="sm:hidden">PDF</span>
+                      </button>
+                    )}
+                    {onSaveQuiz && (
+                      <button
+                        type="button"
+                        onClick={() => setCustomTestCategory('dpp')}
+                        className="h-9 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Add Quiz</span>
+                        <span className="sm:hidden">Quiz</span>
+                      </button>
+                    )}
+                  </>
+                )}
+                {activeChapterTab === 'dpp_solution' && onAddMaterial && (
+                  <button
+                    type="button"
+                    onClick={() => openUploadModal('dpp_solution')}
+                    className="h-9 px-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Upload className="w-4 h-4" />
+                    <span className="hidden sm:inline">Add Solution</span>
+                    <span className="sm:hidden">Add</span>
+                  </button>
+                )}
+                {activeChapterTab === 'tests' && onSaveQuiz && (
+                  <button
+                    type="button"
+                    onClick={() => setCustomTestCategory('test')}
+                    className="h-9 px-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span className="hidden sm:inline">Upload Test</span>
+                    <span className="sm:hidden">Test</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="space-y-2.5 max-h-[580px] overflow-y-auto pr-1">
-            {filteredMaterials.length === 0 ? (
-              <EmptyState
-                icon={<BookOpen className="w-8 h-8 text-slate-400" />}
-                title="No materials found"
-                description={`No resources published for ${currentSubject.name} matching your search.`}
-              />
-            ) : (
-              filteredMaterials.map((mat) => {
-                const isSelected = selectedMaterial?.id === mat.id;
+          {/* Horizontal Side-by-Side Category Tabs */}
+          <div className="max-w-6xl mx-auto px-3 sm:px-6 overflow-x-auto no-scrollbar border-t border-slate-100 dark:border-slate-800/80">
+            <nav className="flex items-center gap-1 min-w-max py-2" aria-label="Chapter sections">
+              {CHAPTER_TABS.map((tab) => {
+                const active = activeChapterTab === tab.id;
+                const count = tabCount(tab.id);
                 return (
-                  <Card
-                    key={mat.id}
-                    onClick={() => setSelectedMaterial(mat)}
-                    className={`p-4 cursor-pointer transition ${
-                      isSelected
-                        ? 'bg-gradient-to-br from-sky-50 via-blue-50/80 to-indigo-50/80 dark:from-blue-950/60 dark:to-indigo-950/50 border-blue-400 dark:border-sky-500/60 shadow-sm'
-                        : 'bg-white dark:bg-slate-900 border-slate-200/90 dark:border-slate-800 hover:bg-blue-50/40 dark:hover:bg-slate-800/70 hover:border-blue-200 dark:hover:border-slate-700'
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveChapterTab(tab.id)}
+                    className={`h-9 px-3.5 sm:px-4 rounded-xl text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-2 ${
+                      active
+                        ? 'bg-blue-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <div className="flex items-center justify-between mb-1.5">
-                      <Badge variant="indigo">
-                        {mat.type}
-                      </Badge>
-                      <div className="flex items-center gap-1">
-                        {onUpdateMaterial && isTeacher && (
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setEditingMaterial(mat);
-                            }}
-                            className="p-1 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 transition cursor-pointer"
-                            title="Edit / Correct Material"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        {onDeleteMaterial && isTeacher && (
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setConfirmDeleteId(mat.id);
-                            }}
-                            className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition cursor-pointer"
-                            title="Delete Material"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        {onToggleBookmark && isBookmarked && (
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onToggleBookmark(mat);
-                            }}
-                            className={`p-1 rounded-full cursor-pointer transition ${
-                              isBookmarked(mat.id) ? 'text-amber-500' : 'text-slate-300 hover:text-slate-500'
-                            }`}
-                          >
-                            <Bookmark className={`w-3.5 h-3.5 ${isBookmarked(mat.id) ? 'fill-current' : ''}`} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    <CardTitle className="text-slate-900 dark:text-white leading-snug">{mat.title}</CardTitle>
-                    <Caption className="text-slate-500 dark:text-slate-400 mt-1 block">
-                      {mat.chapter} · {mat.topic}
-                    </Caption>
-
-                    {confirmDeleteId === mat.id && (
-                      <div
-                        onClick={(e) => e.stopPropagation()}
-                        className="mt-2 p-2 bg-rose-50 border border-rose-200 rounded-xl text-xs space-y-1.5 animate-in fade-in"
+                    <span>{tab.label}</span>
+                    {count > 0 && (
+                      <span
+                        className={`text-[11px] tabular-nums ${
+                          active ? 'text-blue-100' : 'text-slate-400 dark:text-slate-500'
+                        }`}
                       >
-                        <p className="font-bold text-rose-900 text-[11px]">Delete this material?</p>
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="px-2 py-0.5 rounded bg-white border border-rose-200 text-slate-700 text-[10px]"
-                          >
-                            Cancel
-                          </button>
-                          <button
-                            onClick={async () => {
-                              if (onDeleteMaterial) await onDeleteMaterial(mat.id);
-                              setConfirmDeleteId(null);
-                              if (selectedMaterial?.id === mat.id) {
-                                setSelectedMaterial(materials.find((m) => m.id !== mat.id) || null);
-                              }
-                            }}
-                            className="px-2.5 py-0.5 rounded bg-rose-600 text-white font-bold text-[10px]"
-                          >
-                            Delete
-                          </button>
+                        {count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+        </header>
+
+        {/* Chapter Workspace Content */}
+        <main className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 py-5 sm:py-7 pb-16 space-y-4">
+          {feedback && (
+            <div
+              className={`rounded-xl px-4 py-3 text-xs sm:text-sm font-semibold flex items-center gap-2 ${
+                feedback.type === 'error'
+                  ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-900'
+                  : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900'
+              }`}
+            >
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{feedback.text}</span>
+            </div>
+          )}
+
+          {/* LECTURES TAB */}
+          {activeChapterTab === 'lectures' && (
+            <div className="space-y-3">
+              {chapterData.lectureClasses.length === 0 && chapterData.lectureEntries.length === 0 ? (
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center">
+                  <Video className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">No lectures yet</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-sm mx-auto">
+                    Recorded live classes scheduled for this chapter appear here automatically.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {chapterData.lectureClasses.map((lc) => (
+                    <div
+                      key={lc.id}
+                      className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:border-blue-300 dark:hover:border-blue-700/70 transition-colors"
+                    >
+                      <div className="flex items-start gap-3.5 min-w-0">
+                        <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                          <Video className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className="text-sm sm:text-[15px] font-bold text-slate-900 dark:text-white truncate">
+                            {lc.title}
+                          </h3>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                            <span>{lc.teacherName}</span>
+                            <span>·</span>
+                            <span className="tabular-nums">{lc.scheduledDate}</span>
+                            <span>·</span>
+                            <span>{lc.recordingUrl ? 'Recording ready' : lc.status}</span>
+                          </p>
                         </div>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedHubClass(lc)}
+                        className="h-9 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        <span>Open Lecture</span>
+                      </button>
+                    </div>
+                  ))}
+                  {chapterData.lectureEntries.map(renderMaterialCard)}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* NOTES TAB (PDF-ONLY UPLOAD) */}
+          {activeChapterTab === 'notes' && (
+            <div className="space-y-3">
+              {chapterData.noteItems.length === 0 ? (
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center">
+                  <FileText className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">No PDF notes yet</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-sm mx-auto">
+                    {isTeacher
+                      ? 'Upload clean PDF notes for this chapter. Students open them in full-screen reading mode.'
+                      : 'Notes uploaded by your teacher will appear here.'}
+                  </p>
+                </div>
+              ) : (
+                chapterData.noteItems.map(renderMaterialCard)
+              )}
+            </div>
+          )}
+
+          {/* DPP / QUIZ TAB */}
+          {activeChapterTab === 'dpp' && (
+            <div className="space-y-4">
+              {chapterData.dppItems.length === 0 && chapterData.dppQuizzes.length === 0 ? (
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center">
+                  <ClipboardList className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">No DPPs or quizzes yet</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-sm mx-auto">
+                    Daily practice PDF sheets and chapter quizzes appear here.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {chapterData.dppItems.length > 0 && (
+                    <div className="space-y-3">
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        DPP PDF Sheets
+                      </h2>
+                      {chapterData.dppItems.map(renderMaterialCard)}
+                    </div>
+                  )}
+                  {chapterData.dppQuizzes.length > 0 && (
+                    <div className="space-y-3">
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        Practice Quizzes
+                      </h2>
+                      {chapterData.dppQuizzes.map(renderQuizCard)}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* DPP SOLUTION TAB */}
+          {activeChapterTab === 'dpp_solution' && (
+            <div className="space-y-3">
+              {chapterData.dppSolutionItems.length === 0 ? (
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center">
+                  <CheckCircle2 className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">No DPP solutions yet</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-sm mx-auto">
+                    Solution PDFs and video solution links for this chapter will show up here.
+                  </p>
+                </div>
+              ) : (
+                chapterData.dppSolutionItems.map(renderMaterialCard)
+              )}
+            </div>
+          )}
+
+          {/* TESTS TAB */}
+          {activeChapterTab === 'tests' && (
+            <div className="space-y-3">
+              {chapterData.testQuizzes.length === 0 && chapterData.testMaterials.length === 0 ? (
+                <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center">
+                  <GraduationCap className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">No tests yet</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-sm mx-auto">
+                    Custom faculty tests and chapter exams open in full-screen exam mode.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {chapterData.testQuizzes.map(renderQuizCard)}
+                  {chapterData.testMaterials.map(renderMaterialCard)}
+                </>
+              )}
+            </div>
+          )}
+        </main>
+
+        {/* Modals inside Level 3 */}
+        {renderResourceUploadModal()}
+        {renderConfirmDeleteModal()}
+        {selectedHubClass && (
+          <PostClassHubModal
+            isOpen={Boolean(selectedHubClass)}
+            liveClass={selectedHubClass}
+            onClose={() => setSelectedHubClass(null)}
+          />
+        )}
+        {customTestCategory && onSaveQuiz && (
+          <CreateCustomTestModal
+            isOpen={Boolean(customTestCategory)}
+            onClose={() => setCustomTestCategory(null)}
+            onSaveQuiz={onSaveQuiz}
+            defaultSubject={selectedSubjectFolder.name}
+            defaultChapter={selectedChapterFolder.name}
+            defaultSubjectFolderId={
+              selectedSubjectFolder.id.startsWith('virtual-subj-')
+                ? undefined
+                : selectedSubjectFolder.id
+            }
+            defaultChapterFolderId={
+              selectedChapterFolder.id.startsWith('virtual-chap-')
+                ? undefined
+                : selectedChapterFolder.id
+            }
+            defaultCategory={customTestCategory}
+            defaultClassLevel={
+              selectedSubjectFolder.classLevels?.[0] || studentGrade
+            }
+            createdBy={userProfile?.displayName || 'Faculty'}
+          />
+        )}
+      </div>
+    );
+  }
+
+  // ================= Shared Modal Renderers =================
+  function renderResourceUploadModal() {
+    if (!uploadModalCategory) return null;
+    const isLecture = uploadModalCategory === 'lecture';
+    const isSolution = uploadModalCategory === 'dpp_solution';
+    const titleLabel = editingMaterial
+      ? 'Edit Resource'
+      : uploadModalCategory === 'note'
+      ? 'Upload Notes PDF'
+      : uploadModalCategory === 'dpp'
+      ? 'Upload DPP PDF'
+      : uploadModalCategory === 'dpp_solution'
+      ? 'Add DPP Solution'
+      : 'Add Lecture';
+
+    return (
+      <div className="fixed inset-0 z-[95] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-lg border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+            <h2 className="text-base font-extrabold text-slate-900 dark:text-white">{titleLabel}</h2>
+            <button
+              type="button"
+              onClick={() => {
+                setUploadModalCategory(null);
+                setEditingMaterial(null);
+              }}
+              className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <form onSubmit={handleSaveResource} className="p-6 space-y-4">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                Title *
+              </label>
+              <input
+                type="text"
+                required
+                value={resTitle}
+                onChange={(e) => setResTitle(e.target.value)}
+                placeholder={
+                  isLecture
+                    ? 'e.g. Lecture 1 — Introduction'
+                    : uploadModalCategory === 'dpp'
+                    ? 'e.g. DPP 01 — Practice Sheet'
+                    : isSolution
+                    ? 'e.g. DPP 01 — Solutions'
+                    : 'e.g. Complete Chapter Notes'
+                }
+                className="w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                Topic (optional)
+              </label>
+              <input
+                type="text"
+                value={resTopic}
+                onChange={(e) => setResTopic(e.target.value)}
+                placeholder={selectedChapterFolder?.name || 'Chapter topic'}
+                className="w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+              />
+            </div>
+
+            {(isLecture || isSolution) && (
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                  Video URL {isLecture ? '' : '(optional)'}
+                </label>
+                <input
+                  type="url"
+                  value={resVideoUrl}
+                  onChange={(e) => setResVideoUrl(e.target.value)}
+                  placeholder="https://..."
+                  className="w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
+                {isLecture || isSolution ? 'PDF File (optional, max 100 MB)' : 'PDF File * (PDF only, max 100 MB)'}
+              </label>
+              <label className="flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-blue-400 dark:hover:border-blue-600 bg-slate-50 dark:bg-slate-800/60 p-5 cursor-pointer transition-colors">
+                <input
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void handleUploadPdfFile(file);
+                    e.target.value = '';
+                  }}
+                />
+                {resUploadingPdf ? (
+                  <div className="w-full max-w-xs space-y-2 text-center">
+                    <div className="flex items-center justify-center gap-2 text-xs font-semibold text-blue-600 dark:text-blue-400 tabular-nums">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Uploading PDF... {resPdfProgress}%</span>
+                    </div>
+                    <div className="w-full h-1.5 bg-blue-100 dark:bg-blue-950 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-blue-600 rounded-full transition-all duration-150"
+                        style={{ width: `${resPdfProgress}%` }}
+                      />
+                    </div>
+                  </div>
+                ) : resPdfUrl ? (
+                  <div className="flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-400 text-center">
+                    <FileText className="w-4 h-4 shrink-0" />
+                    <span className="truncate max-w-[260px]">{resPdfName || 'PDF uploaded'}</span>
+                    {resPdfSize > 0 && <span className="tabular-nums">({formatBytes(resPdfSize)})</span>}
+                  </div>
+                ) : (
+                  <>
+                    <Upload className="w-6 h-6 text-slate-400" />
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                      Click to select a PDF file
+                    </span>
+                  </>
+                )}
+              </label>
+            </div>
+
+            {resError && (
+              <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">{resError}</p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setUploadModalCategory(null);
+                  setEditingMaterial(null);
+                }}
+                className="h-10 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={resSaving || resUploadingPdf}
+                className="h-10 px-5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+              >
+                {resSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{editingMaterial ? 'Save Changes' : 'Publish'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  function renderSubjectFolderModal() {
+    if (!subjectModalOpen) return null;
+    return (
+      <div className="fixed inset-0 z-[95] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-lg max-h-[92vh] overflow-y-auto border border-slate-200 dark:border-slate-800 shadow-2xl">
+          <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between sticky top-0 bg-white dark:bg-slate-900">
+            <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
+              {editingSubjectFolder ? 'Edit Subject Folder' : 'New Subject Folder'}
+            </h2>
+            <button
+              type="button"
+              onClick={() => setSubjectModalOpen(false)}
+              className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <form onSubmit={handleSaveSubjectFolder} className="p-6 space-y-4">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                Subject Name *
+              </label>
+              <input
+                type="text"
+                required
+                value={subjName}
+                onChange={(e) => setSubjName(e.target.value)}
+                placeholder="Type any subject (e.g. Organic Chemistry, Hindi, Physics)"
+                className="w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-2">
+                Target Classes *
+              </label>
+              <div className="flex flex-wrap gap-2">
+                {['All Classes', ...CLASS_LEVEL_OPTIONS].map((cls) => {
+                  const selected = subjClasses.includes(cls);
+                  return (
+                    <button
+                      key={cls}
+                      type="button"
+                      onClick={() => toggleClassChoice(cls)}
+                      className={`h-8 px-3 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                        selected
+                          ? 'bg-blue-600 border-blue-600 text-white'
+                          : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      {cls}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                Description (optional)
+              </label>
+              <textarea
+                rows={2}
+                value={subjDesc}
+                onChange={(e) => setSubjDesc(e.target.value)}
+                placeholder="Short summary for students"
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/40 resize-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
+                Cover Photo (optional)
+              </label>
+              <div className="flex items-center gap-3">
+                <div className="w-24 h-16 rounded-xl overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0">
+                  {subjImageUrl ? (
+                    <img
+                      src={subjImageUrl}
+                      alt="Cover preview"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <ImagePlus className="w-5 h-5 text-slate-400" />
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="h-9 px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-xs font-bold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) void uploadCoverImage(file, setSubjImageUrl, setSubjUploadingImg, setSubjError);
+                        e.target.value = '';
+                      }}
+                    />
+                    {subjUploadingImg ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
                     )}
-                  </Card>
-                );
-              })
+                    <span>{subjImageUrl ? 'Change' : 'Upload Photo'}</span>
+                  </label>
+                  {subjImageUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setSubjImageUrl('')}
+                      className="h-9 px-3 rounded-xl text-xs font-semibold text-rose-600 dark:text-rose-400 cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {subjError && (
+              <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">{subjError}</p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setSubjectModalOpen(false)}
+                className="h-10 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={subjSaving || subjUploadingImg}
+                className="h-10 px-5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+              >
+                {subjSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{editingSubjectFolder ? 'Save Folder' : 'Create Subject'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  function renderChapterFolderModal() {
+    if (!chapterModalOpen) return null;
+    return (
+      <div className="fixed inset-0 z-[95] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-lg max-h-[92vh] overflow-y-auto border border-slate-200 dark:border-slate-800 shadow-2xl">
+          <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between sticky top-0 bg-white dark:bg-slate-900">
+            <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
+              {editingChapterFolder ? 'Edit Chapter Folder' : 'New Chapter Folder'}
+            </h2>
+            <button
+              type="button"
+              onClick={() => setChapterModalOpen(false)}
+              className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <form onSubmit={handleSaveChapterFolder} className="p-6 space-y-4">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                Chapter Name *
+              </label>
+              <input
+                type="text"
+                required
+                value={chapName}
+                onChange={(e) => setChapName(e.target.value)}
+                placeholder="Type any chapter name (e.g. Kinematics, Thermodynamics)"
+                className="w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                Description (optional)
+              </label>
+              <textarea
+                rows={2}
+                value={chapDesc}
+                onChange={(e) => setChapDesc(e.target.value)}
+                placeholder="What is covered in this chapter?"
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/40 resize-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
+                Cover Photo (optional)
+              </label>
+              <div className="flex items-center gap-3">
+                <div className="w-24 h-16 rounded-xl overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0">
+                  {chapImageUrl ? (
+                    <img
+                      src={chapImageUrl}
+                      alt="Chapter preview"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <ImagePlus className="w-5 h-5 text-slate-400" />
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="h-9 px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-xs font-bold text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) void uploadCoverImage(file, setChapImageUrl, setChapUploadingImg, setChapError);
+                        e.target.value = '';
+                      }}
+                    />
+                    {chapUploadingImg ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    <span>{chapImageUrl ? 'Change' : 'Upload Photo'}</span>
+                  </label>
+                  {chapImageUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setChapImageUrl('')}
+                      className="h-9 px-3 rounded-xl text-xs font-semibold text-rose-600 dark:text-rose-400 cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {chapError && (
+              <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">{chapError}</p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setChapterModalOpen(false)}
+                className="h-10 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={chapSaving || chapUploadingImg}
+                className="h-10 px-5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+              >
+                {chapSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{editingChapterFolder ? 'Save Chapter' : 'Create Chapter'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  function renderConfirmDeleteModal() {
+    if (!confirmDelete) return null;
+    return (
+      <div className="fixed inset-0 z-[105] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="bg-white dark:bg-slate-900 rounded-2xl w-full max-w-sm border border-slate-200 dark:border-slate-800 p-6 shadow-2xl space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                Delete {confirmDelete.kind}?
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                "{confirmDelete.label}" will be removed permanently.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={deleting}
+              onClick={() => setConfirmDelete(null)}
+              className="h-9 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-300 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={deleting}
+              onClick={() => void handleConfirmDelete()}
+              className="h-9 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              {deleting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>Delete</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ================= Level 2: Chapter Folders Grid =================
+  if (selectedSubjectFolder) {
+    const isRealSubject = !selectedSubjectFolder.id.startsWith('virtual-subj-');
+    return (
+      <div className="space-y-6 pb-8">
+        {/* Top Back + Subject Banner */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedSubjectFolderId(null);
+                setSearchQuery('');
+              }}
+              className="h-9 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-900 dark:text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Subjects</span>
+            </button>
+            <div className="min-w-0">
+              <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white truncate">
+                {selectedSubjectFolder.name}
+              </h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {formatClassSummary(selectedSubjectFolder.classLevels)} · {mergedChapterFolders.length}{' '}
+                {mergedChapterFolders.length === 1 ? 'chapter' : 'chapters'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {isTeacher && isRealSubject && onUpdateSubjectFolder && (
+              <button
+                type="button"
+                onClick={() => openEditSubjectModal(selectedSubjectFolder)}
+                className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                <span>Edit</span>
+              </button>
+            )}
+            {isTeacher && onAddChapterFolder && (
+              <button
+                type="button"
+                onClick={openNewChapterModal}
+                className="h-9 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <FolderPlus className="w-4 h-4" />
+                <span>New Chapter</span>
+              </button>
             )}
           </div>
         </div>
 
-        {/* Right: Selected Material Reader or 3D Visualizer */}
-        <div className="md:col-span-2 space-y-4">
-          {selectedMaterial ? (
-            <Card className="p-5 sm:p-6 space-y-5 glass-panel">
-              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 pb-3.5 border-b border-slate-200/70 dark:border-slate-800">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2 mb-1.5">
-                    <Badge variant="indigo">
-                      {selectedMaterial.subject}
-                    </Badge>
-                    <Caption className="text-slate-500 dark:text-slate-400 font-medium">
-                      {selectedMaterial.chapter} · {selectedMaterial.topic}
-                    </Caption>
+        {/* Search */}
+        <div className="relative max-w-md">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search chapters..."
+            className="w-full h-10 pl-10 pr-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+          />
+        </div>
+
+        {feedback && (
+          <div
+            className={`rounded-xl px-4 py-3 text-xs font-semibold flex items-center gap-2 ${
+              feedback.type === 'error'
+                ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-900'
+                : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900'
+            }`}
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{feedback.text}</span>
+          </div>
+        )}
+
+        {visibleChapterFolders.length === 0 ? (
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-12 text-center">
+            <Layers className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">No chapters yet</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              {isTeacher
+                ? 'Create your first chapter folder to organize lectures, PDF notes, DPPs, and tests.'
+                : 'Chapters added by your teacher will show up here.'}
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+            {visibleChapterFolders.map((chapter) => {
+              const { chMaterials, chQuizzes, chLectures } = getChapterItems(
+                selectedSubjectFolder,
+                chapter
+              );
+              const totalCount = chMaterials.length + chQuizzes.length + chLectures.length;
+              const isRealChapter = !chapter.id.startsWith('virtual-chap-');
+
+              return (
+                <div
+                  key={chapter.id}
+                  onClick={() => {
+                    setSelectedChapterFolderId(chapter.id);
+                    setActiveChapterTab('lectures');
+                  }}
+                  className="group bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden cursor-pointer hover:border-blue-400 dark:hover:border-blue-600 hover:shadow-md transition-all flex flex-col"
+                >
+                  <div
+                    className={`h-32 relative overflow-hidden bg-gradient-to-br ${getGradient(
+                      chapter.name
+                    )}`}
+                  >
+                    {chapter.imageUrl ? (
+                      <img
+                        src={chapter.imageUrl}
+                        alt={chapter.name}
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center">
+                        <Folder className="w-11 h-11 text-white/80" />
+                      </div>
+                    )}
+                    {isTeacher && isRealChapter && (
+                      <div
+                        className="absolute top-2.5 right-2.5 flex items-center gap-1.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => openEditChapterModal(chapter)}
+                          className="w-8 h-8 rounded-lg bg-slate-950/60 hover:bg-slate-950/80 text-white inline-flex items-center justify-center cursor-pointer"
+                          title="Edit chapter"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfirmDelete({ kind: 'chapter', id: chapter.id, label: chapter.name })
+                          }
+                          className="w-8 h-8 rounded-lg bg-rose-600/85 hover:bg-rose-600 text-white inline-flex items-center justify-center cursor-pointer"
+                          title="Delete chapter"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">{selectedMaterial.title}</h2>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  {onUpdateMaterial && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      icon={<Pencil className="w-3.5 h-3.5" />}
-                      onClick={() => setEditingMaterial(selectedMaterial)}
-                    >
-                      Edit Notes
-                    </Button>
-                  )}
-                  {onDeleteMaterial && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="text-rose-600 hover:bg-rose-50 hover:text-rose-700"
-                      icon={<Trash2 className="w-3.5 h-3.5" />}
-                      onClick={() => setConfirmDeleteId(selectedMaterial.id)}
-                    >
-                      Delete
-                    </Button>
-                  )}
-                  {onToggleBookmark && isBookmarked && (
-                    <Button
-                      variant={isBookmarked(selectedMaterial.id) ? 'amber' : 'outline'}
-                      size="sm"
-                      icon={<Bookmark className={`w-3.5 h-3.5 ${isBookmarked(selectedMaterial.id) ? 'fill-current' : ''}`} />}
-                      onClick={() => onToggleBookmark(selectedMaterial)}
-                    >
-                      {isBookmarked(selectedMaterial.id) ? 'Saved' : 'Bookmark'}
-                    </Button>
-                  )}
-                </div>
-              </div>
-
-              {/* If this material has 3D Interactive Model, embed CellViewer3D */}
-              {selectedMaterial.type === '3d-model' && (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between text-xs text-slate-600">
-                    <span className="font-bold flex items-center gap-1.5 text-cyan-600">
-                      <Box className="w-4 h-4" /> Three.js 3D Biological Organelle Explorer
-                    </span>
-                    <span className="text-[10px] text-slate-400">Drag to rotate · Explode layers</span>
+                  <div className="p-4 flex-1 flex flex-col">
+                    <h3 className="text-base font-extrabold text-slate-900 dark:text-white line-clamp-1">
+                      {chapter.name}
+                    </h3>
+                    {chapter.description && (
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">
+                        {chapter.description}
+                      </p>
+                    )}
+                    <div className="mt-auto pt-3 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                      <span className="tabular-nums">
+                        {totalCount} {totalCount === 1 ? 'item' : 'items'}
+                      </span>
+                      <span className="text-blue-600 dark:text-blue-400 font-bold inline-flex items-center gap-1">
+                        Open <ArrowRight className="w-3.5 h-3.5" />
+                      </span>
+                    </div>
                   </div>
-                  <CellViewer3D />
                 </div>
-              )}
+              );
+            })}
+          </div>
+        )}
 
-              {/* Text Note Markdown Content */}
-              <div className="text-sm sm:text-[15px] text-slate-800 dark:text-slate-100 leading-7 whitespace-pre-wrap font-sans bg-slate-50/70 dark:bg-slate-900/60 p-4 sm:p-6 rounded-2xl border border-slate-200/80 dark:border-slate-800">
-                {humanizeAIText(selectedMaterial.content)}
-              </div>
-            </Card>
+        {unassignedChapterMaterials.length > 0 && (
+          <section className="space-y-3 pt-2">
+            <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Other Uploaded PDFs & Notes
+            </h2>
+            <div className="space-y-3">
+              {unassignedChapterMaterials.map(renderMaterialCard)}
+            </div>
+          </section>
+        )}
+
+        {renderSubjectFolderModal()}
+        {renderChapterFolderModal()}
+        {renderResourceUploadModal()}
+        {renderConfirmDeleteModal()}
+      </div>
+    );
+  }
+
+  // ================= Level 1: Subject Folders Grid =================
+  return (
+    <div className="space-y-6 pb-8">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">
+            Study Library
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+            Browse subject folders, chapters, recorded lectures, PDF notes, DPPs, and tests.
+          </p>
+        </div>
+
+        {isTeacher && onAddSubjectFolder && (
+          <button
+            type="button"
+            onClick={openNewSubjectModal}
+            className="h-10 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 self-start sm:self-auto"
+          >
+            <FolderPlus className="w-4 h-4" />
+            <span>New Subject Folder</span>
+          </button>
+        )}
+      </div>
+
+      {/* Filter & Search Bar */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1 md:pb-0">
+          {isTeacher ? (
+            ['ALL', ...CLASS_LEVEL_OPTIONS].map((cls) => {
+              const active = classFilter === cls;
+              return (
+                <button
+                  key={cls}
+                  type="button"
+                  onClick={() => setClassFilter(cls)}
+                  className={`h-8 px-3.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+                  }`}
+                >
+                  {cls === 'ALL' ? 'All Classes' : cls}
+                </button>
+              );
+            })
           ) : (
-            <Card className="p-12 text-center text-slate-500 dark:text-slate-400 glass-panel">
-              Select a chapter or topic from the left to read notes or explore 3D models.
-            </Card>
+            <div className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold whitespace-nowrap shrink-0">
+              <GraduationCap className="w-3.5 h-3.5" />
+              <span>{studentGrade} Library</span>
+            </div>
           )}
+        </div>
+
+        <div className="relative w-full md:w-72">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search subjects or chapters..."
+            className="w-full h-10 pl-10 pr-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+          />
         </div>
       </div>
 
-      {/* Upload/Add Material Modal for Teachers */}
-      {showAddModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-sm">
-          <div className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-lg p-6 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-4">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
-              <h3 className="font-extrabold text-slate-900 dark:text-white text-base">Upload Study Resource</h3>
-              <button onClick={() => setShowAddModal(false)} className="text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleAddSubmit} className="space-y-3.5">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Resource Title</label>
-                <input
-                  type="text"
-                  placeholder="e.g. Electromagnetic Waves Formula Cheatsheet"
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Subject</label>
-                  <select
-                    value={newSubject}
-                    onChange={(e) => {
-                      setNewSubject(e.target.value);
-                      const s = SUBJECTS.find((sub) => sub.name === e.target.value);
-                      if (s && s.chapters.length > 0) setNewChapter(s.chapters[0]);
-                    }}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  >
-                    {SUBJECTS.map((s) => (
-                      <option key={s.id} value={s.name}>
-                        {s.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Resource Type</label>
-                  <select
-                    value={newType}
-                    onChange={(e) => setNewType(e.target.value as any)}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  >
-                    <option value="note">Text Note</option>
-                    <option value="formula">Formula Sheet</option>
-                    <option value="3d-model">3D Interactive Model</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Chapter</label>
-                {((SUBJECTS.find((sub) => sub.name === newSubject)?.chapters || []).length > 0) ? (
-                  <select
-                    value={newChapter}
-                    onChange={(e) => setNewChapter(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  >
-                    {(SUBJECTS.find((sub) => sub.name === newSubject)?.chapters || []).map((ch) => (
-                      <option key={ch} value={ch}>{ch}</option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. Chapter 1: Electrostatics"
-                    value={newChapter}
-                    onChange={(e) => setNewChapter(e.target.value)}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
-                )}
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Topic</label>
-                <input
-                  type="text"
-                  placeholder="e.g. Maxwell's Equations, Displacement Current"
-                  value={newTopic}
-                  onChange={(e) => setNewTopic(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Content / Formulas / Breakdown</label>
-                <textarea
-                  rows={6}
-                  placeholder="Write clear educational formulas, explanations, and key takeaways in markdown..."
-                  value={newContent}
-                  onChange={(e) => setNewContent(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-none font-sans leading-relaxed"
-                />
-              </div>
-
-              <div className="flex items-center justify-end space-x-2 pt-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  type="button"
-                  onClick={() => setShowAddModal(false)}
-                  disabled={isSubmitting}
-                >
-                  Cancel
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  type="submit"
-                  disabled={isSubmitting || !newTitle.trim() || !newContent.trim()}
-                  isLoading={isSubmitting}
-                >
-                  Publish Material
-                </Button>
-              </div>
-            </form>
-          </div>
+      {feedback && (
+        <div
+          className={`rounded-xl px-4 py-3 text-xs font-semibold flex items-center gap-2 ${
+            feedback.type === 'error'
+              ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-900'
+              : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900'
+          }`}
+        >
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{feedback.text}</span>
         </div>
       )}
 
-      {/* Edit Material Modal */}
-      {editingMaterial && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-sm">
-          <div className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 dark:border-slate-800 p-6 sm:p-7 space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-              <div>
-                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">Edit Study Material</h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">Correct any mistakes in notes, formulas, topics, or chapters.</p>
-              </div>
-              <button
-                onClick={() => setEditingMaterial(null)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-white rounded-xl cursor-pointer"
+      {visibleSubjectFolders.length === 0 ? (
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-12 text-center">
+          <Folder className="w-11 h-11 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">No subject folders found</h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-sm mx-auto">
+            {isTeacher
+              ? 'Create a custom subject folder for any class, with an optional cover photo.'
+              : 'No folders match this class filter yet.'}
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+          {visibleSubjectFolders.map((folder) => {
+            const isReal = !folder.id.startsWith('virtual-subj-');
+            const explicitChapCount = chapterFolders.filter((c) => c.subjectFolderId === folder.id).length;
+            const matCount = materials.filter(
+              (m) => m.subjectFolderId === folder.id || (!m.subjectFolderId && matchesSubject(m.subject, folder))
+            ).length;
+
+            return (
+              <div
+                key={folder.id}
+                onClick={() => {
+                  setSelectedSubjectFolderId(folder.id);
+                  setSearchQuery('');
+                }}
+                className="group bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden cursor-pointer hover:border-blue-400 dark:hover:border-blue-600 hover:shadow-md transition-all flex flex-col"
               >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!editingMaterial.title.trim() || !editingMaterial.content.trim()) return;
-                if (onUpdateMaterial) {
-                  await onUpdateMaterial(editingMaterial.id, {
-                    title: editingMaterial.title.trim(),
-                    subject: editingMaterial.subject,
-                    chapter: editingMaterial.chapter,
-                    topic: editingMaterial.topic || 'General',
-                    type: editingMaterial.type,
-                    content: editingMaterial.content.trim(),
-                    summary: editingMaterial.content.trim().slice(0, 120) + '...',
-                  });
-                }
-                if (selectedMaterial?.id === editingMaterial.id) {
-                  setSelectedMaterial({ ...editingMaterial });
-                }
-                setEditingMaterial(null);
-              }}
-              className="space-y-4 text-xs"
-            >
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Title</label>
-                <input
-                  type="text"
-                  required
-                  value={editingMaterial.title}
-                  onChange={(e) => setEditingMaterial({ ...editingMaterial, title: e.target.value })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Subject</label>
-                  <select
-                    value={editingMaterial.subject}
-                    onChange={(e) => {
-                      const newSub = e.target.value;
-                      const match = SUBJECTS.find((s) => s.name === newSub);
-                      setEditingMaterial({
-                        ...editingMaterial,
-                        subject: newSub,
-                        chapter: match && match.chapters.length > 0 ? match.chapters[0] : editingMaterial.chapter,
-                      });
-                    }}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
-                  >
-                    {SUBJECTS.map((s) => (
-                      <option key={s.id} value={s.name}>
-                        {s.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Chapter</label>
-                  <select
-                    value={editingMaterial.chapter}
-                    onChange={(e) => setEditingMaterial({ ...editingMaterial, chapter: e.target.value })}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-semibold truncate"
-                  >
-                    {(SUBJECTS.find((s) => s.name === editingMaterial.subject)?.chapters || []).map((ch) => (
-                      <option key={ch} value={ch}>
-                        {ch}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Format Type</label>
-                  <select
-                    value={editingMaterial.type}
-                    onChange={(e) => setEditingMaterial({ ...editingMaterial, type: e.target.value as any })}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
-                  >
-                    <option value="note">Text Note</option>
-                    <option value="formula">Formula Sheet</option>
-                    <option value="3d-model">3D Interactive Model</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Topic</label>
-                <input
-                  type="text"
-                  value={editingMaterial.topic}
-                  onChange={(e) => setEditingMaterial({ ...editingMaterial, topic: e.target.value })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-semibold"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Content / Formulas (Markdown)</label>
-                <textarea
-                  rows={8}
-                  required
-                  value={editingMaterial.content}
-                  onChange={(e) => setEditingMaterial({ ...editingMaterial, content: e.target.value })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono resize-y"
-                />
-              </div>
-
-              <div className="flex items-center justify-end space-x-2 pt-2 border-t border-slate-100">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  type="button"
-                  onClick={() => setEditingMaterial(null)}
+                <div
+                  className={`h-36 relative overflow-hidden bg-gradient-to-br ${getGradient(
+                    folder.name
+                  )}`}
                 >
-                  Cancel
-                </Button>
-                <Button variant="primary" size="sm" type="submit">
-                  Save Changes
-                </Button>
+                  {folder.imageUrl ? (
+                    <img
+                      src={folder.imageUrl}
+                      alt={folder.name}
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center">
+                      <BookOpen className="w-12 h-12 text-white/80" />
+                    </div>
+                  )}
+
+                  {isTeacher && isReal && (
+                    <div
+                      className="absolute top-2.5 right-2.5 flex items-center gap-1.5"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openEditSubjectModal(folder)}
+                        className="w-8 h-8 rounded-lg bg-slate-950/60 hover:bg-slate-950/80 text-white inline-flex items-center justify-center cursor-pointer"
+                        title="Edit folder"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfirmDelete({ kind: 'subject', id: folder.id, label: folder.name })
+                        }
+                        className="w-8 h-8 rounded-lg bg-rose-600/85 hover:bg-rose-600 text-white inline-flex items-center justify-center cursor-pointer"
+                        title="Delete folder"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-4 sm:p-5 flex-1 flex flex-col">
+                  <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white line-clamp-1">
+                    {folder.name}
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    {formatClassSummary(folder.classLevels)} ·{' '}
+                    <span className="tabular-nums">
+                      {explicitChapCount > 0
+                        ? `${explicitChapCount} ${explicitChapCount === 1 ? 'chapter' : 'chapters'}`
+                        : `${matCount} ${matCount === 1 ? 'item' : 'items'}`}
+                    </span>
+                  </p>
+                  {folder.description && (
+                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-2 line-clamp-2">
+                      {folder.description}
+                    </p>
+                  )}
+                  <div className="mt-auto pt-3 flex items-center justify-end text-xs font-bold text-blue-600 dark:text-blue-400">
+                    <span className="inline-flex items-center gap-1">
+                      Open Subject <ArrowRight className="w-3.5 h-3.5" />
+                    </span>
+                  </div>
+                </div>
               </div>
-            </form>
-          </div>
+            );
+          })}
         </div>
       )}
+
+      {unassignedMaterials.length > 0 && (
+        <section className="space-y-3 pt-2">
+          <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Other Uploaded PDFs & Notes
+          </h2>
+          <div className="space-y-3">
+            {unassignedMaterials.map(renderMaterialCard)}
+          </div>
+        </section>
+      )}
+
+      {renderSubjectFolderModal()}
+      {renderResourceUploadModal()}
+      {renderConfirmDeleteModal()}
     </div>
   );
 };

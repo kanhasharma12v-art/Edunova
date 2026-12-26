@@ -44,6 +44,8 @@ export interface UserProfile {
   bio?: string;
   badges?: string[]; // IDs of unlocked badges
   earnedBadges?: EarnedBadgeRecord[];
+  nameChangeDates?: string[]; // ISO timestamps for annual limit tracking (max 2/year)
+  classChangeDates?: string[]; // ISO timestamps for annual limit tracking (max 2/year)
   createdAt: string;
 }
 
@@ -72,7 +74,13 @@ export interface Doubt {
   createdAt: string;
   acceptedAt?: string | null;
   solvedAt?: string | null;
-  studentDeleted?: boolean; // When true, hidden from student view but preserved in teacher/admin tab
+  studentDeleted?: boolean; // When true, hidden from student view
+  studentDeletedAt?: string | null;
+  teacherDeleted?: boolean; // When true, hidden from teacher view
+  teacherDeletedAt?: string | null;
+  adminDeleted?: boolean;
+  deletedAt?: string | null;
+  fullyDeletedAt?: string | null; // Set when deleted from all relevant ends; auto-purged within 24h
 }
 
 export interface Solution {
@@ -113,6 +121,16 @@ export interface Quiz {
   title: string;
   subject: string;
   chapter: string;
+  subjectFolderId?: string;
+  chapterFolderId?: string;
+  category?: 'dpp' | 'test';
+  classLevel?: string;
+  durationMinutes?: number;
+  source?: 'ai' | 'teacher';
+  createdBy?: string;
+  attachmentUrl?: string;
+  attachmentName?: string;
+  description?: string;
   questions: QuizQuestion[];
   createdAt: string;
   isCalculation?: boolean;
@@ -129,15 +147,49 @@ export interface QuizAttempt {
   completedAt: string;
 }
 
+export interface SubjectFolder {
+  id: string;
+  name: string;
+  classLevels: string[]; // e.g., ['Class 11', 'Class 12'] or ['All Classes']
+  description?: string;
+  imageUrl?: string;
+  order?: number;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface ChapterFolder {
+  id: string;
+  subjectFolderId: string;
+  subjectName: string;
+  name: string;
+  description?: string;
+  imageUrl?: string;
+  order?: number;
+  createdBy?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type MaterialCategory = 'lecture' | 'note' | 'dpp' | 'dpp_solution' | 'test';
+
 export interface StudyMaterial {
   id: string;
   title: string;
   subject: string;
   chapter: string;
   topic: string;
+  subjectFolderId?: string;
+  chapterFolderId?: string;
+  category?: MaterialCategory;
+  classLevels?: string[];
   type: 'note' | 'pdf' | 'formula' | 'diagram' | '3d-model';
   content: string;
   fileUrl?: string;
+  fileName?: string;
+  fileSizeBytes?: number;
+  videoUrl?: string;
   summary?: string;
   tags?: string[];
   createdAt: string;
@@ -243,7 +295,9 @@ export interface LiveClass {
   batchId: string;
   subjectId: string;
   subjectName: string;
+  subjectFolderId?: string;
   chapterId?: string;
+  chapterFolderId?: string;
   chapterTitle?: string;
   scheduledDate: string;
   scheduledStartAt: string;
@@ -286,24 +340,86 @@ export type TeachingMode = 'camera' | 'whiteboard' | 'screen' | 'presentation' |
 
 export type WhiteboardTool =
   | 'select'
+  | 'lasso'
   | 'pen'
   | 'pencil'
   | 'calligraphy'
+  | 'fountain'
+  | 'finePen'
+  | 'thickPen'
+  | 'marker'
+  | 'brush'
+  | 'magicPen'
+  | 'shapePen'
   | 'highlighter'
   | 'eraser'
+  | 'areaEraser'
   | 'laser'
   | 'eyedropper'
   | 'compass'
+  // Basic Shapes (18)
+  | 'point'
   | 'line'
+  | 'lineSegment'
+  | 'ray'
   | 'dashedLine'
   | 'arrow'
   | 'doubleArrow'
   | 'rect'
+  | 'square'
+  | 'roundedRect'
   | 'circle'
+  | 'semicircle'
+  | 'quarterCircle'
+  | 'ellipse'
   | 'triangle'
+  | 'equilateralTriangle'
+  | 'isoscelesTriangle'
+  | 'scaleneTriangle'
   | 'rightTriangle'
+  // Polygons (13)
+  | 'pentagon'
+  | 'hexagon'
+  | 'heptagon'
+  | 'octagon'
+  | 'nonagon'
+  | 'decagon'
+  | 'irregularPolygon'
   | 'diamond'
+  | 'parallelogram'
+  | 'trapezium'
+  | 'kite'
+  | 'star'
+  | 'freeformShape'
+  // Advanced Geometry
+  | 'arc'
+  | 'chord'
+  | 'sector'
+  | 'circularSegment'
+  | 'tangent'
+  | 'secant'
+  | 'parallelLines'
+  | 'perpendicularLines'
+  | 'angleBisector'
+  | 'perpendicularBisector'
+  | 'midpoint'
   | 'axes'
+  | 'coordinatePlane'
+  | 'numberLine'
+  | 'vennDiagram'
+  | 'parabola'
+  | 'sineWave'
+  // 3D Geometry (9)
+  | 'cube'
+  | 'cuboid'
+  | 'sphere'
+  | 'cylinder'
+  | 'cone'
+  | 'pyramid'
+  | 'prism'
+  | 'hemisphere'
+  | 'tetrahedron'
+  // Content
   | 'text'
   | 'note'
   | 'pan';
@@ -316,20 +432,40 @@ export type WhiteboardBackground =
   | 'ruled'
   | 'chalk'
   | 'greenboard'
-  | 'isometric';
+  | 'blackboard'
+  | 'sepia'
+  | 'isometric'
+  | 'coordinate'
+  | 'custom';
 
 export interface WhiteboardPoint {
   x: number;
   y: number;
 }
 
+export interface WhiteboardLayer {
+  id: string;
+  name: string;
+  visible: boolean;
+  locked: boolean;
+}
+
 export interface WhiteboardElement {
   id: string;
-  tool: Exclude<WhiteboardTool, 'pan' | 'laser' | 'select' | 'eyedropper'> | 'image';
+  tool: Exclude<WhiteboardTool, 'pan' | 'laser' | 'select' | 'eyedropper' | 'lasso'> | 'image';
   color: string;
   width: number;
   opacity?: number;
   filled?: boolean;
+  fillStyle?: 'none' | 'tint' | 'solid';
+  fillColor?: string;
+  strokeStyle?: 'solid' | 'dashed' | 'dotted' | 'spray' | 'rainbow';
+  strokeGradient?: string; // optional secondary gradient color
+  smoothness?: number; // 0-1
+  pressureSensitive?: boolean;
+  flipX?: boolean;
+  flipY?: boolean;
+  rotation?: number; // degrees
   noteColor?: string;
   frameBg?: string;
   pageLabel?: string;
@@ -340,9 +476,21 @@ export interface WhiteboardElement {
   y2?: number;
   text?: string;
   fontSize?: number;
+  fontFamily?: string;
+  fontWeight?: 'normal' | 'bold';
+  fontStyle?: 'normal' | 'italic';
+  textUnderline?: boolean;
+  textAlign?: 'left' | 'center' | 'right';
+  textBg?: string;
+  lineSpacing?: number;
   imageUrl?: string;
   fitMode?: 'contain' | 'cover';
   locked?: boolean;
+  hidden?: boolean;
+  layerId?: string;
+  groupId?: string;
+  showMeasurements?: boolean;
+  sides?: number;
   createdAt: number;
 }
 
@@ -350,7 +498,9 @@ export interface WhiteboardPage {
   id: string;
   title: string;
   background: WhiteboardBackground;
+  customBgColor?: string;
   elements: WhiteboardElement[];
+  layers?: WhiteboardLayer[];
 }
 
 export interface LectureNoteRecord {
@@ -453,6 +603,9 @@ export interface LiveMessage {
   status?: 'sending' | 'sent' | 'failed';
   error?: string;
   clientTempId?: string;
+  replyToId?: string;
+  replyToSender?: string;
+  replyToSnippet?: string;
   createdAt: string;
 }
 

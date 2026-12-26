@@ -1,16 +1,14 @@
 import React from 'react';
-import { GraduationCap, Search, Bell, Sun, Moon, LogOut } from 'lucide-react';
+import { GraduationCap, Bell, Sun, Moon, LogOut } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
 
 interface NavbarProps {
-  onOpenSearch: () => void;
   onOpenNotifications: () => void;
   unreadNotificationsCount: number;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
-  onOpenSearch,
   onOpenNotifications,
   unreadNotificationsCount,
 }) => {
@@ -54,16 +52,6 @@ export const Navbar: React.FC<NavbarProps> = ({
             aria-label="Toggle theme"
           >
             {isDark ? <Sun className="w-[17px] h-[17px] text-amber-400" /> : <Moon className="w-[17px] h-[17px]" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenSearch}
-            className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-2xl bg-white/80 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/70 text-slate-600 dark:text-slate-200 hover:text-blue-600 dark:hover:text-sky-300 hover:border-blue-300/80 dark:hover:border-sky-500/40 shadow-xs hover:shadow-md transition-all cursor-pointer active:scale-95"
-            title="Search materials and doubts"
-            aria-label="Search"
-          >
-            <Search className="w-[17px] h-[17px]" />
           </button>
 
           <button

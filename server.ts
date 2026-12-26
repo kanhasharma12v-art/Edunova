@@ -11,6 +11,27 @@ import { humanizeAIText } from './src/lib/humanizeText.ts';
 import { registerTeacherAssignmentSystem } from './server/teacherAssignments.ts';
 import { getSupabaseHealth, uploadBufferToSupabaseStorage } from './server/supabase.ts';
 
+import crypto from 'crypto';
+import sharp from 'sharp';
+import { logger } from './server/ops/logger.ts';
+import { telemetryMiddleware, getTelemetryStatus } from './server/ops/telemetry.ts';
+import { cacheService } from './server/ops/cache.ts';
+import { circuitBreakers, jobQueue, requestTimeoutMiddleware, withTimeout } from './server/ops/resilience.ts';
+import {
+  clearSecureSessionCookie,
+  createRateLimiter,
+  extractSessionToken,
+  hashPasswordArgon2id,
+  injectionGuardMiddleware,
+  securityHeadersMiddleware,
+  setSecureSessionCookie,
+  verifyFirebaseOwnerIdToken,
+  verifyPasswordWithUpgrade,
+} from './server/ops/security.ts';
+import { brotliCompressionMiddleware } from './server/ops/compression.ts';
+import { BackupManager, readJsonWithRollback, writeJsonAtomic } from './server/ops/backup.ts';
+import { paginateArray, parsePagination } from './server/ops/pagination.ts';
+
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
@@ -24,17 +45,45 @@ if (!fs.existsSync(UPLOADS_DIR)) {
 
 const app = express();
 app.set('trust proxy', 1);
-// Port 3000 is required by AI Studio dev environment (port 8080 is used by reverse proxy)
-const PORT = 3000;
+// Use host-assigned PORT in production (e.g., Render), defaulting to 3000 for AI Studio
+const PORT = Number(process.env.PORT) || 3000;
 
-// Middleware with large limits for media
+// Core Production Middleware Stack (headers -> tracing/P95 -> Brotli -> timeout -> rate limit)
+app.use(securityHeadersMiddleware);
+app.use(telemetryMiddleware);
+app.use(brotliCompressionMiddleware);
+app.use(requestTimeoutMiddleware(30000, 90000));
+
+const globalApiLimiter = createRateLimiter({
+  name: 'api_global',
+  windowMs: 60 * 1000,
+  maxRequests: 240,
+  skip: (req) => {
+    const p = req.path || '';
+    return p.startsWith('/live/relay/') || p.startsWith('/health');
+  },
+});
+const aiApiLimiter = createRateLimiter({
+  name: 'api_ai',
+  windowMs: 60 * 1000,
+  maxRequests: 40,
+});
+const authApiLimiter = createRateLimiter({
+  name: 'api_auth',
+  windowMs: 60 * 1000,
+  maxRequests: 30,
+});
+app.use('/api', globalApiLimiter);
+app.use('/api/ai', aiApiLimiter);
+app.use('/api/auth', authApiLimiter);
+
+// Middleware with large limits for media + NoSQL/prototype injection guard
 app.use(express.json({ limit: '75mb' }));
 app.use(express.urlencoded({ extended: true, limit: '75mb' }));
+app.use('/api', injectionGuardMiddleware);
 
-// Serve public/uploads statically
-app.use('/uploads', express.static(UPLOADS_DIR));
-
-import crypto from 'crypto';
+// Serve public/uploads statically with immutable caching for generated asset filenames
+app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '7d', etag: true }));
 
 // Rate Limiting & Lockout Tracker
 interface RateLimitRecord {
@@ -126,30 +175,26 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const serverLiveClasses: any[] = [];
 const DATA_DIR = path.resolve(__dirname, 'data');
 const LIVE_CLASSES_FILE = path.join(DATA_DIR, 'live_classes_store.json');
+const backupManager = new BackupManager(DATA_DIR, 12);
 
 function loadPersistedLiveClasses() {
   try {
-    if (fs.existsSync(LIVE_CLASSES_FILE)) {
-      const raw = fs.readFileSync(LIVE_CLASSES_FILE, 'utf8');
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        serverLiveClasses.length = 0;
-        serverLiveClasses.push(...parsed);
-      }
+    const parsed = readJsonWithRollback<any[]>(LIVE_CLASSES_FILE, []);
+    if (Array.isArray(parsed)) {
+      serverLiveClasses.length = 0;
+      serverLiveClasses.push(...parsed);
     }
   } catch (err) {
-    console.warn('Could not load persisted live classes:', err);
+    logger.warn('live_classes_load_failed', { error: String((err as Error)?.message || err) });
   }
 }
 
 function savePersistedLiveClasses() {
   try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(LIVE_CLASSES_FILE, JSON.stringify(serverLiveClasses, null, 2), 'utf8');
+    writeJsonAtomic(LIVE_CLASSES_FILE, serverLiveClasses);
+    void cacheService.invalidatePrefix('live:classes');
   } catch (err) {
-    console.warn('Could not persist live classes:', err);
+    logger.warn('live_classes_persist_failed', { error: String((err as Error)?.message || err) });
   }
 }
 
@@ -197,9 +242,11 @@ const ADMIN_CREDS_FILE = path.join(DATA_DIR, 'admin_credentials.json');
 const ADMIN_MIN_PASSWORD_LEN = 8;
 
 interface StoredAdminCredentials {
-  salt: string;
+  salt?: string;
   hash: string;
+  algorithm?: 'argon2id' | 'scrypt';
   claimedAt: string;
+  upgradedAt?: string;
 }
 
 function getEnvAdminCode(): string {
@@ -210,13 +257,7 @@ function loadClaimedAdminCredentials(): StoredAdminCredentials | null {
   try {
     if (!fs.existsSync(ADMIN_CREDS_FILE)) return null;
     const parsed = JSON.parse(fs.readFileSync(ADMIN_CREDS_FILE, 'utf8'));
-    if (
-      parsed &&
-      typeof parsed.salt === 'string' &&
-      typeof parsed.hash === 'string' &&
-      parsed.salt.length > 0 &&
-      parsed.hash.length > 0
-    ) {
+    if (parsed && typeof parsed.hash === 'string' && parsed.hash.length > 0) {
       return parsed as StoredAdminCredentials;
     }
     return null;
@@ -235,18 +276,28 @@ function getAdminAuthStatus(): { configured: boolean; needsSetup: boolean; sourc
   return { configured: false, needsSetup: true, source: 'none' };
 }
 
-function hashAdminSecret(secret: string, salt: string): string {
-  return crypto.scryptSync(secret, salt, 64).toString('hex');
-}
-
-function verifyClaimedAdminSecret(candidate: string, creds: StoredAdminCredentials): boolean {
-  try {
-    const derived = crypto.scryptSync(candidate, creds.salt, 64);
-    const stored = Buffer.from(creds.hash, 'hex');
-    return derived.length === stored.length && crypto.timingSafeEqual(derived, stored);
-  } catch {
-    return false;
+async function verifyClaimedAdminSecret(candidate: string, creds: StoredAdminCredentials): Promise<boolean> {
+  const result = await verifyPasswordWithUpgrade(candidate, creds);
+  if (result.valid && result.needsRehash) {
+    // Seamlessly upgrade legacy scrypt credential to Argon2id on successful login
+    try {
+      const argonHash = await hashPasswordArgon2id(candidate);
+      writeJsonAtomic(
+        ADMIN_CREDS_FILE,
+        {
+          hash: argonHash,
+          algorithm: 'argon2id',
+          claimedAt: creds.claimedAt,
+          upgradedAt: new Date().toISOString(),
+        },
+        0o600
+      );
+      logger.info('admin_credentials_upgraded_to_argon2id');
+    } catch (err) {
+      logger.warn('admin_credentials_argon2id_upgrade_failed', { error: String((err as Error)?.message || err) });
+    }
   }
+  return result.valid;
 }
 
 function matchesAccessCode(candidate: string, allowedCodes: string[]): boolean {
@@ -274,6 +325,7 @@ function createAdminSessionResponse(res: Response, message: string) {
     expiresAt: now + SESSION_TTL_MS,
   };
   activeSessions.set(token, sessionData);
+  setSecureSessionCookie(res, token, Math.floor(SESSION_TTL_MS / 1000));
 
   return res.json({
     success: true,
@@ -291,30 +343,61 @@ function createAdminSessionResponse(res: Response, message: string) {
   });
 }
 
-// GET: Check whether Admin access is configured or ready for one-time first-run setup
+function getFirebaseProjectId(): string {
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      return String(cfg.projectId || '').trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+async function authorizeOwnerOrAdmin(req: Request): Promise<{ ok: boolean; source?: 'admin_session' | 'owner_google'; email?: string }> {
+  const { token } = extractSessionToken(req);
+  if (token && activeSessions.has(token)) {
+    const sess = activeSessions.get(token)!;
+    if (sess.role === 'admin' && sess.expiresAt > Date.now()) {
+      return { ok: true, source: 'admin_session', email: sess.email };
+    }
+  }
+  const authHeader = req.headers.authorization;
+  const rawBearer = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const idToken = rawBearer || (typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '');
+  if (idToken && idToken.includes('.')) {
+    const verified = await verifyFirebaseOwnerIdToken(idToken, getFirebaseProjectId());
+    if (verified.valid) {
+      return { ok: true, source: 'owner_google', email: verified.email };
+    }
+  }
+  return { ok: false };
+}
+
+// GET: Check whether Admin access code is configured (never triggers public setup wizard!)
 app.get('/api/auth/admin-status', (_req: Request, res: Response) => {
   const status = getAdminAuthStatus();
   return res.json({
-    ...status,
+    configured: status.configured,
+    needsSetup: false, // Never prompt public visitors to create an admin password
+    source: status.source,
     minPasswordLength: ADMIN_MIN_PASSWORD_LEN,
   });
 });
 
-// POST: One-time first-run Admin password claim (locks permanently once claimed or when ADMIN_ACCESS_CODE is set)
-app.post('/api/auth/admin-setup', (req: Request, res: Response) => {
-  const clientIp = getClientIp(req);
-  const status = getAdminAuthStatus();
-
-  if (!status.needsSetup) {
+// POST: Owner-only Admin access code setup / rotation (strictly blocked for anonymous callers)
+app.post('/api/auth/admin-setup', async (req: Request, res: Response) => {
+  const authz = await authorizeOwnerOrAdmin(req);
+  if (!authz.ok) {
     return res.status(403).json({
       success: false,
-      error:
-        status.source === 'env'
-          ? 'Admin access code is already configured on the server via ADMIN_ACCESS_CODE.'
-          : 'Admin password has already been claimed. Please sign in with your admin password.',
+      error: 'Only the verified platform owner can configure or update the admin access code.',
     });
   }
 
+  const clientIp = getClientIp(req);
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const password = typeof body.password === 'string' ? body.password.trim() : '';
   const confirmPassword = typeof body.confirmPassword === 'string' ? body.confirmPassword.trim() : '';
@@ -334,28 +417,16 @@ app.post('/api/auth/admin-setup', (req: Request, res: Response) => {
   }
 
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const salt = crypto.randomBytes(32).toString('hex');
-    const hash = hashAdminSecret(password, salt);
+    const hash = await hashPasswordArgon2id(password);
     const record: StoredAdminCredentials = {
-      salt,
       hash,
+      algorithm: 'argon2id',
       claimedAt: new Date().toISOString(),
     };
-    // Atomic exclusive create (flag: 'wx') prevents concurrent double-claims
-    fs.writeFileSync(ADMIN_CREDS_FILE, JSON.stringify(record, null, 2), {
-      encoding: 'utf8',
-      flag: 'wx',
-      mode: 0o600,
-    });
+    writeJsonAtomic(ADMIN_CREDS_FILE, record, 0o600);
+    logger.info('admin_access_code_updated_by_owner', { source: authz.source });
   } catch (err: any) {
-    if (err?.code === 'EEXIST') {
-      return res.status(403).json({
-        success: false,
-        error: 'Admin password has already been claimed. Please sign in with your admin password.',
-      });
-    }
-    console.error('Failed to persist claimed admin credentials:', err?.message || err);
+    logger.error('admin_creds_persist_failed', { error: err?.message || String(err) });
     return res.status(500).json({
       success: false,
       error: 'Failed to save admin password securely on the server. Please try again.',
@@ -363,11 +434,28 @@ app.post('/api/auth/admin-setup', (req: Request, res: Response) => {
   }
 
   clearRateLimit(clientIp);
-  return createAdminSessionResponse(res, 'Admin password created and authorized successfully.');
+  return createAdminSessionResponse(
+    res,
+    getEnvAdminCode()
+      ? 'Saved backup code. Note: ADMIN_ACCESS_CODE environment variable currently takes priority.'
+      : 'Admin access code saved securely.'
+  );
+});
+
+// POST: Verified Owner Google Sign-In -> Admin Session (prevents lockouts after server restarts)
+app.post('/api/auth/owner-admin-login', async (req: Request, res: Response) => {
+  const authz = await authorizeOwnerOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({
+      success: false,
+      error: 'This Google account is not authorized as a platform administrator.',
+    });
+  }
+  return createAdminSessionResponse(res, 'Owner admin session verified.');
 });
 
 // POST: Verify Role Access Code (Teacher / Admin)
-app.post('/api/auth/verify-role-code', (req: Request, res: Response) => {
+app.post('/api/auth/verify-role-code', async (req: Request, res: Response) => {
   const clientIp = getClientIp(req);
   const rateLimitStatus = checkRateLimit(clientIp);
 
@@ -401,11 +489,11 @@ app.post('/api/auth/verify-role-code', (req: Request, res: Response) => {
       if (!claimed) {
         return res.status(503).json({
           success: false,
-          needsSetup: true,
-          error: 'No admin password is set yet. Create your admin password right here or set ADMIN_ACCESS_CODE in server environment variables.',
+          needsSetup: false,
+          error: 'Admin access code is not configured yet. Please sign in with the owner Google account to set it in Profile, or add ADMIN_ACCESS_CODE in server environment variables.',
         });
       }
-      authorized = verifyClaimedAdminSecret(cleanCode, claimed);
+      authorized = await verifyClaimedAdminSecret(cleanCode, claimed);
     }
 
     if (authorized) {
@@ -440,10 +528,9 @@ app.post('/api/auth/verify-role-code', (req: Request, res: Response) => {
   return res.status(400).json({ success: false, error: 'Unrecognized role type specified.' });
 });
 
-// POST: Verify Session Token (Restores teacher/admin session upon refresh)
+// POST: Verify Session Token (Restores teacher/admin session via Bearer token or HttpOnly cookie)
 app.post('/api/auth/verify-session', (req: Request, res: Response) => {
-  const authHeader = req.headers.authorization;
-  const token = req.body?.token || (authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null);
+  const { token } = extractSessionToken(req);
 
   if (!token) {
     return res.status(401).json({ valid: false, error: 'Session token required.' });
@@ -498,14 +585,14 @@ app.post('/api/auth/verify-session', (req: Request, res: Response) => {
   });
 });
 
-// POST: Secure Logout Session
+// POST: Secure Logout Session (invalidates server session + clears HttpOnly cookie)
 app.post('/api/auth/logout', (req: Request, res: Response) => {
-  const authHeader = req.headers.authorization;
-  const token = req.body?.token || (authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null);
+  const { token } = extractSessionToken(req);
 
   if (token) {
     activeSessions.delete(token);
   }
+  clearSecureSessionCookie(res);
 
   return res.json({ success: true, message: 'Logged out successfully.' });
 });
@@ -533,12 +620,15 @@ app.post('/api/upload/media', async (req: Request, res: Response) => {
 
     // Detect MIME type from data URL header if caller didn't pass mimeType explicitly
     const headerMatch = rawPayload.match(/^data:([a-zA-Z0-9/+.-]+);base64,/);
-    const resolvedMime = String(mimeType || headerMatch?.[1] || '').toLowerCase();
+    let resolvedMime = String(mimeType || headerMatch?.[1] || '').toLowerCase();
     const cleanBase64 = rawPayload.replace(/^data:[a-zA-Z0-9/+.-]+;base64,/, '');
-    const buffer = Buffer.from(cleanBase64, 'base64');
+    let buffer = Buffer.from(cleanBase64, 'base64');
     if (buffer.length === 0) {
       return res.status(400).json({ error: 'Empty media payload.' });
     }
+
+    const originalBytes = buffer.length;
+    let convertedToWebp = false;
 
     const extFromMime: Record<string, string> = {
       'image/png': '.png',
@@ -560,7 +650,28 @@ app.post('/api/upload/media', async (req: Request, res: Response) => {
     };
     const rawExt = path.extname(String(fileName || '')).toLowerCase();
     const allowedExts = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.webm', '.mp4', '.m4a', '.pdf', '.txt', '.csv', '.doc', '.docx', '.ppt', '.pptx'];
-    const ext = allowedExts.includes(rawExt) ? rawExt : (extFromMime[resolvedMime] || '.png');
+    let ext = allowedExts.includes(rawExt) ? rawExt : (extFromMime[resolvedMime] || '.png');
+
+    // Automatically convert raster photos (JPEG/PNG) to smaller WebP format using sharp
+    const shouldConvertWebP =
+      req.body?.convertWebP !== false &&
+      (resolvedMime === 'image/jpeg' || resolvedMime === 'image/jpg' || resolvedMime === 'image/png' || ext === '.jpg' || ext === '.jpeg' || ext === '.png');
+    if (shouldConvertWebP) {
+      try {
+        const webpBuf = await sharp(buffer)
+          .rotate()
+          .webp({ quality: 82, effort: 4 })
+          .toBuffer();
+        if (webpBuf.length > 0 && webpBuf.length <= buffer.length * 1.05) {
+          buffer = Buffer.from(webpBuf);
+          resolvedMime = 'image/webp';
+          ext = '.webp';
+          convertedToWebp = true;
+        }
+      } catch (imgErr) {
+        logger.debug('webp_conversion_skipped', { reason: String((imgErr as Error)?.message || imgErr) });
+      }
+    }
 
     const safeName = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
     const filePath = path.resolve(targetFolder, safeName);
@@ -568,17 +679,31 @@ app.post('/api/upload/media', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Invalid target file path.' });
     }
 
-    // Upload to Supabase Storage first if SUPABASE_SECRET_KEY is configured; otherwise persist locally
-    const supabaseUrl = await uploadBufferToSupabaseStorage({
-      bucket: safeFolder,
-      objectPath: safeName,
-      buffer,
-      contentType: resolvedMime || 'application/octet-stream',
-    });
+    // Upload to Supabase Storage first if configured (protected by circuit breaker + timeout)
+    const supabaseUrl = await circuitBreakers.supabase
+      .execute(
+        () =>
+          withTimeout(
+            () =>
+              uploadBufferToSupabaseStorage({
+                bucket: safeFolder,
+                objectPath: safeName,
+                buffer,
+                contentType: resolvedMime || 'application/octet-stream',
+              }),
+            15000,
+            'supabase_upload'
+          ),
+        () => null
+      )
+      .catch(() => null);
+
     if (supabaseUrl) {
       return res.json({
         url: supabaseUrl,
         size: buffer.length,
+        originalSize: originalBytes,
+        convertedToWebp,
         mimeType: resolvedMime || undefined,
         fileName: safeName,
         provider: 'supabase',
@@ -590,20 +715,383 @@ app.post('/api/upload/media', async (req: Request, res: Response) => {
     return res.json({
       url: publicUrl,
       size: buffer.length,
+      originalSize: originalBytes,
+      convertedToWebp,
       mimeType: resolvedMime || undefined,
       fileName: safeName,
       provider: 'local',
     });
   } catch (error: any) {
-    console.error('Media upload error:', error);
+    logger.error('media_upload_error', { error: error?.message || String(error) });
     return res.status(500).json({ error: error?.message || 'Failed to persist media file.' });
   }
 });
 
 // Read-only Supabase health & configuration endpoint (never exposes secrets)
 app.get('/api/supabase/health', async (_req: Request, res: Response) => {
-  const health = await getSupabaseHealth();
+  const health = await circuitBreakers.supabase.execute(
+    () => withTimeout(() => getSupabaseHealth(), 5000, 'supabase_health'),
+    () => ({
+      ok: false,
+      url: '',
+      authReachable: false,
+      jwksReachable: false,
+      storageServerUploadsEnabled: false,
+    })
+  );
   return res.json(health);
+});
+
+// ================= Study Library Persistent Store (Folders, Materials/PDFs, Quizzes) =================
+interface DeletedLibraryRecord {
+  id: string;
+  fullyDeletedAt: string;
+  fileUrl?: string;
+}
+
+interface LibraryStore {
+  subjectFolders: any[];
+  chapterFolders: any[];
+  materials: any[];
+  quizzes: any[];
+  deletedIds: string[];
+  deletedRecords: DeletedLibraryRecord[];
+}
+
+const LIBRARY_STORE_FILE = path.join(DATA_DIR, 'library_store.json');
+const MAX_DELETED_IDS = 500;
+const AUTO_PURGE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const libraryStore: LibraryStore = {
+  subjectFolders: [],
+  chapterFolders: [],
+  materials: [],
+  quizzes: [],
+  deletedIds: [],
+  deletedRecords: [],
+};
+
+function loadPersistedLibrary() {
+  try {
+    const parsed = readJsonWithRollback<Partial<LibraryStore>>(LIBRARY_STORE_FILE, {});
+    if (parsed && typeof parsed === 'object') {
+      libraryStore.subjectFolders = Array.isArray(parsed.subjectFolders) ? parsed.subjectFolders : [];
+      libraryStore.chapterFolders = Array.isArray(parsed.chapterFolders) ? parsed.chapterFolders : [];
+      libraryStore.materials = Array.isArray(parsed.materials) ? parsed.materials : [];
+      libraryStore.quizzes = Array.isArray(parsed.quizzes) ? parsed.quizzes : [];
+      libraryStore.deletedIds = Array.isArray(parsed.deletedIds)
+        ? parsed.deletedIds.map(String).slice(-MAX_DELETED_IDS)
+        : [];
+      libraryStore.deletedRecords = Array.isArray(parsed.deletedRecords)
+        ? parsed.deletedRecords.filter((r: any) => r && typeof r.id === 'string' && typeof r.fullyDeletedAt === 'string').slice(-MAX_DELETED_IDS)
+        : [];
+    }
+  } catch (err) {
+    logger.warn('library_store_load_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+function savePersistedLibrary() {
+  try {
+    writeJsonAtomic(LIBRARY_STORE_FILE, libraryStore);
+  } catch (err) {
+    logger.warn('library_store_persist_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+function isSafeLibraryId(raw: unknown): raw is string {
+  return typeof raw === 'string' && /^[a-zA-Z0-9_\-:.]{1,120}$/.test(raw);
+}
+
+function stripUndefinedFields<T extends Record<string, any>>(obj: T): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+function markLibraryDeleted(id: string, fileUrl?: string) {
+  const nowIso = new Date().toISOString();
+  if (!libraryStore.deletedIds.includes(id)) {
+    libraryStore.deletedIds.push(id);
+    if (libraryStore.deletedIds.length > MAX_DELETED_IDS) {
+      libraryStore.deletedIds = libraryStore.deletedIds.slice(-MAX_DELETED_IDS);
+    }
+  }
+  const existingIdx = libraryStore.deletedRecords.findIndex((r) => r.id === id);
+  const record: DeletedLibraryRecord = {
+    id,
+    fullyDeletedAt: nowIso,
+    ...(typeof fileUrl === 'string' && fileUrl.startsWith('/uploads/') ? { fileUrl } : {}),
+  };
+  if (existingIdx >= 0) {
+    libraryStore.deletedRecords[existingIdx] = { ...libraryStore.deletedRecords[existingIdx], ...record };
+  } else {
+    libraryStore.deletedRecords.push(record);
+    if (libraryStore.deletedRecords.length > MAX_DELETED_IDS) {
+      libraryStore.deletedRecords = libraryStore.deletedRecords.slice(-MAX_DELETED_IDS);
+    }
+  }
+}
+
+function unmarkLibraryDeleted(id: string) {
+  const idx = libraryStore.deletedIds.indexOf(id);
+  if (idx >= 0) libraryStore.deletedIds.splice(idx, 1);
+  libraryStore.deletedRecords = libraryStore.deletedRecords.filter((r) => r.id !== id);
+}
+
+function removeUploadedFileSafely(publicUrl?: string) {
+  if (!publicUrl || typeof publicUrl !== 'string' || !publicUrl.startsWith('/uploads/')) return;
+  try {
+    const relPath = publicUrl.slice('/uploads/'.length).replace(/^\/+/, '');
+    const resolved = path.resolve(UPLOADS_DIR, relPath);
+    if (!resolved.startsWith(UPLOADS_DIR + path.sep)) return;
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      fs.unlinkSync(resolved);
+    }
+  } catch (err) {
+    logger.warn('upload_purge_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+function runDeletedDataPurge() {
+  try {
+    const cutoff = Date.now() - AUTO_PURGE_MAX_AGE_MS;
+    const expiredRecords = libraryStore.deletedRecords.filter((r) => {
+      const ts = Date.parse(r.fullyDeletedAt);
+      return Number.isNaN(ts) || ts <= cutoff;
+    });
+
+    if (expiredRecords.length > 0) {
+      const expiredIds = new Set(expiredRecords.map((r) => r.id));
+      for (const rec of expiredRecords) {
+        if (rec.fileUrl) removeUploadedFileSafely(rec.fileUrl);
+      }
+      libraryStore.deletedRecords = libraryStore.deletedRecords.filter((r) => !expiredIds.has(r.id));
+      libraryStore.deletedIds = libraryStore.deletedIds.filter((id) => !expiredIds.has(id));
+      savePersistedLibrary();
+    }
+
+    const doubtPurge = teacherAssignmentService.purgeFullyDeletedDoubts(AUTO_PURGE_MAX_AGE_MS);
+    if (expiredRecords.length > 0 || doubtPurge.purgedDoubts > 0) {
+      logger.info('auto_purge_completed', {
+        purgedLibraryRecords: expiredRecords.length,
+        purgedDoubts: doubtPurge.purgedDoubts,
+        purgedSolutions: doubtPurge.purgedSolutions,
+      });
+    }
+  } catch (err) {
+    logger.warn('auto_purge_error', { error: String((err as Error)?.message || err) });
+  }
+}
+
+function upsertLibraryItem(list: any[], item: Record<string, any>) {
+  const idx = list.findIndex((x) => x.id === item.id);
+  if (idx >= 0) {
+    list[idx] = { ...list[idx], ...item };
+    return list[idx];
+  }
+  list.unshift(item);
+  return item;
+}
+
+function requireLibraryEditor(req: Request, res: Response) {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'teacher' && actor.role !== 'admin') {
+    res.status(403).json({ error: 'Only teachers or admins can modify the Study Library.' });
+    return null;
+  }
+  return actor;
+}
+
+loadPersistedLibrary();
+// Run permanent cleanup for 24h+ fully deleted records on startup and every hour
+runDeletedDataPurge();
+setInterval(runDeletedDataPurge, 60 * 60 * 1000).unref?.();
+
+app.get('/api/library/sync', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json({
+    ok: true,
+    subjectFolders: libraryStore.subjectFolders,
+    chapterFolders: libraryStore.chapterFolders,
+    materials: libraryStore.materials,
+    quizzes: libraryStore.quizzes,
+    deletedIds: libraryStore.deletedIds,
+  });
+});
+
+app.post('/api/library/materials', (req: Request, res: Response) => {
+  if (!requireLibraryEditor(req, res)) return;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const id = isSafeLibraryId(body.id) ? body.id : `mat-${Date.now()}`;
+  const item = stripUndefinedFields({
+    ...body,
+    id,
+    createdAt: typeof body.createdAt === 'string' ? body.createdAt : new Date().toISOString(),
+  });
+  if (!item.title || typeof item.title !== 'string') {
+    return res.status(400).json({ error: 'Material title is required.' });
+  }
+  unmarkLibraryDeleted(id);
+  const saved = upsertLibraryItem(libraryStore.materials, item);
+  savePersistedLibrary();
+  return res.json({ ok: true, material: saved });
+});
+
+app.patch('/api/library/materials/:id', (req: Request, res: Response) => {
+  if (!requireLibraryEditor(req, res)) return;
+  const { id } = req.params;
+  if (!isSafeLibraryId(id)) return res.status(400).json({ error: 'Invalid material ID.' });
+  const updates = stripUndefinedFields(req.body && typeof req.body === 'object' ? req.body : {});
+  delete updates.id;
+  const idx = libraryStore.materials.findIndex((m) => m.id === id);
+  if (idx >= 0) {
+    libraryStore.materials[idx] = { ...libraryStore.materials[idx], ...updates, updatedAt: new Date().toISOString() };
+  } else {
+    libraryStore.materials.unshift({ id, ...updates, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+  }
+  unmarkLibraryDeleted(id);
+  savePersistedLibrary();
+  return res.json({ ok: true, material: libraryStore.materials.find((m) => m.id === id) });
+});
+
+app.delete('/api/library/materials/:id', (req: Request, res: Response) => {
+  if (!requireLibraryEditor(req, res)) return;
+  const { id } = req.params;
+  if (!isSafeLibraryId(id)) return res.status(400).json({ error: 'Invalid material ID.' });
+  const existing = libraryStore.materials.find((m) => m.id === id);
+  libraryStore.materials = libraryStore.materials.filter((m) => m.id !== id);
+  markLibraryDeleted(id, typeof existing?.fileUrl === 'string' ? existing.fileUrl : undefined);
+  savePersistedLibrary();
+  return res.json({ ok: true, id });
+});
+
+app.post('/api/library/folders/subject', (req: Request, res: Response) => {
+  if (!requireLibraryEditor(req, res)) return;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const id = isSafeLibraryId(body.id) ? body.id : `subj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const nowIso = new Date().toISOString();
+  const folder = stripUndefinedFields({
+    ...body,
+    id,
+    createdAt: typeof body.createdAt === 'string' ? body.createdAt : nowIso,
+    updatedAt: nowIso,
+  });
+  if (!folder.name || typeof folder.name !== 'string') {
+    return res.status(400).json({ error: 'Subject folder name is required.' });
+  }
+  unmarkLibraryDeleted(id);
+  const saved = upsertLibraryItem(libraryStore.subjectFolders, folder);
+  savePersistedLibrary();
+  return res.json({ ok: true, folder: saved });
+});
+
+app.patch('/api/library/folders/subject/:id', (req: Request, res: Response) => {
+  if (!requireLibraryEditor(req, res)) return;
+  const { id } = req.params;
+  if (!isSafeLibraryId(id)) return res.status(400).json({ error: 'Invalid folder ID.' });
+  const updates = stripUndefinedFields(req.body && typeof req.body === 'object' ? req.body : {});
+  delete updates.id;
+  const idx = libraryStore.subjectFolders.findIndex((f) => f.id === id);
+  if (idx >= 0) {
+    libraryStore.subjectFolders[idx] = { ...libraryStore.subjectFolders[idx], ...updates, updatedAt: new Date().toISOString() };
+  } else {
+    libraryStore.subjectFolders.unshift({ id, ...updates, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+  }
+  unmarkLibraryDeleted(id);
+  savePersistedLibrary();
+  return res.json({ ok: true, folder: libraryStore.subjectFolders.find((f) => f.id === id) });
+});
+
+app.delete('/api/library/folders/subject/:id', (req: Request, res: Response) => {
+  if (!requireLibraryEditor(req, res)) return;
+  const { id } = req.params;
+  if (!isSafeLibraryId(id)) return res.status(400).json({ error: 'Invalid folder ID.' });
+  const childChapterIds = libraryStore.chapterFolders
+    .filter((c) => c.subjectFolderId === id)
+    .map((c) => String(c.id));
+  libraryStore.subjectFolders = libraryStore.subjectFolders.filter((f) => f.id !== id);
+  libraryStore.chapterFolders = libraryStore.chapterFolders.filter((c) => c.subjectFolderId !== id);
+  markLibraryDeleted(id);
+  childChapterIds.forEach((cid) => markLibraryDeleted(cid));
+  savePersistedLibrary();
+  return res.json({ ok: true, id, deletedChapterIds: childChapterIds });
+});
+
+app.post('/api/library/folders/chapter', (req: Request, res: Response) => {
+  if (!requireLibraryEditor(req, res)) return;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const id = isSafeLibraryId(body.id) ? body.id : `chap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const nowIso = new Date().toISOString();
+  const folder = stripUndefinedFields({
+    ...body,
+    id,
+    createdAt: typeof body.createdAt === 'string' ? body.createdAt : nowIso,
+    updatedAt: nowIso,
+  });
+  if (!folder.name || typeof folder.name !== 'string') {
+    return res.status(400).json({ error: 'Chapter folder name is required.' });
+  }
+  unmarkLibraryDeleted(id);
+  const saved = upsertLibraryItem(libraryStore.chapterFolders, folder);
+  savePersistedLibrary();
+  return res.json({ ok: true, folder: saved });
+});
+
+app.patch('/api/library/folders/chapter/:id', (req: Request, res: Response) => {
+  if (!requireLibraryEditor(req, res)) return;
+  const { id } = req.params;
+  if (!isSafeLibraryId(id)) return res.status(400).json({ error: 'Invalid chapter folder ID.' });
+  const updates = stripUndefinedFields(req.body && typeof req.body === 'object' ? req.body : {});
+  delete updates.id;
+  const idx = libraryStore.chapterFolders.findIndex((c) => c.id === id);
+  if (idx >= 0) {
+    libraryStore.chapterFolders[idx] = { ...libraryStore.chapterFolders[idx], ...updates, updatedAt: new Date().toISOString() };
+  } else {
+    libraryStore.chapterFolders.unshift({ id, ...updates, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+  }
+  unmarkLibraryDeleted(id);
+  savePersistedLibrary();
+  return res.json({ ok: true, folder: libraryStore.chapterFolders.find((c) => c.id === id) });
+});
+
+app.delete('/api/library/folders/chapter/:id', (req: Request, res: Response) => {
+  if (!requireLibraryEditor(req, res)) return;
+  const { id } = req.params;
+  if (!isSafeLibraryId(id)) return res.status(400).json({ error: 'Invalid chapter folder ID.' });
+  libraryStore.chapterFolders = libraryStore.chapterFolders.filter((c) => c.id !== id);
+  markLibraryDeleted(id);
+  savePersistedLibrary();
+  return res.json({ ok: true, id });
+});
+
+app.post('/api/library/quizzes', (req: Request, res: Response) => {
+  if (!requireLibraryEditor(req, res)) return;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const id = isSafeLibraryId(body.id) ? body.id : `quiz-${Date.now()}`;
+  const quiz = stripUndefinedFields({
+    ...body,
+    id,
+    createdAt: typeof body.createdAt === 'string' ? body.createdAt : new Date().toISOString(),
+  });
+  if (!quiz.title || typeof quiz.title !== 'string') {
+    return res.status(400).json({ error: 'Quiz title is required.' });
+  }
+  unmarkLibraryDeleted(id);
+  const saved = upsertLibraryItem(libraryStore.quizzes, quiz);
+  savePersistedLibrary();
+  return res.json({ ok: true, quiz: saved });
+});
+
+app.delete('/api/library/quizzes/:id', (req: Request, res: Response) => {
+  if (!requireLibraryEditor(req, res)) return;
+  const { id } = req.params;
+  if (!isSafeLibraryId(id)) return res.status(400).json({ error: 'Invalid quiz ID.' });
+  libraryStore.quizzes = libraryStore.quizzes.filter((q) => q.id !== id);
+  markLibraryDeleted(id);
+  savePersistedLibrary();
+  return res.json({ ok: true, id });
 });
 
 // Binary Media Upload Endpoint (Stores recordings directly as binary files — never Base64)
@@ -633,6 +1121,12 @@ app.post(
           return res.status(403).json({ error: 'Only teachers or admins can upload class recordings.' });
         }
       }
+      if (folder === 'materials') {
+        const actor = resolveRequesterRole(req);
+        if (actor.role !== 'teacher' && actor.role !== 'admin') {
+          return res.status(403).json({ error: 'Only teachers or admins can upload study materials.' });
+        }
+      }
       const targetFolder = path.resolve(UPLOADS_DIR, folder);
       if (!targetFolder.startsWith(UPLOADS_DIR + path.sep)) {
         return res.status(400).json({ error: 'Invalid upload folder.' });
@@ -643,7 +1137,22 @@ app.post(
 
       const rawMime = String(req.headers['content-type'] || 'video/webm').split(';')[0].trim().toLowerCase();
       const mimeType = rawMime || 'video/webm';
+      const rawFileName = String(req.query.fileName || '').toLowerCase();
+      const isPdfRequest = mimeType === 'application/pdf' || (folder === 'materials' && rawFileName.endsWith('.pdf'));
+
+      if (isPdfRequest) {
+        const MAX_PDF_BYTES = 100 * 1024 * 1024;
+        if (buffer.length > MAX_PDF_BYTES) {
+          return res.status(413).json({ error: 'PDF file must be 100 MB or smaller.' });
+        }
+        // Verify PDF magic header (%PDF-) to prevent disguised non-PDF uploads
+        if (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+          return res.status(400).json({ error: 'Invalid PDF file. Please upload a valid .pdf document.' });
+        }
+      }
+
       const extMap: Record<string, string> = {
+        'application/pdf': '.pdf',
         'video/webm': '.webm',
         'video/mp4': '.mp4',
         'video/x-matroska': '.mkv',
@@ -651,9 +1160,9 @@ app.post(
         'video/ogg': '.ogv',
         'audio/webm': '.webm',
         'audio/mp4': '.m4a',
-        'application/octet-stream': '.webm',
+        'application/octet-stream': isPdfRequest ? '.pdf' : '.webm',
       };
-      const ext = extMap[mimeType] || (mimeType.includes('mp4') ? '.mp4' : '.webm');
+      const ext = isPdfRequest ? '.pdf' : (extMap[mimeType] || (mimeType.includes('mp4') ? '.mp4' : '.webm'));
       const safeName = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
       const filePath = path.resolve(targetFolder, safeName);
       if (!filePath.startsWith(targetFolder + path.sep)) {
@@ -1405,6 +1914,8 @@ app.post('/api/live/classes/schedule', (req: Request, res: Response) => {
       batchId: classData.batchId || 'Batch 2026 - Academic Scholars',
       subjectId: classData.subjectId || 'physics',
       subjectName: classData.subjectName || 'Physics',
+      ...(classData.subjectFolderId ? { subjectFolderId: String(classData.subjectFolderId) } : {}),
+      ...(classData.chapterFolderId ? { chapterFolderId: String(classData.chapterFolderId) } : {}),
       chapterTitle: classData.chapterTitle || 'Core Concepts',
       scheduledDate: classData.scheduledDate,
       scheduledStartAt: classData.scheduledStartAt || `${classData.scheduledDate}T17:00:00.000Z`,
@@ -1430,8 +1941,18 @@ app.post('/api/live/classes/schedule', (req: Request, res: Response) => {
   }
 });
 
-app.get('/api/live/classes', (_req: Request, res: Response) => {
-  return res.json({ liveClasses: serverLiveClasses });
+app.get('/api/live/classes', async (req: Request, res: Response) => {
+  const pageParams = parsePagination(req.query as Record<string, unknown>, 25, 100);
+  const cacheKey = `live:classes:${pageParams.page}:${pageParams.limit}:${pageParams.requested ? 'p' : 'all'}`;
+  const { value, hit } = await cacheService.getOrSet(cacheKey, 15, () => {
+    if (pageParams.requested) {
+      const paginated = paginateArray(serverLiveClasses, pageParams);
+      return { liveClasses: paginated.items, pagination: paginated.pagination };
+    }
+    return { liveClasses: serverLiveClasses, total: serverLiveClasses.length };
+  });
+  res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
+  return res.json(value);
 });
 
 // Public single-class lookup for guest student invite links (even unpublished/testing classes)
@@ -1460,18 +1981,70 @@ app.get('/api/live/classes/:id', (req: Request, res: Response) => {
   return res.json({ liveClass: found });
 });
 
-// Server-side Gemini AI clients (Interactions API)
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+// Dynamic server-side Gemini API key resolution (supports GEMINI_API_KEY and common aliases)
+const GEMINI_ENV_CANDIDATES = [
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_GEMINI_API_KEY',
+  'GEMINI_KEY',
+  'GEMINI',
+  'Gemini',
+  'Gemini API key',
+  'GEMINI API KEY',
+] as const;
 
-// Audio transcription and TTS use v1beta endpoint
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+function sanitizeEnvSecret(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw.trim().replace(/^(['"])([\s\S]*)\1$/, '$2').trim();
+}
+
+function resolveGeminiApiKey(): { key: string; source: string | null } {
+  for (const name of GEMINI_ENV_CANDIDATES) {
+    const val = sanitizeEnvSecret(process.env[name]);
+    if (val) return { key: val, source: name };
+  }
+  // Case-insensitive normalized fallback (handles typos like "gemini_api_key" or "Gemini API Key")
+  for (const envName of Object.keys(process.env)) {
+    const normalized = envName.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (
+      normalized === 'geminiapikey' ||
+      normalized === 'googlegeminiapikey' ||
+      normalized === 'geminikey' ||
+      normalized === 'gemini' ||
+      normalized === 'googleapikey'
+    ) {
+      const val = sanitizeEnvSecret(process.env[envName]);
+      if (val) return { key: val, source: envName };
+    }
+  }
+  return { key: '', source: null };
+}
+
+let cachedAiKey = '';
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedAudioAiClient: GoogleGenAI | null = null;
+
+function getAiClient(): GoogleGenAI {
+  const { key } = resolveGeminiApiKey();
+  if (!cachedAiClient || cachedAiKey !== key) {
+    cachedAiKey = key;
+    cachedAiClient = new GoogleGenAI({
+      apiKey: key || undefined,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    cachedAudioAiClient = new GoogleGenAI({
+      apiKey: key || undefined,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return cachedAiClient;
+}
+
+function getAudioAiClient(): GoogleGenAI {
+  getAiClient();
+  return cachedAudioAiClient!;
+}
 
 const GEMINI_CANDIDATE_MODELS = ['gemini-helium', 'gemini-3.5-flash-lite'] as const;
 const GEMINI_FAST_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
@@ -1481,7 +2054,7 @@ type GeminiInputBlock =
   | { type: 'image'; mime_type: string; data: string };
 
 function isGeminiConfigured(): boolean {
-  return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim());
+  return Boolean(resolveGeminiApiKey().key);
 }
 
 function formatGeminiServerError(err: any): { status: number; message: string; isKeyError: boolean } {
@@ -1498,7 +2071,7 @@ function formatGeminiServerError(err: any): { status: number; message: string; i
       status: 503,
       isKeyError: true,
       message:
-        'Gemini API key valid nahi hai ya expire ho chuki hai. Kripya Settings > Secrets panel mein apni valid GEMINI_API_KEY update karein.',
+        'Gemini API key valid nahi hai ya expire ho chuki hai. Kripya Settings > Secrets (ya Render Environment) mein GEMINI_API_KEY update karein (standard Google AI Studio key AIza... se shuru hoti hai).',
     };
   }
 
@@ -1507,7 +2080,7 @@ function formatGeminiServerError(err: any): { status: number; message: string; i
       status: 403,
       isKeyError: true,
       message:
-        'Is GEMINI_API_KEY ko Gemini API permission nahi hai. Settings > Secrets panel mein key check karein.',
+        'Is GEMINI_API_KEY ko Gemini API permission nahi hai. Kripya Settings > Secrets (ya Render Environment) mein key check karein.',
     };
   }
 
@@ -1569,7 +2142,7 @@ async function callGeminiInteraction(params: {
         requestBody.generation_config = { thinking_level: params.thinkingLevel };
       }
 
-      const interaction = await ai.interactions.create(requestBody as any);
+      const interaction = await getAiClient().interactions.create(requestBody as any);
       const outputText = interaction.output_text?.trim();
       if (outputText) {
         return outputText;
@@ -2014,7 +2587,7 @@ app.post('/api/ai/transcribe', async (req: Request, res: Response) => {
     }
     const cleanBase64 = String(audioBase64).replace(/^data:[a-zA-Z0-9/+.;=-]+;base64,/, '');
     const normalizedMime = String(mimeType || 'audio/webm').split(';')[0].trim().toLowerCase() || 'audio/webm';
-    const interaction = await audioAi.interactions.create({
+    const interaction = await getAudioAiClient().interactions.create({
       model: 'gemini-3.5-transcribe',
       input: [
         {
@@ -2056,7 +2629,7 @@ app.post('/api/ai/tts', async (req: Request, res: Response) => {
     const allowedVoices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'];
     const selectedVoice = allowedVoices.includes(String(voice)) ? String(voice) : 'Kore';
 
-    const interaction = await audioAi.interactions.create({
+    const interaction = await getAudioAiClient().interactions.create({
       model: 'gemini-3.8-flash-lite-tts',
       input: [
         {
@@ -2185,24 +2758,40 @@ function getOrCreateLifecycle(classId: string): ServerClassLifecycle {
 }
 
 function resolveRequesterRole(req: Request): { role: 'admin' | 'teacher' | 'student'; uid: string; name: string } {
-  const authHeader = req.headers.authorization;
-  const bearer = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  if (bearer && activeSessions.has(bearer)) {
-    const sess = activeSessions.get(bearer)!;
+  const { token } = extractSessionToken(req);
+  if (token && activeSessions.has(token)) {
+    const sess = activeSessions.get(token)!;
     if (sess.expiresAt > Date.now()) {
       return { role: sess.role, uid: sess.uid, name: sess.displayName };
     }
+    activeSessions.delete(token);
   }
-  const bodyRole = String(req.body?.role || req.headers['x-edunova-role'] || 'student').toLowerCase();
-  const safeRole = bodyRole === 'admin' || bodyRole === 'teacher' ? bodyRole : 'student';
+  // Never trust client-supplied role headers or body fields for privilege elevation
   return {
-    role: safeRole,
-    uid: String(req.body?.userId || req.body?.actorId || 'anonymous'),
-    name: String(req.body?.userName || req.body?.actorName || safeRole),
+    role: 'student',
+    uid: typeof req.body?.userId === 'string' && /^[a-zA-Z0-9_\-:.@]{1,80}$/.test(req.body.userId)
+      ? req.body.userId
+      : 'anonymous',
+    name: typeof req.body?.userName === 'string' ? req.body.userName.slice(0, 60) : 'Student',
   };
 }
 
-// 1. System Health & Monitoring
+// 1. System Health, Readiness & Observability Probes
+app.get('/api/health/live', (_req: Request, res: Response) => {
+  return res.json({ status: 'alive', uptimeSeconds: Math.round(process.uptime()) });
+});
+
+app.get('/api/health/ready', (_req: Request, res: Response) => {
+  const mem = process.memoryUsage();
+  const heapUsedMb = Math.round((mem.heapUsed / (1024 * 1024)) * 100) / 100;
+  return res.json({
+    status: 'ready',
+    cacheMode: cacheService.getMode(),
+    heapUsedMb,
+    uptimeSeconds: Math.round(process.uptime()),
+  });
+});
+
 app.get('/api/health', (_req: Request, res: Response) => {
   const recordingsDir = path.resolve(UPLOADS_DIR, 'live_recordings');
   let recordingCount = 0;
@@ -2228,6 +2817,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
       concurrentStudents += c.activeParticipants.size;
     }
   });
+  const telemetry = getTelemetryStatus();
   return res.json({
     ok: true,
     uptimeSeconds: Math.round(process.uptime()),
@@ -2236,14 +2826,92 @@ app.get('/api/health', (_req: Request, res: Response) => {
     recordingFiles: recordingCount,
     recordingStorageMb: Math.round((storageBytes / (1024 * 1024)) * 100) / 100,
     aiConfigured: isGeminiConfigured(),
+    aiKeySource: resolveGeminiApiKey().source,
     sfuConfigured: Boolean(process.env.LIVEKIT_URL && process.env.LIVEKIT_API_KEY),
     turnConfigured: Boolean(process.env.TURN_SERVER_URLS),
+    compression: 'brotli',
+    cache: cacheService.getStats(),
+    p95LatencyMs: telemetry.latency.p95Ms,
+    otelExportEnabled: telemetry.otelExportEnabled,
+    circuitBreakers: {
+      gemini: circuitBreakers.gemini.getStatus().state,
+      supabase: circuitBreakers.supabase.getStatus().state,
+      livekit: circuitBreakers.livekit.getStatus().state,
+    },
+    backups: backupManager.getStatus(),
     relayEnabled: true,
     activeRelayRooms: relayRooms.size,
     stunServers: 6,
     topology: 'star-adaptive',
     timestamp: new Date().toISOString(),
   });
+});
+
+// Admin Ops Endpoints (Metrics, Jobs, Backups & Restore)
+app.get('/api/ops/metrics', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin authorization required.' });
+  }
+  return res.json({
+    telemetry: getTelemetryStatus(),
+    cache: cacheService.getStats(),
+    circuitBreakers: {
+      gemini: circuitBreakers.gemini.getStatus(),
+      supabase: circuitBreakers.supabase.getStatus(),
+      livekit: circuitBreakers.livekit.getStatus(),
+    },
+    queue: jobQueue.getStatus(),
+    backups: backupManager.getStatus(),
+    memoryMb: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 100) / 100,
+  });
+});
+
+app.get('/api/ops/jobs', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin authorization required.' });
+  }
+  return res.json(jobQueue.getStatus());
+});
+
+app.get('/api/ops/backups', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin authorization required.' });
+  }
+  return res.json({
+    status: backupManager.getStatus(),
+    snapshots: backupManager.listSnapshots(),
+  });
+});
+
+app.post('/api/ops/backups/run', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin authorization required.' });
+  }
+  const job = jobQueue.enqueue('manual_backup', async () => backupManager.createSnapshot('manual_admin'));
+  return res.status(202).json({ success: true, job });
+});
+
+app.post('/api/ops/backups/restore', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin authorization required.' });
+  }
+  const snapshotId = String(req.body?.snapshotId || '').trim();
+  if (!snapshotId) {
+    return res.status(400).json({ error: 'snapshotId is required.' });
+  }
+  try {
+    const result = backupManager.restoreSnapshot(snapshotId);
+    loadPersistedLiveClasses();
+    void cacheService.invalidatePrefix('live:classes');
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Restore failed.' });
+  }
 });
 
 // 2. Class Lifecycle APIs
@@ -2404,20 +3072,33 @@ app.post('/api/classes/:id/recording', (req: Request, res: Response) => {
   return res.json({ success: true, liveClass: serverLiveClasses.find((c) => c.id === classId) });
 });
 
-app.get('/api/classes/upcoming', (_req: Request, res: Response) => {
-  const classes = Array.from(classLifecycleMap.values()).map((c) => ({
-    classId: c.classId,
-    title: c.title,
-    subject: c.subject,
-    batchId: c.batchId,
-    status: c.status,
-    startTime: c.startTime,
-    endTime: c.endTime,
-    maxCapacity: c.maxCapacity,
-    activeParticipants: c.activeParticipants.size,
-    updatedAt: c.updatedAt,
-  }));
-  return res.json({ classes });
+app.get('/api/classes/upcoming', async (req: Request, res: Response) => {
+  const pageParams = parsePagination(req.query as Record<string, unknown>, 25, 100);
+  const { value, hit } = await cacheService.getOrSet(
+    `classes:upcoming:${pageParams.page}:${pageParams.limit}:${pageParams.requested ? 'p' : 'all'}`,
+    10,
+    () => {
+      const classes = Array.from(classLifecycleMap.values()).map((c) => ({
+        classId: c.classId,
+        title: c.title,
+        subject: c.subject,
+        batchId: c.batchId,
+        status: c.status,
+        startTime: c.startTime,
+        endTime: c.endTime,
+        maxCapacity: c.maxCapacity,
+        activeParticipants: c.activeParticipants.size,
+        updatedAt: c.updatedAt,
+      }));
+      if (pageParams.requested) {
+        const paginated = paginateArray(classes, pageParams);
+        return { classes: paginated.items, pagination: paginated.pagination };
+      }
+      return { classes };
+    }
+  );
+  res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
+  return res.json(value);
 });
 
 app.get('/api/classes/:id/status', (req: Request, res: Response) => {
@@ -2489,33 +3170,46 @@ app.post('/api/classes/:id/attendance', (req: Request, res: Response) => {
   return res.json({ success: true, record: item.attendance[actor.uid], event: ev });
 });
 
-// 3. Recordings Library APIs (reads real binary files from disk — no fake entries)
-app.get('/api/recordings', (_req: Request, res: Response) => {
-  const recordingsDir = path.resolve(UPLOADS_DIR, 'live_recordings');
-  const items: Array<{ id: string; fileName: string; url: string; sizeBytes: number; createdAt: string; status: string }> = [];
-  if (fs.existsSync(recordingsDir)) {
-    for (const fileName of fs.readdirSync(recordingsDir)) {
-      if (!/^[a-zA-Z0-9._-]+$/.test(fileName)) continue;
-      const fullPath = path.join(recordingsDir, fileName);
-      try {
-        const st = fs.statSync(fullPath);
-        if (!st.isFile()) continue;
-        const meta = recordingMetaMap.get(fileName);
-        items.push({
-          id: fileName,
-          fileName,
-          url: `/uploads/live_recordings/${encodeURIComponent(fileName)}`,
-          sizeBytes: st.size,
-          createdAt: st.birthtime.toISOString(),
-          status: meta?.status || 'READY',
-        });
-      } catch {
-        // ignore
+// 3. Recordings Library APIs (cached & paginated, reads real binary files from disk)
+app.get('/api/recordings', async (req: Request, res: Response) => {
+  const pageParams = parsePagination(req.query as Record<string, unknown>, 20, 100);
+  const { value, hit } = await cacheService.getOrSet(
+    `recordings:${pageParams.page}:${pageParams.limit}:${pageParams.requested ? 'p' : 'all'}`,
+    15,
+    () => {
+      const recordingsDir = path.resolve(UPLOADS_DIR, 'live_recordings');
+      const items: Array<{ id: string; fileName: string; url: string; sizeBytes: number; createdAt: string; status: string }> = [];
+      if (fs.existsSync(recordingsDir)) {
+        for (const fileName of fs.readdirSync(recordingsDir)) {
+          if (!/^[a-zA-Z0-9._-]+$/.test(fileName)) continue;
+          const fullPath = path.join(recordingsDir, fileName);
+          try {
+            const st = fs.statSync(fullPath);
+            if (!st.isFile()) continue;
+            const meta = recordingMetaMap.get(fileName);
+            items.push({
+              id: fileName,
+              fileName,
+              url: `/uploads/live_recordings/${encodeURIComponent(fileName)}`,
+              sizeBytes: st.size,
+              createdAt: st.birthtime.toISOString(),
+              status: meta?.status || 'READY',
+            });
+          } catch {
+            // ignore
+          }
+        }
       }
+      items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      if (pageParams.requested) {
+        const paginated = paginateArray(items, pageParams);
+        return { recordings: paginated.items, pagination: paginated.pagination };
+      }
+      return { recordings: items };
     }
-  }
-  items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  return res.json({ recordings: items });
+  );
+  res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
+  return res.json(value);
 });
 
 app.get('/api/recordings/:id', (req: Request, res: Response) => {
@@ -2547,9 +3241,15 @@ app.post('/api/recordings/:id/process', (req: Request, res: Response) => {
   if (!fullPath.startsWith(rootDir) || !fs.existsSync(fullPath)) {
     return res.status(404).json({ error: 'Recording file not found.' });
   }
-  recordingMetaMap.set(safeId, { id: safeId, status: 'READY', updatedAt: new Date().toISOString() });
-  emitClassEvent('recording.completed', String(req.body?.classId || safeId), actor.uid, { recordingId: safeId });
-  return res.json({ success: true, id: safeId, status: 'READY' });
+  recordingMetaMap.set(safeId, { id: safeId, status: 'PROCESSING', updatedAt: new Date().toISOString() });
+  void cacheService.invalidatePrefix('recordings:');
+  const job = jobQueue.enqueue('recording_process', async () => {
+    recordingMetaMap.set(safeId, { id: safeId, status: 'READY', updatedAt: new Date().toISOString() });
+    await cacheService.invalidatePrefix('recordings:');
+    emitClassEvent('recording.completed', String(req.body?.classId || safeId), actor.uid, { recordingId: safeId });
+    return { id: safeId, status: 'READY' };
+  });
+  return res.json({ success: true, id: safeId, status: 'READY', jobId: job.id });
 });
 
 // 4. AI Automatic Lecture Notes & Smart Whiteboard APIs (Gemini)
@@ -2825,6 +3525,11 @@ app.get('/api/admin/audit-logs', (req: Request, res: Response) => {
   const actor = resolveRequesterRole(req);
   if (actor.role !== 'admin') {
     return res.status(403).json({ error: 'Admin authorization required.' });
+  }
+  const pageParams = parsePagination(req.query as Record<string, unknown>, 50, 200);
+  if (pageParams.requested) {
+    const paginated = paginateArray(serverAuditLogs, pageParams);
+    return res.json({ logs: paginated.items, pagination: paginated.pagination });
   }
   return res.json({ logs: serverAuditLogs.slice(0, 100) });
 });
@@ -3106,11 +3811,33 @@ async function startServer() {
     });
   }
 
+  backupManager.startScheduled(Number(process.env.BACKUP_INTERVAL_MINUTES) || 60);
+
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`StudyFlow full-stack server running on http://0.0.0.0:${PORT}`);
+    logger.info('server_started', {
+      port: PORT,
+      nodeEnv: process.env.NODE_ENV || 'development',
+      cacheMode: cacheService.getMode(),
+      compression: 'brotli',
+    });
   });
+
+  // Graceful shutdown for zero-downtime horizontal scaling / container deploys
+  const shutdown = (signal: string) => {
+    logger.info('server_shutdown_started', { signal });
+    backupManager.stop();
+    httpServer.close(() => {
+      void cacheService.close().finally(() => {
+        logger.info('server_shutdown_complete', { signal });
+        process.exit(0);
+      });
+    });
+    setTimeout(() => process.exit(0), 8000).unref?.();
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  logger.error('server_start_failed', { error: err?.message || String(err) });
 });

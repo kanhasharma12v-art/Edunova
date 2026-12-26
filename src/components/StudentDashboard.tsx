@@ -1,22 +1,16 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo } from 'react';
 import {
   Play,
   ChevronRight,
-  Compass,
   Radio,
   Lightbulb,
   Plus,
   Calendar,
   CheckCircle2,
   Clock,
-  Sparkles,
-  ArrowRight,
-  Flame,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { Doubt, MistakeItem, LiveClass } from '../types';
-import { KnowledgeUniverse3D } from './KnowledgeUniverse3D';
-import { WeeklyStudySummary } from './WeeklyStudySummary';
 import heroAtom3d from '../assets/images/edunova_hero_3d_1797853635538.jpg';
 import iconAiTutor from '../assets/images/icon_ai_tutor_1798131024417.jpg';
 import iconDoubts from '../assets/images/icon_doubts_chat_1798131027090.jpg';
@@ -27,7 +21,6 @@ import defaultAvatar3d from '../assets/images/student_avatar_3d_1798131028699.jp
 interface StudentDashboardProps {
   onOpenAskDoubt: (mode?: 'type' | 'upload') => void;
   onOpenAITutor: (initialQuery?: string, initialTab?: 'doubt' | 'flashcards' | 'quiz' | 'mistakes') => void;
-  onSelectSubject: (subjectId: string) => void;
   onNavigateTab: (tab: 'home' | 'learn' | 'live' | 'doubts' | 'ai' | 'profile') => void;
   onOpenDoubt: (doubt: Doubt) => void;
   onOpenNotifications?: () => void;
@@ -77,7 +70,6 @@ function timeAgoLabel(value?: string): string {
 export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   onOpenAskDoubt,
   onOpenAITutor,
-  onSelectSubject,
   onNavigateTab,
   onOpenDoubt,
   onOpenLiveClass,
@@ -87,7 +79,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   stats,
 }) => {
   const { userProfile } = useAuth();
-  const [showAdvancedTools, setShowAdvancedTools] = useState(false);
 
   const studentDoubts = useMemo(
     () =>
@@ -123,44 +114,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   // Real computed metrics (zero fake numbers)
   const resolutionPercent =
     stats.doubtsAsked > 0 ? Math.min(100, Math.round((stats.doubtsSolved / stats.doubtsAsked) * 100)) : 0;
-  const totalActions =
-    stats.doubtsAsked + stats.doubtsSolved + stats.flashcardsReviewed + stats.quizzesAttempted;
-  const weeklyGoalTarget = 20;
-  const goalPercent = Math.min(100, Math.round((totalActions / weeklyGoalTarget) * 100));
-  const ringCircumference = 2 * Math.PI * 42;
-  const ringOffset = ringCircumference * (1 - goalPercent / 100);
-
-  // Build real subject progress cards from student's doubts
-  const recentSubjectCards = useMemo(() => {
-    const map = new Map<
-      string,
-      { subjectId: string; subjectName: string; asked: number; solved: number; lastAt: string }
-    >();
-    for (const d of studentDoubts) {
-      const existing = map.get(d.subjectId);
-      if (existing) {
-        existing.asked += 1;
-        if (d.status === 'solved') existing.solved += 1;
-        if (new Date(d.createdAt).getTime() > new Date(existing.lastAt).getTime()) {
-          existing.lastAt = d.createdAt;
-        }
-      } else {
-        map.set(d.subjectId, {
-          subjectId: d.subjectId,
-          subjectName: d.subjectName,
-          asked: 1,
-          solved: d.status === 'solved' ? 1 : 0,
-          lastAt: d.createdAt,
-        });
-      }
-    }
-    return Array.from(map.values())
-      .sort((a, b) => new Date(b.lastAt).getTime() - new Date(a.lastAt).getTime())
-      .slice(0, 3);
-  }, [studentDoubts]);
 
   const avatarSrc = userProfile?.photoURL || defaultAvatar3d;
-  const heroProgress = activeLiveClass ? 100 : recentDoubt ? Math.max(18, resolutionPercent) : goalPercent;
+  const heroProgress = activeLiveClass ? 100 : resolutionPercent;
 
   return (
     <div className="space-y-5 sm:space-y-6 pb-24 animate-slide-up">
@@ -439,87 +395,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </div>
       </section>
 
-      {/* 5. MAIN 2-COLUMN WORKSPACE: Recent Learning/Doubts + Signature Progress Ring */}
+      {/* 5. MAIN 2-COLUMN WORKSPACE: Recent Doubts + Live Schedule */}
       <div className="grid lg:grid-cols-12 gap-5 items-start">
-        {/* LEFT: Recent Learning & Doubts */}
+        {/* LEFT: Recent Doubts */}
         <div className="lg:col-span-7 space-y-5">
-          {/* Subject Progress Cards (from real doubts) */}
-          <section className="space-y-3">
-            <div className="flex items-center justify-between px-0.5">
-              <h3 className="text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
-                Recent Learning
-              </h3>
-              <button
-                type="button"
-                onClick={() => onNavigateTab('learn')}
-                className="text-xs font-bold text-blue-600 dark:text-sky-400 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
-              >
-                <span>View All</span>
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            {recentSubjectCards.length > 0 ? (
-              <div className="grid sm:grid-cols-3 gap-3">
-                {recentSubjectCards.map((sub, idx) => {
-                  const pct = Math.max(15, Math.round((sub.solved / Math.max(1, sub.asked)) * 100));
-                  const barColors = [
-                    'from-cyan-400 via-blue-500 to-indigo-500',
-                    'from-sky-400 via-indigo-500 to-violet-500',
-                    'from-indigo-400 via-violet-500 to-purple-500',
-                  ];
-                  return (
-                    <button
-                      key={sub.subjectId}
-                      type="button"
-                      onClick={() => onSelectSubject(sub.subjectId)}
-                      className="glass-ice card-3d-hover rounded-[22px] p-4 text-left space-y-3 cursor-pointer"
-                    >
-                      <div>
-                        <h4 className="font-bold text-sm text-slate-900 dark:text-white truncate">
-                          {sub.subjectName}
-                        </h4>
-                        <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                          {timeAgoLabel(sub.lastAt)} · {sub.solved}/{sub.asked} solved
-                        </p>
-                      </div>
-                      <div className="w-full h-1.5 bg-white/75 dark:bg-slate-800 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full rounded-full bg-gradient-to-r ${barColors[idx % barColors.length]} transition-all duration-700`}
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="glass-ice rounded-[24px] p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="flex items-center gap-3.5">
-                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-sky-400 to-indigo-500 text-white flex items-center justify-center shrink-0 shadow-[0_8px_18px_-6px_rgba(79,70,229,0.45)]">
-                    <Sparkles className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-                      Start tracking your subjects
-                    </h4>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      Ask a doubt or open study notes to build your personal progress strip.
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onNavigateTab('learn')}
-                  className="h-9 px-4 rounded-xl bg-white dark:bg-slate-800 text-blue-600 dark:text-sky-300 border border-blue-200/80 dark:border-slate-700 text-xs font-bold hover:bg-blue-50 dark:hover:bg-slate-700 transition inline-flex items-center gap-1.5 cursor-pointer self-start sm:self-auto whitespace-nowrap shrink-0"
-                >
-                  <span>Explore Notes</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-          </section>
-
           {/* Recent Doubts List */}
           <section className="glass-panel rounded-[26px] overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200/60 dark:border-indigo-300/10 flex items-center justify-between">
@@ -592,115 +471,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           </section>
         </div>
 
-        {/* RIGHT: Signature "My Progress" Circular Ring Card + Live Schedule */}
+        {/* RIGHT: Live Schedule */}
         <div className="lg:col-span-5 space-y-5">
-          {/* My Progress Card (matches artifact ring aesthetic with real stats!) */}
-          <section className="glass-ice rounded-[28px] p-5 sm:p-6 space-y-5">
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
-                My Progress
-              </h3>
-              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-700 dark:text-sky-300 bg-white/75 dark:bg-slate-900/70 px-2.5 py-1 rounded-full border border-white dark:border-slate-700/70">
-                <Flame className="w-3.5 h-3.5 text-orange-500" />
-                {goalPercent >= 50 ? 'On Track' : 'Building Up'}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-5">
-              {/* Glowing Circular SVG Progress Ring */}
-              <div className="relative w-28 h-28 shrink-0 flex items-center justify-center">
-                <div
-                  aria-hidden="true"
-                  className="absolute inset-2 rounded-full bg-gradient-to-tr from-sky-400/20 via-blue-500/20 to-violet-500/25 blur-lg pointer-events-none"
-                />
-                <svg className="w-full h-full -rotate-90 transform" viewBox="0 0 100 100">
-                  <circle
-                    cx="50"
-                    cy="50"
-                    r="42"
-                    stroke="currentColor"
-                    strokeWidth="8"
-                    fill="transparent"
-                    className="text-white/90 dark:text-slate-800"
-                  />
-                  <circle
-                    cx="50"
-                    cy="50"
-                    r="42"
-                    stroke="url(#edunovaRingGrad)"
-                    strokeWidth="8"
-                    strokeDasharray={ringCircumference}
-                    strokeDashoffset={ringOffset}
-                    strokeLinecap="round"
-                    fill="transparent"
-                    className="transition-all duration-1000 ease-out"
-                  />
-                  <defs>
-                    <linearGradient id="edunovaRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                      <stop offset="0%" stopColor="#06b6d4" />
-                      <stop offset="45%" stopColor="#3b82f6" />
-                      <stop offset="80%" stopColor="#7c3aed" />
-                      <stop offset="100%" stopColor="#c026d3" />
-                    </linearGradient>
-                  </defs>
-                </svg>
-
-                <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-                  <span className="text-2xl font-extrabold text-slate-900 dark:text-white leading-none tabular-nums">
-                    {totalActions}
-                  </span>
-                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 mt-0.5">
-                    actions
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex-1 min-w-0 space-y-2.5">
-                <div>
-                  <p className="text-sm font-bold text-slate-800 dark:text-slate-200 tabular-nums">
-                    Weekly Goal: {goalPercent}%
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                    {totalActions} / {weeklyGoalTarget} study milestones
-                  </p>
-                </div>
-
-                <div className="w-full h-2.5 bg-white/80 dark:bg-slate-800 rounded-full overflow-hidden p-0.5">
-                  <div
-                    className="h-full rounded-full progress-shimmer transition-all duration-700"
-                    style={{ width: `${Math.max(4, goalPercent)}%` }}
-                  />
-                </div>
-
-                <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                  <span>{stats.doubtsSolved} doubt{stats.doubtsSolved === 1 ? '' : 's'} solved</span>
-                </p>
-              </div>
-            </div>
-
-            {/* Compact Real Breakdown Tiles */}
-            <div className="grid grid-cols-3 gap-2.5 pt-2">
-              {[
-                { label: 'Asked', value: stats.doubtsAsked },
-                { label: 'Cards', value: stats.flashcardsReviewed },
-                { label: 'Quizzes', value: stats.quizzesAttempted },
-              ].map((s) => (
-                <div
-                  key={s.label}
-                  className="rounded-2xl bg-white/75 dark:bg-slate-900/65 border border-white/90 dark:border-slate-800/80 p-3 text-center"
-                >
-                  <p className="text-lg font-bold text-slate-900 dark:text-white leading-none tabular-nums">
-                    {s.value}
-                  </p>
-                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mt-1">
-                    {s.label}
-                  </p>
-                </div>
-              ))}
-            </div>
-          </section>
-
           {/* Live Schedule Card */}
           <section className="glass-panel rounded-[26px] overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200/60 dark:border-indigo-300/10 flex items-center justify-between">
@@ -762,44 +534,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           </section>
         </div>
       </div>
-
-      {/* 6. EXPANDABLE 3D KNOWLEDGE UNIVERSE & ANALYTICS */}
-      <section>
-        <button
-          type="button"
-          onClick={() => setShowAdvancedTools((v) => !v)}
-          className="w-full glass-panel card-3d-hover py-3.5 px-5 rounded-2xl text-slate-800 dark:text-slate-100 text-xs sm:text-sm font-bold flex items-center justify-between cursor-pointer"
-        >
-          <span className="inline-flex items-center gap-2.5">
-            <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-sky-400 to-violet-500 text-white flex items-center justify-center shadow-sm">
-              <Compass className="w-4 h-4" />
-            </span>
-            <span>
-              {showAdvancedTools
-                ? 'Hide 3D Knowledge Universe & Analytics'
-                : 'Explore 3D Knowledge Universe & Weekly Analytics'}
-            </span>
-          </span>
-          <ChevronRight
-            className={`w-4 h-4 text-blue-500 transition-transform duration-200 ${
-              showAdvancedTools ? 'rotate-90' : ''
-            }`}
-          />
-        </button>
-
-        {showAdvancedTools && (
-          <div className="mt-4 space-y-5 animate-slide-up">
-            <KnowledgeUniverse3D
-              onSelectNode={(nodeKey) => {
-                if (nodeKey === 'ai-tutor') onNavigateTab('ai');
-                else if (nodeKey === 'doubts') onNavigateTab('doubts');
-                else onSelectSubject(nodeKey);
-              }}
-            />
-            <WeeklyStudySummary stats={stats} />
-          </div>
-        )}
-      </section>
     </div>
   );
 };

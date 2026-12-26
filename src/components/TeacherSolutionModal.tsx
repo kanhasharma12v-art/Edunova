@@ -304,75 +304,75 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm animate-in fade-in">
-      <div className="bg-white rounded-3xl w-full max-w-2xl max-h-[94vh] overflow-y-auto shadow-2xl border border-slate-200 p-5 sm:p-6 space-y-4">
+      <div className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-2xl max-h-[94vh] overflow-y-auto shadow-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-4">
         {/* Header */}
-        <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+        <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
           <div>
-            <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
+            <h2 className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
               <span>Teacher Solution Studio</span>
-              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full uppercase tracking-wider">
-                Certified Faculty
+              <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 px-2 py-0.5 rounded-md uppercase tracking-wider">
+                Faculty
               </span>
             </h2>
-            <p className="text-xs text-slate-500">Provide authoritative step-by-step and video answers</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Provide authoritative step-by-step and video answers</p>
           </div>
           <button
             onClick={onClose}
             disabled={isSubmitting}
-            className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-full transition"
+            className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-full transition cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {errorMessage && (
-          <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2">
+          <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-300 text-xs flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>{errorMessage}</span>
           </div>
         )}
 
         {/* Student Doubt Reference Card */}
-        <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
+        <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-bold text-indigo-700">{doubt.studentName}'s Question</span>
-            <span className="text-slate-500 font-medium">
+            <span className="font-bold text-indigo-700 dark:text-indigo-300">{doubt.studentName}'s Question</span>
+            <span className="text-slate-500 dark:text-slate-400 font-medium">
               {doubt.subjectName} · {doubt.chapterTitle}
             </span>
           </div>
-          <p className="text-xs font-semibold text-slate-900 leading-relaxed">{doubt.questionText}</p>
+          <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 leading-relaxed">{doubt.questionText}</p>
           {doubt.questionImageUrl && (
             <div className="flex items-center gap-2 pt-1">
               <img
                 src={doubt.questionImageUrl}
                 alt="Student question"
-                className="h-12 w-12 object-cover rounded-xl border border-slate-300"
+                className="h-12 w-12 object-cover rounded-xl border border-slate-300 dark:border-slate-600"
               />
-              <span className="text-[11px] text-slate-500">Diagram attachment included</span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">Diagram attachment included</span>
             </div>
           )}
         </div>
 
         {/* Studio Sub-Tabs */}
-        <div className="flex items-center bg-slate-100 p-1 rounded-2xl border border-slate-200 text-xs font-bold">
+        <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-1 rounded-2xl border border-slate-200 dark:border-slate-700 text-xs font-bold">
           <button
             type="button"
             onClick={() => setActiveTab('text')}
-            className={`flex-1 py-2 rounded-xl transition flex items-center justify-center gap-1.5 ${
-              activeTab === 'text' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+            className={`flex-1 py-2 rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer ${
+              activeTab === 'text' ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <FileText className="w-4 h-4 text-indigo-600" />
+            <FileText className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
             <span>1. Text Explanation & Steps</span>
           </button>
           <button
             type="button"
             onClick={() => setActiveTab('video')}
-            className={`flex-1 py-2 rounded-xl transition flex items-center justify-center gap-1.5 ${
-              activeTab === 'video' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+            className={`flex-1 py-2 rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer ${
+              activeTab === 'video' ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <Video className="w-4 h-4 text-emerald-600" />
+            <Video className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
             <span>2. Video Solution {videoPreviewUrl ? '✓' : ''}</span>
           </button>
         </div>
@@ -382,21 +382,21 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
           {activeTab === 'text' && (
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <label className="text-xs font-bold text-slate-800">
+                <label className="text-xs font-bold text-slate-800 dark:text-slate-200">
                   Step-by-Step Educational Solution
                 </label>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={insertStepTemplate}
-                    className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-1 rounded-lg hover:bg-indigo-100 transition"
+                    className="text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 px-2.5 py-1 rounded-lg hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition cursor-pointer"
                   >
                     + Add Step
                   </button>
                   <button
                     type="button"
                     onClick={insertFormulaTemplate}
-                    className="text-[11px] font-semibold text-purple-700 bg-purple-50 border border-purple-200 px-2.5 py-1 rounded-lg hover:bg-purple-100 transition"
+                    className="text-[11px] font-semibold text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/60 border border-purple-200 dark:border-purple-800 px-2.5 py-1 rounded-lg hover:bg-purple-100 dark:hover:bg-purple-900/60 transition cursor-pointer"
                   >
                     + Formula
                   </button>
@@ -408,14 +408,14 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
                 placeholder="Write the complete solution here with numbered steps, governing principles, and final numerical values..."
                 value={solutionText}
                 onChange={(e) => setSolutionText(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500 placeholder:text-slate-400 resize-none font-sans leading-relaxed"
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl p-3.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 placeholder:text-slate-400 resize-none font-sans leading-relaxed"
               />
 
               <div className="flex justify-end">
                 <button
                   type="button"
                   onClick={() => setActiveTab('video')}
-                  className="text-xs font-bold text-emerald-700 hover:text-emerald-800 flex items-center gap-1"
+                  className="text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:text-emerald-800 dark:hover:text-emerald-300 flex items-center gap-1 cursor-pointer"
                 >
                   <span>Continue to Video Solution Studio</span>
                   <ChevronRight className="w-4 h-4" />
@@ -426,20 +426,20 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
 
           {/* TAB 2: VIDEO STUDIO */}
           {activeTab === 'video' && (
-            <div className="border border-slate-200 rounded-3xl p-5 bg-slate-50/50 space-y-3.5">
+            <div className="border border-slate-200 dark:border-slate-700 rounded-3xl p-5 bg-slate-50/50 dark:bg-slate-800/50 space-y-3.5">
               <div className="flex items-center justify-between">
                 <div>
-                  <h4 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                    <Video className="w-4 h-4 text-emerald-600" />
+                  <h4 className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <Video className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                     <span>Video Recording & Attachment</span>
                   </h4>
-                  <p className="text-[11px] text-slate-500">Record direct whiteboard or webcam walkthrough</p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">Record direct whiteboard or webcam walkthrough</p>
                 </div>
                 {videoPreviewUrl && (
                   <button
                     type="button"
                     onClick={handleClearVideo}
-                    className="text-xs text-rose-600 hover:text-rose-700 font-semibold flex items-center gap-1"
+                    className="text-xs text-rose-600 dark:text-rose-400 hover:text-rose-700 font-semibold flex items-center gap-1 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     <span>Remove Video</span>
@@ -453,9 +453,9 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
                   <div className="rounded-2xl overflow-hidden bg-black max-h-64 aspect-video mx-auto">
                     <video src={videoPreviewUrl} controls className="w-full h-full object-contain" />
                   </div>
-                  <div className="flex items-center justify-between text-xs text-emerald-800 font-semibold bg-emerald-50 p-3 rounded-2xl border border-emerald-200">
+                  <div className="flex items-center justify-between text-xs text-emerald-800 dark:text-emerald-200 font-semibold bg-emerald-50 dark:bg-emerald-950/40 p-3 rounded-2xl border border-emerald-200 dark:border-emerald-900">
                     <span className="flex items-center gap-1.5">
-                      <CheckCircle className="w-4 h-4 text-emerald-600" />
+                      <CheckCircle className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                       Video ready for student streaming!
                     </span>
                     <button
@@ -464,7 +464,7 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
                         handleClearVideo();
                         startCamera();
                       }}
-                      className="text-xs text-slate-600 hover:text-slate-900 underline"
+                      className="text-xs text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white underline cursor-pointer"
                     >
                       Re-record
                     </button>
@@ -519,31 +519,31 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
                     <button
                       type="button"
                       onClick={startCamera}
-                      className="flex flex-col items-center justify-center p-4 rounded-2xl bg-white border border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/20 transition group"
+                      className="flex flex-col items-center justify-center p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-emerald-500 hover:bg-emerald-50/20 dark:hover:bg-emerald-950/20 transition group cursor-pointer"
                     >
                       <div className="w-10 h-10 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow-md mb-2 group-hover:scale-105 transition">
                         <Video className="w-5 h-5" />
                       </div>
-                      <span className="text-xs font-bold text-slate-900">Record with Webcam</span>
-                      <span className="text-[10px] text-slate-500 mt-0.5">Camera & Mic enabled</span>
+                      <span className="text-xs font-bold text-slate-900 dark:text-white">Record with Webcam</span>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">Camera & Mic enabled</span>
                     </button>
 
-                    <label className="flex flex-col items-center justify-center p-4 rounded-2xl bg-white border border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/20 cursor-pointer transition group">
-                      <div className="w-10 h-10 rounded-full bg-slate-900 text-white flex items-center justify-center shadow-md mb-2 group-hover:scale-105 transition">
+                    <label className="flex flex-col items-center justify-center p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-emerald-500 hover:bg-emerald-50/20 dark:hover:bg-emerald-950/20 cursor-pointer transition group">
+                      <div className="w-10 h-10 rounded-full bg-slate-900 dark:bg-slate-700 text-white flex items-center justify-center shadow-md mb-2 group-hover:scale-105 transition">
                         <Upload className="w-5 h-5" />
                       </div>
-                      <span className="text-xs font-bold text-slate-900">Upload Video File</span>
-                      <span className="text-[10px] text-slate-500 mt-0.5">MP4, WEBM, MOV</span>
+                      <span className="text-xs font-bold text-slate-900 dark:text-white">Upload Video File</span>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">MP4, WEBM, MOV</span>
                       <input type="file" accept="video/*" onChange={handleVideoFileUpload} className="hidden" />
                     </label>
                   </div>
 
-                  <div className="flex items-center justify-between p-3 bg-white border border-slate-200 rounded-2xl">
-                    <span className="text-[11px] text-slate-500">Camera permission blocked?</span>
+                  <div className="flex items-center justify-between p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">Camera permission blocked?</span>
                     <button
                       type="button"
                       onClick={generateDemoVideo}
-                      className="px-3 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-lg transition"
+                      className="px-3 py-1 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold rounded-lg transition cursor-pointer"
                     >
                       Simulate Video Walkthrough
                     </button>
@@ -556,11 +556,11 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
           {/* Upload Progress Bar if submitting media */}
           {isSubmitting && uploadProgress > 0 && uploadProgress < 100 && (
             <div className="space-y-1">
-              <div className="flex justify-between text-[11px] text-emerald-700 font-semibold">
+              <div className="flex justify-between text-[11px] text-emerald-700 dark:text-emerald-300 font-semibold tabular-nums">
                 <span>Saving video explanation to Cloud Storage...</span>
                 <span>{uploadProgress}%</span>
               </div>
-              <div className="w-full h-1.5 bg-emerald-100 rounded-full overflow-hidden">
+              <div className="w-full h-1.5 bg-emerald-100 dark:bg-emerald-950 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-emerald-600 rounded-full transition-all duration-300"
                   style={{ width: `${uploadProgress}%` }}
@@ -570,19 +570,19 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
           )}
 
           {/* Action Buttons */}
-          <div className="flex items-center justify-end space-x-2.5 pt-3 border-t border-slate-100">
+          <div className="flex items-center justify-end space-x-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
             <button
               type="button"
               onClick={onClose}
               disabled={isSubmitting}
-              className="px-4 py-2.5 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition"
+              className="px-4 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={isSubmitting || (!solutionText.trim() && !videoPreviewUrl && !videoBlob)}
-              className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-bold text-xs rounded-xl shadow-md transition flex items-center gap-1.5"
+              className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white font-bold text-xs rounded-xl shadow-md transition flex items-center gap-1.5 cursor-pointer"
             >
               {isSubmitting ? (
                 <>

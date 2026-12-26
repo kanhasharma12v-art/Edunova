@@ -58,6 +58,8 @@ import {
   Upload,
   ImagePlus,
   Star,
+  Reply,
+  Pencil,
 } from 'lucide-react';
 import {
   collection,
@@ -79,6 +81,7 @@ import {
   LiveReactionEvent,
   TeachingMode,
   VideoQualityPreset,
+  WhiteboardBackground,
 } from '../types';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -91,7 +94,7 @@ import { useLiveMedia } from '../hooks/useLiveMedia';
 import { LiveControlSheet } from './LiveControlSheet';
 import { LiveWhiteboard } from './LiveWhiteboard';
 import { LiveDoubtManager, PresentedQuestionOverlay } from './LiveDoubtManager';
-import { LivePollComposer, type LaunchPollPayload } from './LivePollComposer';
+import { LivePollComposer, type LaunchPollPayload, type EditablePollData } from './LivePollComposer';
 
 interface LiveClassroomModalProps {
   isOpen: boolean;
@@ -208,7 +211,7 @@ const AvatarStage: React.FC<{
         } bg-gradient-to-br from-blue-600 to-indigo-700 overflow-hidden`}
       >
         {photoURL && isSafeHttpUrl(photoURL) ? (
-          <img src={photoURL} alt={name} className="w-full h-full object-cover" />
+          <img src={photoURL} alt={name} loading="lazy" decoding="async" className="w-full h-full object-cover" />
         ) : (
           initial
         )}
@@ -255,12 +258,59 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const [questions, setQuestions] = useState<LiveQuestion[]>([]);
   const [polls, setPolls] = useState<LivePoll[]>([]);
   const [resources, setResources] = useState<LiveResource[]>([]);
+  const boardClassResources = useMemo(
+    () =>
+      resources.map((r) => ({
+        id: r.id,
+        name: r.name,
+        fileUrl: r.fileUrl,
+        fileType: r.fileType,
+      })),
+    [resources]
+  );
   const [participants, setParticipants] = useState<LiveParticipant[]>([]);
 
   // UI & Panel states
   const [isControlSheetOpen, setIsControlSheetOpen] = useState(false);
   const [dockGroupOpen, setDockGroupOpen] = useState<'classroom' | 'teach' | null>(null);
   const [activeDrawer, setActiveDrawer] = useState<DrawerTab | null>(null);
+  const [chatExpanded, setChatExpanded] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('edunova_live_sidebar_w'));
+      if (Number.isFinite(saved) && saved >= 280 && saved <= 720) return saved;
+    } catch {}
+    return 380;
+  });
+  const [chatSearchQuery, setChatSearchQuery] = useState('');
+  const [replyingTo, setReplyingTo] = useState<LiveMessage | null>(null);
+  const [editingPoll, setEditingPoll] = useState<EditablePollData | null>(null);
+  const [pollFilter, setPollFilter] = useState<'active' | 'history'>('active');
+  const [pendingDeletePollId, setPendingDeletePollId] = useState<string | null>(null);
+  const startSidebarResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = sidebarWidth;
+      const maxW = Math.min(720, Math.round(window.innerWidth * 0.56));
+      let latest = startW;
+      const onMove = (ev: PointerEvent) => {
+        const delta = startX - ev.clientX;
+        latest = Math.max(290, Math.min(maxW, startW + delta));
+        setSidebarWidth(latest);
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        try {
+          localStorage.setItem('edunova_live_sidebar_w', String(latest));
+        } catch {}
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    },
+    [sidebarWidth]
+  );
   const [isReactionsOpen, setIsReactionsOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isConnectionInfoOpen, setIsConnectionInfoOpen] = useState(false);
@@ -444,6 +494,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const recorderRef = useRef<ClassroomRecorder | null>(null);
   const [recordingStatus, setRecordingStatus] = useState<'IDLE' | 'RECORDING' | 'PROCESSING' | 'READY' | 'FAILED'>('IDLE');
   const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const recordingSecondsRef = useRef(0);
   const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Elapsed session timer
@@ -909,6 +960,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
   }, [isOpen]);
+
+  // Sync latest elapsed/recording counters instantly whenever top chrome becomes visible
+  useEffect(() => {
+    if (!controlsVisible && !isControlSheetOpen && !activeDrawer && !dockGroupOpen) return;
+    setElapsedSeconds(Math.max(0, Math.floor((Date.now() - sessionStartRef.current) / 1000)));
+    setRecordingSeconds(recordingSecondsRef.current);
+  }, [controlsVisible, isControlSheetOpen, activeDrawer, dockGroupOpen]);
 
   // Force fullscreen & landscape orientation automatically when entering live class (no prompt!)
   useEffect(() => {
@@ -1657,7 +1715,12 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   };
 
   // Reliable Dual-Channel Chat (Direct Firestore delivery + optional server moderation mirror)
-  const dispatchChatMessage = async (text: string, tempId: string, asAnnouncement: boolean) => {
+  const dispatchChatMessage = async (
+    text: string,
+    tempId: string,
+    asAnnouncement: boolean,
+    replyMeta?: { replyToId?: string; replyToSender?: string; replyToSnippet?: string }
+  ) => {
     setChatError(null);
     const isMutedUser = Boolean((classroomData.chatMutedUserIds || []).includes(currentUid));
     if (isMutedUser && !isTeacher) {
@@ -1679,6 +1742,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       messageType: isTeacher && asAnnouncement ? 'announcement' : 'text',
       createdAt: new Date().toISOString(),
       status: 'sent',
+      ...(replyMeta?.replyToId ? replyMeta : {}),
     };
 
     const token = localStorage.getItem('edunova_session_token') || '';
@@ -1704,6 +1768,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           slowModeSeconds: classroomData.slowModeSeconds || 0,
           chatDisabled: Boolean(classroomData.chatDisabled),
           isMutedUser,
+          ...(replyMeta?.replyToId ? replyMeta : {}),
         }),
       });
       const ct = res.headers.get('content-type') || '';
@@ -1719,7 +1784,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           return;
         }
         if (res.ok && data?.message) {
-          confirmed = data.message as LiveMessage;
+          confirmed = {
+            ...(data.message as LiveMessage),
+            ...(replyMeta?.replyToId ? replyMeta : {}),
+          };
           setServerMessages((prev) =>
             prev.some((m) => m.id === confirmed.id) ? prev : [...prev, confirmed]
           );
@@ -1753,6 +1821,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       return;
     }
     const tempId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const replyMeta = replyingTo
+      ? {
+          replyToId: replyingTo.id,
+          replyToSender: replyingTo.senderName,
+          replyToSnippet: replyingTo.message.slice(0, 90),
+        }
+      : undefined;
     const optimistic: LiveMessage = {
       id: tempId,
       classId: liveClass.id,
@@ -1765,14 +1840,16 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       isDeleted: false,
       status: 'sending',
       createdAt: new Date().toISOString(),
+      ...(replyMeta || {}),
     };
     const asAnn = chatAsAnnouncement;
     setChatInput('');
     setChatAsAnnouncement(false);
+    setReplyingTo(null);
     setPendingMessages((prev) => [...prev, optimistic]);
     // Keep mobile keyboard open & focused so sending never blurs/flickers the classroom!
     requestAnimationFrame(() => chatInputRef.current?.focus({ preventScroll: true }));
-    await dispatchChatMessage(text, tempId, asAnn);
+    await dispatchChatMessage(text, tempId, asAnn, replyMeta);
   };
 
   const handleRetryChatMessage = async (failedMsg: LiveMessage) => {
@@ -1782,7 +1859,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     await dispatchChatMessage(
       failedMsg.message,
       failedMsg.id,
-      failedMsg.messageType === 'announcement'
+      failedMsg.messageType === 'announcement',
+      failedMsg.replyToId
+        ? {
+            replyToId: failedMsg.replyToId,
+            replyToSender: failedMsg.replyToSender,
+            replyToSnippet: failedMsg.replyToSnippet,
+          }
+        : undefined
     );
   };
 
@@ -2101,47 +2185,103 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     showToast('Duplicate doubt merged into primary question.', 'success', 2400);
   };
 
-  // Polls (Teacher creates/ends/marks correct via isolated LivePollComposer)
+  // Polls — instant optimistic launch/edit/vote/end/delete (<2ms UI response, background Firestore sync)
   const handleLaunchPollFromComposer = useCallback(
     async (payload: LaunchPollPayload) => {
       if (!isTeacher) return;
       const now = Date.now();
+      const isEditing = Boolean(payload.editPollId);
+      const existing = isEditing ? polls.find((p) => p.id === payload.editPollId) : null;
+      const pollId = existing ? existing.id : `poll_${now}_${Math.random().toString(36).slice(2, 7)}`;
       const formattedOptions = payload.options.map((text, idx) => ({
-        id: `opt_${idx}_${now}`,
+        id: existing?.options[idx]?.id || `opt_${idx}_${now}`,
         text,
-        votesCount: 0,
+        votesCount: existing?.options[idx]?.votesCount || 0,
       }));
-      const correctOptionId =
-        payload.correctIdx !== null && formattedOptions[payload.correctIdx]
-          ? formattedOptions[payload.correctIdx].id
-          : null;
+      const rawCorrectIdxs =
+        payload.correctIdxs && payload.correctIdxs.length > 0
+          ? payload.correctIdxs
+          : payload.correctIdx !== null
+          ? [payload.correctIdx]
+          : [];
+      const correctOptionIds = rawCorrectIdxs
+        .map((i) => formattedOptions[i]?.id)
+        .filter((id): id is string => Boolean(id));
+      const correctOptionId = correctOptionIds[0] || null;
       const expiresAt =
         payload.durationSec > 0 ? new Date(now + payload.durationSec * 1000).toISOString() : null;
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        window.setTimeout(
-          () => reject(new Error('Network slow — poll could not be sent. Please try again.')),
-          12000
-        )
+
+      const optimisticPoll: LivePoll = {
+        id: pollId,
+        classId: liveClass.id,
+        question: payload.question,
+        pollType: payload.pollType,
+        options: formattedOptions,
+        correctOptionId,
+        correctOptionIds,
+        timeLimitSeconds: payload.durationSec,
+        expiresAt,
+        status: existing?.status || 'active',
+        responses: existing?.responses || {},
+        createdAt: existing?.createdAt || new Date(now).toISOString(),
+      };
+
+      setPolls((prev) =>
+        isEditing
+          ? prev.map((p) => (p.id === pollId ? optimisticPoll : p))
+          : [optimisticPoll, ...prev.filter((p) => p.id !== pollId)]
       );
-      await Promise.race([
-        addDoc(collection(db, 'liveClasses', liveClass.id, 'polls'), {
+      setIsCreatingPoll(false);
+      setEditingPoll(null);
+      setPollFilter(optimisticPoll.status === 'ended' ? 'history' : 'active');
+      showToast(
+        isEditing ? 'Poll updated!' : 'Live poll launched to all students!',
+        'success',
+        2200
+      );
+
+      setDoc(
+        doc(db, 'liveClasses', liveClass.id, 'polls', pollId),
+        {
           classId: liveClass.id,
           question: payload.question,
           pollType: payload.pollType,
           options: formattedOptions,
           correctOptionId,
+          correctOptionIds,
           timeLimitSeconds: payload.durationSec,
           expiresAt,
-          status: 'active',
-          responses: {},
-          createdAt: new Date().toISOString(),
-        }),
-        timeoutPromise,
-      ]);
-      setIsCreatingPoll(false);
-      showToast('Live poll launched to all students!', 'success');
+          status: optimisticPoll.status,
+          responses: optimisticPoll.responses,
+          createdAt: optimisticPoll.createdAt,
+        },
+        { merge: true }
+      ).catch((err) => {
+        console.warn('Poll sync failed:', err);
+        if (!isEditing) {
+          setPolls((prev) => prev.filter((p) => p.id !== pollId));
+        }
+        showToast('Could not sync poll to server. Check connection.', 'error', 3200);
+      });
     },
-    [isTeacher, liveClass.id, showToast]
+    [isTeacher, liveClass.id, polls, showToast]
+  );
+
+  const handleDeletePoll = useCallback(
+    async (pollId: string) => {
+      if (!isTeacher) return;
+      const backup = polls;
+      setPolls((prev) => prev.filter((p) => p.id !== pollId));
+      setPendingDeletePollId(null);
+      showToast('Poll deleted.', 'info', 2000);
+      try {
+        await deleteDoc(doc(db, 'liveClasses', liveClass.id, 'polls', pollId));
+      } catch {
+        setPolls(backup);
+        showToast('Could not delete poll.', 'error', 2600);
+      }
+    },
+    [isTeacher, liveClass.id, polls, showToast]
   );
 
   const handleVotePoll = async (poll: LivePoll, optionId: string) => {
@@ -2150,36 +2290,61 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       showToast('This poll has closed.', 'warn', 2200);
       return;
     }
+    const prevResponses = poll.responses || {};
+    let nextVal = optionId;
+    if (poll.pollType === 'multiple') {
+      const currentPicked = prevResponses[currentUid]
+        ? prevResponses[currentUid].split(',').filter(Boolean)
+        : [];
+      const exists = currentPicked.includes(optionId);
+      const updated = exists
+        ? currentPicked.filter((id) => id !== optionId)
+        : [...currentPicked, optionId];
+      nextVal = updated.join(',');
+    }
+    const nextResponses = { ...prevResponses, [currentUid]: nextVal };
+    if (!nextVal) {
+      delete nextResponses[currentUid];
+    }
+    // Instant optimistic vote feedback
+    setPolls((prev) => prev.map((p) => (p.id === poll.id ? { ...p, responses: nextResponses } : p)));
+    if (!isTeacher && poll.pollType !== 'multiple') {
+      showToast('Vote submitted! Waiting for teacher to reveal result.', 'success', 2200);
+    }
     try {
-      const nextResponses = { ...(poll.responses || {}), [currentUid]: optionId };
       await setDoc(
         doc(db, 'liveClasses', liveClass.id, 'polls', poll.id),
-        { responses: nextResponses },
+        { responses: { [currentUid]: nextVal } },
         { merge: true }
       );
-      if (!isTeacher) {
-        showToast('Vote submitted! Waiting for teacher to reveal result.', 'success', 2400);
-      }
     } catch {
+      setPolls((prev) => prev.map((p) => (p.id === poll.id ? { ...p, responses: prevResponses } : p)));
       showToast('Could not record vote.', 'error');
     }
   };
 
   const handleEndPoll = async (pollId: string, correctOptionId?: string | null) => {
     if (!isTeacher) return;
+    const endedAt = new Date().toISOString();
+    // Instant optimistic close
+    setPolls((prev) =>
+      prev.map((p) =>
+        p.id === pollId ? { ...p, status: 'ended', correctOptionId: correctOptionId || null, endedAt } : p
+      )
+    );
+    setEndingPollId(null);
+    setEndingPollCorrectId(null);
+    showToast(
+      correctOptionId ? 'Poll ended & answer revealed to students!' : 'Poll ended.',
+      'success',
+      2400
+    );
     try {
       await updateDoc(doc(db, 'liveClasses', liveClass.id, 'polls', pollId), {
         status: 'ended',
         correctOptionId: correctOptionId || null,
-        endedAt: new Date().toISOString(),
+        endedAt,
       });
-      setEndingPollId(null);
-      setEndingPollCorrectId(null);
-      showToast(
-        correctOptionId ? 'Poll ended & answer revealed to students!' : 'Poll ended.',
-        'success',
-        2600
-      );
     } catch {
       showToast('Could not update poll.', 'error');
     }
@@ -2187,14 +2352,18 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
   const handleRevealPollAnswer = async (pollId: string, correctOptionId: string) => {
     if (!isTeacher) return;
+    // Instant optimistic reveal
+    setPolls((prev) =>
+      prev.map((p) => (p.id === pollId ? { ...p, status: 'ended', correctOptionId } : p))
+    );
+    setEndingPollId(null);
+    setEndingPollCorrectId(null);
+    showToast('Correct answer revealed to students!', 'success', 2400);
     try {
       await updateDoc(doc(db, 'liveClasses', liveClass.id, 'polls', pollId), {
         correctOptionId,
         status: 'ended',
       });
-      setEndingPollId(null);
-      setEndingPollCorrectId(null);
-      showToast('Correct answer revealed to students!', 'success', 2600);
     } catch {
       showToast('Could not mark correct answer.', 'error');
     }
@@ -2467,7 +2636,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         clearInterval(recordingTimerRef.current);
         recordingTimerRef.current = null;
       }
-      const durationSec = recordingSeconds;
+      const durationSec = recordingSecondsRef.current || recordingSeconds;
       setRecordingStatus('PROCESSING');
       showToast('Saving full class recording...', 'info', 4000);
 
@@ -2571,10 +2740,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     }
     compositorCleanupRef.current = cleanup;
     recorderRef.current = recorder;
+    recordingSecondsRef.current = 0;
     setRecordingSeconds(0);
     setRecordingStatus('RECORDING');
     recordingTimerRef.current = setInterval(() => {
-      setRecordingSeconds((s) => s + 1);
+      recordingSecondsRef.current += 1;
+      if (chromeVisibleRef.current) {
+        setRecordingSeconds(recordingSecondsRef.current);
+      }
     }, 1000);
     setDoc(
       doc(db, 'liveClasses', liveClass.id),
@@ -2610,11 +2783,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       }
       compositorCleanupRef.current = cleanup;
       recorderRef.current = recorder;
+      recordingSecondsRef.current = 0;
       setRecordingSeconds(0);
       setRecordingStatus('RECORDING');
       if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
       recordingTimerRef.current = setInterval(() => {
-        setRecordingSeconds((s) => s + 1);
+        recordingSecondsRef.current += 1;
+        if (chromeVisibleRef.current) {
+          setRecordingSeconds(recordingSecondsRef.current);
+        }
       }, 1000);
       setDoc(
         doc(db, 'liveClasses', liveClass.id),
@@ -2674,8 +2851,18 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  // Memoized whiteboard callbacks so React.memo(LiveWhiteboard) never re-renders on chat/poll/timer updates
+  const handleBoardTextChange = useCallback((s: string) => {
+    boardSummaryRef.current = s;
+  }, []);
+
+  const handleCanvasReady = useCallback((canvas: HTMLCanvasElement | null, bg: WhiteboardBackground) => {
+    whiteboardCanvasRef.current = canvas;
+    whiteboardBgRef.current = bg;
+  }, []);
+
   // Post AI Smart Board approved summary to class chat as an announcement
-  const handleShareSmartBoardNote = async (text: string) => {
+  const handleShareSmartBoardNote = useCallback(async (text: string) => {
     if (!isTeacher) return;
     try {
       await addDoc(collection(db, 'liveClasses', liveClass.id, 'messages'), {
@@ -2693,10 +2880,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     } catch {
       showToast('Could not share board summary.', 'error');
     }
-  };
+  }, [isTeacher, liveClass.id, currentUid, currentDisplayName, showToast]);
 
   // Send written whiteboard page snapshot to ALL students (resources + materials + chat + notification)
-  const handleSendBoardNotes = async (payload: {
+  const handleSendBoardNotes = useCallback(async (payload: {
     imageUrl: string;
     pageTitle: string;
     textSummary: string;
@@ -2753,7 +2940,17 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     }).catch(() => {});
 
     showToast('Written board notes sent to all students!', 'success', 3500);
-  };
+  }, [
+    isTeacher,
+    classroomData.title,
+    classroomData.subjectName,
+    classroomData.chapterTitle,
+    classroomData.classLevel,
+    liveClass.id,
+    currentUid,
+    currentDisplayName,
+    showToast,
+  ]);
 
   // Leave class (never ends class for everyone)
   const handleLeaveClass = () => {
@@ -2783,7 +2980,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     const chapterTitle = classroomData.chapterTitle;
     const boardSummary = boardSummaryRef.current;
     const savedBoardUrl = lastSavedBoardUrlRef.current;
-    const durSec = recordingSeconds || elapsedSeconds;
+    const durSec = recordingSecondsRef.current || recordingSeconds || elapsedSeconds;
     const wasRecording = recordingStatus === 'RECORDING';
     const activeRecorder = recorderRef.current;
     const activeCleanup = compositorCleanupRef.current;
@@ -3034,15 +3231,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             isTeacher={isTeacher}
             chromeVisible={chromeVisible}
             forceRotated={isForcedLandscape}
+            classResources={boardClassResources}
             onShareSmartNote={handleShareSmartBoardNote}
             onSendBoardNotes={isTeacher ? handleSendBoardNotes : undefined}
-            onBoardTextChange={(s) => {
-              boardSummaryRef.current = s;
-            }}
-            onCanvasReady={(canvas, bg) => {
-              whiteboardCanvasRef.current = canvas;
-              whiteboardBgRef.current = bg;
-            }}
+            onBoardTextChange={handleBoardTextChange}
+            onCanvasReady={handleCanvasReady}
           />
           {/* Floating compact teacher camera bubble over whiteboard (visible on landscape mobile too!) */}
           {((isTeacher && media.cameraEnabled && media.localStream) ||
@@ -3197,8 +3390,18 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   // Side / Bottom Drawer Content
   const renderDrawerBody = () => {
     if (activeDrawer === 'chat') {
-      const visibleSlice = mergedMessages.slice(Math.max(0, mergedMessages.length - visibleChatLimit));
-      const hasOlder = mergedMessages.length > visibleChatLimit;
+      const normalizedQuery = chatSearchQuery.trim().toLowerCase();
+      const filteredMessages = normalizedQuery
+        ? mergedMessages.filter(
+            (m) =>
+              m.message.toLowerCase().includes(normalizedQuery) ||
+              m.senderName.toLowerCase().includes(normalizedQuery)
+          )
+        : mergedMessages;
+      const visibleSlice = filteredMessages.slice(
+        Math.max(0, filteredMessages.length - visibleChatLimit)
+      );
+      const hasOlder = filteredMessages.length > visibleChatLimit;
       const isMeChatMuted = Boolean((classroomData.chatMutedUserIds || []).includes(currentUid));
 
       return (
@@ -3245,12 +3448,37 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             </div>
           ) : null}
 
+          {/* Chat Search Bar */}
+          <div className="px-3 py-1.5 border-b border-white/[0.06] shrink-0">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                dir="ltr"
+                value={chatSearchQuery}
+                onChange={(e) => setChatSearchQuery(e.target.value)}
+                placeholder="Search chat messages..."
+                className="w-full h-7 pl-8 pr-7 rounded-lg bg-white/[0.05] border border-white/10 text-[11px] text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-400"
+              />
+              {chatSearchQuery ? (
+                <button
+                  type="button"
+                  onClick={() => setChatSearchQuery('')}
+                  aria-label="Clear search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              ) : null}
+            </div>
+          </div>
+
           {pinnedMessages.length > 0 ? (
             <div className="px-3 py-1.5 bg-amber-500/12 border-b border-amber-400/25 flex items-start gap-2 shrink-0">
               <Pin className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
               <div className="min-w-0 flex-1">
                 <p className="text-[10px] font-bold text-amber-200">Pinned</p>
-                <p className="text-xs text-amber-100/90 truncate">
+                <p className="text-xs text-amber-100/90 truncate" dir="ltr">
                   {pinnedMessages[pinnedMessages.length - 1].message}
                 </p>
               </div>
@@ -3272,15 +3500,21 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 onClick={() => setVisibleChatLimit((l) => l + 40)}
                 className="w-full py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-blue-200"
               >
-                Load older messages ({mergedMessages.length - visibleChatLimit} more)
+                Load older messages ({filteredMessages.length - visibleChatLimit} more)
               </button>
             ) : null}
 
             {visibleSlice.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center text-slate-400 py-6">
                 <MessageSquare className="w-7 h-7 mb-1.5 opacity-40" />
-                <p className="text-xs sm:text-sm font-medium">No messages yet</p>
-                <p className="text-[11px] text-slate-500 mt-0.5">Say hello — academic doubts go in Live Doubts.</p>
+                <p className="text-xs sm:text-sm font-medium">
+                  {normalizedQuery ? 'No matching messages' : 'No messages yet'}
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {normalizedQuery
+                    ? 'Try a different keyword or clear search.'
+                    : 'Say hello — academic doubts go in Doubts.'}
+                </p>
               </div>
             ) : (
               visibleSlice.map((m) => {
@@ -3327,39 +3561,67 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                           </span>
                         ) : null}
                       </span>
-                      {isTeacher && !isSending && !isFailed ? (
+                      {!isSending && !isFailed ? (
                         <div className="flex items-center gap-0.5 shrink-0">
-                          {m.senderRole !== 'teacher' ? (
-                            <button
-                              type="button"
-                              onClick={() => handleToggleChatMuteUser(m.senderId, m.senderName)}
-                              className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-amber-300"
-                              title="Mute/unmute student in chat"
-                              aria-label="Mute student in chat"
-                            >
-                              <VolumeX className="w-3 h-3" />
-                            </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReplyingTo(m);
+                              requestAnimationFrame(() => chatInputRef.current?.focus({ preventScroll: true }));
+                            }}
+                            className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-sky-300"
+                            title="Reply to message"
+                            aria-label="Reply to message"
+                          >
+                            <Reply className="w-3 h-3" />
+                          </button>
+                          {isTeacher ? (
+                            <>
+                              {m.senderRole !== 'teacher' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleChatMuteUser(m.senderId, m.senderName)}
+                                  className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-amber-300"
+                                  title="Mute/unmute student in chat"
+                                  aria-label="Mute student in chat"
+                                >
+                                  <VolumeX className="w-3 h-3" />
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                onClick={() => handleTogglePinMessage(m)}
+                                className={`p-1 rounded hover:bg-white/10 ${m.isPinned ? 'text-amber-300' : 'text-slate-400'}`}
+                                aria-label="Pin message"
+                              >
+                                <Pin className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteMessage(m)}
+                                className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-rose-300"
+                                aria-label="Delete message"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </>
                           ) : null}
-                          <button
-                            type="button"
-                            onClick={() => handleTogglePinMessage(m)}
-                            className={`p-1 rounded hover:bg-white/10 ${m.isPinned ? 'text-amber-300' : 'text-slate-400'}`}
-                            aria-label="Pin message"
-                          >
-                            <Pin className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteMessage(m)}
-                            className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-rose-300"
-                            aria-label="Delete message"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
                         </div>
                       ) : null}
                     </div>
-                    <p className="text-[13px] text-slate-100 break-words leading-snug">{m.message}</p>
+                    {m.replyToSnippet ? (
+                      <div className="mb-1 px-2 py-1 rounded-lg bg-black/30 border-l-2 border-sky-400 text-[10px] text-slate-300 truncate" dir="ltr">
+                        <span className="font-bold text-sky-300 mr-1">{m.replyToSender || 'Reply'}:</span>
+                        {m.replyToSnippet}
+                      </div>
+                    ) : null}
+                    <p
+                      dir="ltr"
+                      style={{ direction: 'ltr', unicodeBidi: 'plaintext', textAlign: 'left' }}
+                      className="text-[13px] text-slate-100 break-words leading-snug"
+                    >
+                      {m.message}
+                    </p>
                     {isSending ? (
                       <p className="mt-1 text-[10px] text-slate-400 flex items-center gap-1">
                         <Loader2 className="w-2.5 h-2.5 animate-spin" /> Sending...
@@ -3429,6 +3691,22 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           </div>
 
           <form onSubmit={handleSendChat} className="px-2.5 pb-2.5 pt-1 pb-safe space-y-1.5 shrink-0">
+            {replyingTo ? (
+              <div className="px-2.5 py-1.5 rounded-xl bg-sky-500/15 border border-sky-400/30 text-[11px] flex items-center justify-between gap-2">
+                <div className="min-w-0 truncate text-slate-200" dir="ltr">
+                  <span className="font-bold text-sky-300 mr-1">Replying to {replyingTo.senderName}:</span>
+                  {replyingTo.message}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setReplyingTo(null)}
+                  className="text-slate-300 hover:text-white shrink-0"
+                  aria-label="Cancel reply"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            ) : null}
             {chatError ? (
               <div className="px-2.5 py-1.5 rounded-xl bg-rose-500/20 border border-rose-400/35 text-[11px] text-rose-100 flex items-center justify-between gap-2">
                 <span>{chatError}</span>
@@ -3456,6 +3734,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               <input
                 ref={chatInputRef}
                 type="text"
+                dir="ltr"
+                style={{ direction: 'ltr', unicodeBidi: 'plaintext', textAlign: 'left' }}
                 enterKeyHint="send"
                 autoComplete="off"
                 maxLength={500}
@@ -3692,41 +3972,99 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     }
 
     if (activeDrawer === 'polls') {
+      const activePollsList = polls.filter((p) => p.status === 'active');
+      const historyPollsList = polls.filter((p) => p.status === 'ended');
+      const displayedPolls = pollFilter === 'active' ? activePollsList : historyPollsList;
+      const ltrStyle: React.CSSProperties = {
+        direction: 'ltr',
+        unicodeBidi: 'plaintext',
+        textAlign: 'left',
+      };
+
       return (
-        <div className="flex flex-col h-full min-h-0 overflow-y-auto px-3.5 py-3 space-y-3 pb-safe">
+        <div
+          dir="ltr"
+          className="flex flex-col h-full min-h-0 overflow-y-auto px-3.5 py-3 space-y-3 pb-safe"
+        >
           {isTeacher ? (
-            isCreatingPoll ? (
+            isCreatingPoll || editingPoll ? (
               <LivePollComposer
+                initialPoll={editingPoll}
                 onLaunch={handleLaunchPollFromComposer}
-                onCancel={() => setIsCreatingPoll(false)}
+                onCancel={() => {
+                  setIsCreatingPoll(false);
+                  setEditingPoll(null);
+                }}
               />
             ) : (
               <button
                 type="button"
-                onClick={() => setIsCreatingPoll(true)}
-                className="w-full h-11 rounded-2xl bg-blue-600/25 border border-blue-400/40 text-blue-100 text-sm font-semibold flex items-center justify-center gap-1.5 shrink-0"
+                onClick={() => {
+                  setEditingPoll(null);
+                  setIsCreatingPoll(true);
+                }}
+                className="w-full h-10 rounded-xl bg-blue-600/25 hover:bg-blue-600/35 border border-blue-400/40 text-blue-100 text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
               >
                 <Plus className="w-4 h-4" /> Create Live Poll
               </button>
             )
           ) : null}
 
-          {polls.length === 0 ? (
+          {/* Active vs History Toggle */}
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-black/30 border border-white/10 shrink-0">
+            <button
+              type="button"
+              onClick={() => setPollFilter('active')}
+              className={`h-7 rounded-lg text-[11px] font-bold transition cursor-pointer tabular-nums ${
+                pollFilter === 'active'
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Active ({activePollsList.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setPollFilter('history')}
+              className={`h-7 rounded-lg text-[11px] font-bold transition cursor-pointer tabular-nums ${
+                pollFilter === 'history'
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              History ({historyPollsList.length})
+            </button>
+          </div>
+
+          {displayedPolls.length === 0 ? (
             <div className="flex flex-col items-center justify-center text-center text-slate-400 py-10">
               <BarChart2 className="w-8 h-8 mb-2 opacity-40" />
-              <p className="text-sm font-medium">No polls launched yet</p>
-              {!isTeacher ? (
+              <p className="text-sm font-medium">
+                {pollFilter === 'active' ? 'No active polls right now' : 'No ended polls yet'}
+              </p>
+              {!isTeacher && pollFilter === 'active' ? (
                 <p className="text-xs text-slate-500 mt-1">
                   Polls will pop up automatically when your teacher starts one.
                 </p>
               ) : null}
             </div>
           ) : (
-            polls.map((poll) => {
+            displayedPolls.map((poll) => {
               const responses = poll.responses || {};
-              const myVote = responses[currentUid];
-              const totalVotes = Object.keys(responses).length;
-              const isRevealed = poll.status === 'ended' && Boolean(poll.correctOptionId);
+              const myVoteRaw = responses[currentUid] || '';
+              const myVotes = poll.pollType === 'multiple'
+                ? myVoteRaw.split(',').filter(Boolean)
+                : myVoteRaw
+                ? [myVoteRaw]
+                : [];
+              const totalVotes = Object.keys(responses).filter((uid) => Boolean(responses[uid])).length;
+              const correctIds =
+                poll.correctOptionIds && poll.correctOptionIds.length > 0
+                  ? poll.correctOptionIds
+                  : poll.correctOptionId
+                  ? [poll.correctOptionId]
+                  : [];
+              const isRevealed = poll.status === 'ended' && correctIds.length > 0;
               const isEndingThis = endingPollId === poll.id;
               const expiryMs = poll.expiresAt ? Date.parse(poll.expiresAt) : NaN;
               const remainingSec = Number.isFinite(expiryMs)
@@ -3736,10 +4074,20 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               return (
                 <div
                   key={poll.id}
+                  dir="ltr"
                   className="p-3.5 rounded-2xl bg-white/[0.05] border border-white/[0.08] space-y-2.5"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <p className="text-sm font-semibold text-white">{poll.question}</p>
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <p dir="ltr" style={ltrStyle} className="text-sm font-semibold text-white break-words">
+                        {poll.question}
+                      </p>
+                      {poll.pollType === 'multiple' ? (
+                        <span className="inline-block text-[9px] uppercase tracking-wider font-bold text-sky-300 bg-sky-500/15 border border-sky-400/30 px-1.5 py-0.5 rounded">
+                          Multiple Choice
+                        </span>
+                      ) : null}
+                    </div>
                     <div className="flex items-center gap-1 shrink-0">
                       {poll.status === 'active' && remainingSec !== null ? (
                         <span
@@ -3772,10 +4120,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   </div>
                   <div className="space-y-1.5">
                     {poll.options.map((opt) => {
-                      const count = Object.values(responses).filter((v) => v === opt.id).length;
+                      const count = Object.values(responses).filter((v) =>
+                        poll.pollType === 'multiple'
+                          ? String(v || '').split(',').includes(opt.id)
+                          : v === opt.id
+                      ).length;
                       const pct = totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0;
-                      const selected = myVote === opt.id;
-                      const isCorrectOpt = Boolean(poll.correctOptionId && poll.correctOptionId === opt.id);
+                      const selected = myVotes.includes(opt.id);
+                      const isCorrectOpt = correctIds.includes(opt.id);
                       const showCorrectGreen = isRevealed && isCorrectOpt;
                       const showWrongRed = !isTeacher && isRevealed && selected && !isCorrectOpt;
                       const showResultsBar = isTeacher || poll.status === 'ended';
@@ -3784,6 +4136,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                         <button
                           key={opt.id}
                           type="button"
+                          dir="ltr"
                           disabled={poll.status === 'ended' || isExpired || isTeacher}
                           onClick={() => handleVotePoll(poll, opt.id)}
                           className={`relative w-full overflow-hidden text-left px-3 py-2.5 rounded-xl border text-xs font-semibold transition-all ${
@@ -3809,7 +4162,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                               ) : showWrongRed ? (
                                 <XCircle className="w-4 h-4 shrink-0 text-white" />
                               ) : null}
-                              <span className="truncate">{opt.text}</span>
+                              <span dir="ltr" style={ltrStyle} className="truncate">
+                                {opt.text}
+                              </span>
                             </span>
                             {showResultsBar ? (
                               <span className="tabular-nums text-[11px] opacity-90 shrink-0">
@@ -3825,7 +4180,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   </div>
 
                   {/* Student waiting indicator when active */}
-                  {!isTeacher && poll.status === 'active' && myVote ? (
+                  {!isTeacher && poll.status === 'active' && myVotes.length > 0 ? (
                     <p className="text-[11px] text-amber-200 font-medium">
                       Vote recorded — waiting for teacher to end poll &amp; reveal answer.
                     </p>
@@ -3844,6 +4199,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                             <button
                               key={opt.id}
                               type="button"
+                              dir="ltr"
                               onClick={() => setEndingPollCorrectId(opt.id)}
                               className={`w-full px-2.5 py-1.5 rounded-lg border text-left text-xs font-medium flex items-center justify-between ${
                                 picked
@@ -3851,7 +4207,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                                   : 'bg-white/[0.05] border-white/10 text-slate-200 hover:bg-white/[0.12]'
                               }`}
                             >
-                              <span className="truncate">{opt.text}</span>
+                              <span dir="ltr" style={ltrStyle} className="truncate">{opt.text}</span>
                               {picked ? <CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> : null}
                             </button>
                           );
@@ -3885,32 +4241,87 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                     </div>
                   ) : null}
 
-                  <div className="flex items-center justify-between text-[11px] text-slate-400">
-                    <span>{isTeacher || poll.status === 'ended' ? `${totalVotes} vote${totalVotes === 1 ? '' : 's'}` : 'Live Poll'}</span>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                    <span className="tabular-nums">
+                      {isTeacher || poll.status === 'ended'
+                        ? `${totalVotes} vote${totalVotes === 1 ? '' : 's'}`
+                        : 'Live Poll'}
+                    </span>
                     {isTeacher && !isEndingThis ? (
-                      poll.status === 'active' ? (
+                      <div className="flex items-center gap-1.5">
                         <button
                           type="button"
                           onClick={() => {
-                            setEndingPollId(poll.id);
-                            setEndingPollCorrectId(poll.correctOptionId || null);
+                            const cIdxs = correctIds
+                              .map((cid) => poll.options.findIndex((o) => o.id === cid))
+                              .filter((i) => i >= 0);
+                            setIsCreatingPoll(false);
+                            setEditingPoll({
+                              id: poll.id,
+                              question: poll.question,
+                              pollType: poll.pollType || 'single',
+                              options: poll.options.map((o) => o.text),
+                              correctIdx: cIdxs.length > 0 ? cIdxs[0] : null,
+                              correctIdxs: cIdxs,
+                              durationSec: poll.timeLimitSeconds || 60,
+                            });
                           }}
-                          className="px-2.5 py-1 rounded-lg bg-rose-500/20 border border-rose-400/35 text-rose-200 font-semibold"
+                          title="Edit poll"
+                          className="w-7 h-7 rounded-lg bg-white/[0.06] hover:bg-white/[0.14] text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
                         >
-                          End &amp; Reveal
+                          <Pencil className="w-3 h-3" />
                         </button>
-                      ) : !poll.correctOptionId ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEndingPollId(poll.id);
-                            setEndingPollCorrectId(null);
-                          }}
-                          className="px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/35 text-emerald-200 font-semibold"
-                        >
-                          Mark Correct
-                        </button>
-                      ) : null
+                        {pendingDeletePollId === poll.id ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleDeletePoll(poll.id)}
+                              className="px-2 py-1 rounded-lg bg-rose-600 text-white text-[10px] font-bold cursor-pointer"
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPendingDeletePollId(null)}
+                              className="px-1.5 py-1 rounded-lg bg-white/10 text-slate-300 text-[10px] cursor-pointer"
+                            >
+                              No
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setPendingDeletePollId(poll.id)}
+                            title="Delete poll"
+                            className="w-7 h-7 rounded-lg bg-white/[0.06] hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 flex items-center justify-center cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                        {poll.status === 'active' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEndingPollId(poll.id);
+                              setEndingPollCorrectId(poll.correctOptionId || null);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-rose-500/20 border border-rose-400/35 text-rose-200 font-semibold cursor-pointer whitespace-nowrap"
+                          >
+                            End &amp; Reveal
+                          </button>
+                        ) : correctIds.length === 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEndingPollId(poll.id);
+                              setEndingPollCorrectId(null);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/35 text-emerald-200 font-semibold cursor-pointer whitespace-nowrap"
+                          >
+                            Mark Correct
+                          </button>
+                        ) : null}
+                      </div>
                     ) : null}
                   </div>
                 </div>
@@ -4003,7 +4414,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 >
                   {isImg && isSafeHttpUrl(r.fileUrl) ? (
                     <a href={r.fileUrl} target="_blank" rel="noopener noreferrer" className="block rounded-xl overflow-hidden bg-black/30">
-                      <img src={r.fileUrl} alt={r.name} className="w-full max-h-36 object-contain" />
+                      <img src={r.fileUrl} alt={r.name} loading="lazy" decoding="async" className="w-full max-h-36 object-contain" />
                     </a>
                   ) : null}
                   <div className="flex items-center justify-between gap-2">
@@ -4583,16 +4994,33 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                     </button>
                   </div>
 
-                  <p className="text-xs sm:text-sm font-bold text-white leading-snug mb-2.5">
+                  <p
+                    dir="ltr"
+                    style={{ direction: 'ltr', unicodeBidi: 'plaintext', textAlign: 'left' }}
+                    className="text-xs sm:text-sm font-bold text-white leading-snug mb-2.5"
+                  >
                     {popupPoll.question}
                   </p>
 
-                  <div className="space-y-1.5">
+                  <div className="space-y-1.5" dir="ltr">
                     {popupPoll.options.map((opt) => {
-                      const count = Object.values(responses).filter((v) => v === opt.id).length;
+                      const popupCorrectIds =
+                        popupPoll.correctOptionIds && popupPoll.correctOptionIds.length > 0
+                          ? popupPoll.correctOptionIds
+                          : popupPoll.correctOptionId
+                          ? [popupPoll.correctOptionId]
+                          : [];
+                      const count = Object.values(responses).filter((v) =>
+                        popupPoll.pollType === 'multiple'
+                          ? String(v || '').split(',').includes(opt.id)
+                          : v === opt.id
+                      ).length;
                       const pct = totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0;
-                      const selected = myVote === opt.id;
-                      const isCorrectOpt = Boolean(popupPoll.correctOptionId && popupPoll.correctOptionId === opt.id);
+                      const selected =
+                        popupPoll.pollType === 'multiple'
+                          ? String(myVote || '').split(',').includes(opt.id)
+                          : myVote === opt.id;
+                      const isCorrectOpt = popupCorrectIds.includes(opt.id);
                       const showGreen = isRevealed && isCorrectOpt;
                       const showRed = isRevealed && selected && !isCorrectOpt;
 
@@ -4600,6 +5028,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                         <button
                           key={opt.id}
                           type="button"
+                          dir="ltr"
                           disabled={popupPoll.status === 'ended' || isExpired}
                           onClick={() => handleVotePoll(popupPoll, opt.id)}
                           className={`relative w-full overflow-hidden text-left px-3 py-2 rounded-xl border text-xs font-semibold transition-all disabled:opacity-70 ${
@@ -4625,7 +5054,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                               ) : showRed ? (
                                 <XCircle className="w-4 h-4 shrink-0 text-white" />
                               ) : null}
-                              <span className="truncate">{opt.text}</span>
+                              <span
+                                dir="ltr"
+                                style={{ direction: 'ltr', unicodeBidi: 'plaintext', textAlign: 'left' }}
+                                className="truncate"
+                              >
+                                {opt.text}
+                              </span>
                             </span>
                             {isRevealed ? (
                               <span className="tabular-nums text-[10px] opacity-90 shrink-0">{pct}%</span>
@@ -4702,26 +5137,103 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           ) : null}
         </main>
 
-        {/* FLOATING RIGHT-SIDE GLASSMORPHIC DRAWER (OVERLAY — NEVER shrinks Whiteboard!) */}
+        {/* TRUE DOCKED RIGHT-SIDE SIDEBAR — Flex sibling so whiteboard is NEVER covered */}
         {activeDrawer && isSideDrawerLayout && !(activeDrawer === 'chat' && chatMinimized) ? (
           <aside
             data-no-autohide
-            className="absolute top-12 right-2.5 bottom-14 w-[310px] sm:w-[340px] max-w-[46vw] rounded-2xl bg-[#0a1120] border border-white/14 shadow-2xl z-30 flex flex-col overflow-hidden"
+            style={{
+              width: chatExpanded
+                ? `min(58vw, ${Math.max(540, sidebarWidth + 160)}px)`
+                : `${sidebarWidth}px`,
+            }}
+            className="relative h-full shrink-0 max-w-[58vw] bg-[#0a1120] border-l border-white/12 shadow-2xl z-30 flex flex-col overflow-hidden"
           >
-            <div className="px-3.5 py-2 border-b border-white/[0.08] flex items-center justify-between shrink-0 gap-2">
-              <h2 className="text-xs sm:text-sm font-bold text-white truncate">{drawerTitle[activeDrawer]}</h2>
-              <div className="flex items-center gap-1 shrink-0">
-                {activeDrawer === 'chat' ? (
-                  <button
-                    type="button"
-                    onClick={() => setChatMinimized(true)}
-                    aria-label="Minimize chat"
-                    title="Minimize chat"
-                    className="w-7 h-7 rounded-full bg-white/[0.08] hover:bg-white/[0.16] flex items-center justify-center"
-                  >
-                    <Minus className="w-3.5 h-3.5" />
-                  </button>
-                ) : null}
+            {/* Left-edge drag resize handle */}
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize sidebar"
+              onPointerDown={startSidebarResize}
+              title="Drag to resize sidebar"
+              className="absolute top-0 bottom-0 -left-1 w-2.5 z-40 cursor-col-resize hover:bg-blue-500/35 active:bg-blue-500/55 transition-colors"
+            />
+
+            {/* Clean 4-tab switcher header */}
+            <div className="px-2 pt-2 pb-1.5 border-b border-white/[0.08] flex items-center justify-between gap-1 shrink-0 bg-[#080e1a]">
+              <div className="grid grid-cols-4 gap-0.5 flex-1 min-w-0 p-0.5 rounded-lg bg-black/35 border border-white/[0.06]">
+                {(
+                  [
+                    { id: 'chat' as DrawerTab, label: 'Chat', badge: unreadChatCount },
+                    { id: 'qa' as DrawerTab, label: 'Doubts', badge: pendingQuestions.length },
+                    { id: 'polls' as DrawerTab, label: 'Polls', badge: polls.filter((p) => p.status === 'active').length },
+                    { id: 'participants' as DrawerTab, label: 'People', badge: participants.length },
+                  ]
+                ).map((tab) => {
+                  const isActive = activeDrawer === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        setChatMinimized(false);
+                        setActiveDrawer(tab.id);
+                      }}
+                      className={`relative h-7 px-1 rounded-md text-[10px] font-bold flex items-center justify-center gap-1 transition cursor-pointer whitespace-nowrap ${
+                        isActive
+                          ? 'bg-blue-600 text-white shadow-sm'
+                          : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
+                      }`}
+                    >
+                      <span className="truncate">{tab.label}</span>
+                      {tab.badge > 0 ? (
+                        <span
+                          className={`px-1 min-w-[14px] h-[14px] rounded-full text-[9px] font-bold flex items-center justify-center tabular-nums ${
+                            isActive ? 'bg-white/25 text-white' : 'bg-white/10 text-slate-200'
+                          }`}
+                        >
+                          {tab.badge > 99 ? '99+' : tab.badge}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setActiveDrawer('resources')}
+                  title="Class Resources"
+                  aria-label="Class Resources"
+                  className={`w-6 h-6 rounded-md flex items-center justify-center cursor-pointer ${
+                    activeDrawer === 'resources'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-white/[0.06] hover:bg-white/[0.14] text-slate-300'
+                  }`}
+                >
+                  <FolderDown className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChatExpanded((v) => !v)}
+                  aria-label={chatExpanded ? 'Shrink sidebar' : 'Expand sidebar'}
+                  title={chatExpanded ? 'Compact Sidebar' : 'Expand Sidebar'}
+                  className="w-6 h-6 rounded-md bg-white/[0.06] hover:bg-blue-500/30 flex items-center justify-center cursor-pointer"
+                >
+                  {chatExpanded ? (
+                    <Minimize2 className="w-3.5 h-3.5 text-sky-300" />
+                  ) : (
+                    <Maximize2 className="w-3.5 h-3.5 text-sky-300" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChatMinimized(true)}
+                  aria-label="Minimize sidebar"
+                  title="Minimize sidebar"
+                  className="w-6 h-6 rounded-md bg-white/[0.06] hover:bg-white/[0.14] flex items-center justify-center cursor-pointer"
+                >
+                  <Minus className="w-3.5 h-3.5 text-slate-300" />
+                </button>
                 <button
                   type="button"
                   onClick={() => {
@@ -4729,12 +5241,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                     setActiveDrawer(null);
                   }}
                   aria-label="Close panel"
-                  className="w-7 h-7 rounded-full bg-white/[0.08] hover:bg-white/[0.16] flex items-center justify-center"
+                  className="w-6 h-6 rounded-md bg-white/[0.06] hover:bg-rose-500/25 flex items-center justify-center cursor-pointer"
                 >
-                  <X className="w-4 h-4" />
+                  <X className="w-3.5 h-3.5 text-slate-300" />
                 </button>
               </div>
             </div>
+
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{renderDrawerBody()}</div>
           </aside>
         ) : null}
@@ -4772,21 +5285,55 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           />
           <div
             className="relative w-full bg-[#0a1120] border-t border-white/12 rounded-t-[26px] flex flex-col shadow-2xl overflow-hidden transition-[height] duration-150"
-            style={{ height: mobileSheetMaxH }}
+            style={{
+              height:
+                activeDrawer === 'chat'
+                  ? chatExpanded
+                    ? '90dvh'
+                    : '78dvh'
+                  : mobileSheetMaxH,
+            }}
           >
-            <div className="px-4 pt-2.5 pb-2.5 border-b border-white/[0.08] flex items-center justify-between shrink-0 gap-2">
-              <h2 className="text-sm font-bold text-white">{drawerTitle[activeDrawer]}</h2>
-              <div className="flex items-center gap-1.5">
-                {activeDrawer === 'chat' ? (
+            <div className="px-3 pt-2.5 pb-2 border-b border-white/[0.08] flex items-center justify-between shrink-0 gap-1.5 bg-[#080e1a]">
+              <div className="grid grid-cols-4 gap-0.5 flex-1 min-w-0 p-0.5 rounded-lg bg-black/35 border border-white/[0.06]">
+                {(
+                  [
+                    { id: 'chat' as DrawerTab, label: 'Chat' },
+                    { id: 'qa' as DrawerTab, label: 'Doubts' },
+                    { id: 'polls' as DrawerTab, label: 'Polls' },
+                    { id: 'participants' as DrawerTab, label: 'People' },
+                  ]
+                ).map((tab) => (
                   <button
+                    key={tab.id}
                     type="button"
-                    onClick={() => setChatMinimized(true)}
-                    aria-label="Minimize chat"
-                    className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center"
+                    onClick={() => {
+                      setChatMinimized(false);
+                      setActiveDrawer(tab.id);
+                    }}
+                    className={`h-8 rounded-md text-[11px] font-bold transition whitespace-nowrap ${
+                      activeDrawer === tab.id
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
                   >
-                    <Minus className="w-4 h-4" />
+                    {tab.label}
                   </button>
-                ) : null}
+                ))}
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setChatExpanded((v) => !v)}
+                  aria-label={chatExpanded ? 'Shrink panel height' : 'Expand panel height'}
+                  className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-blue-500/30 flex items-center justify-center cursor-pointer"
+                >
+                  {chatExpanded ? (
+                    <Minimize2 className="w-4 h-4 text-sky-300" />
+                  ) : (
+                    <Maximize2 className="w-4 h-4 text-sky-300" />
+                  )}
+                </button>
                 <button
                   type="button"
                   onClick={() => {

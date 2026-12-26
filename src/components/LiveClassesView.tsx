@@ -14,12 +14,15 @@ import {
   collection,
   onSnapshot,
   setDoc,
+  addDoc,
   doc,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-import { LiveClass, LiveClassStatus } from '../types';
+import { LiveClass, LiveClassStatus, SubjectFolder, ChapterFolder } from '../types';
 import { useAuth } from '../context/AuthContext';
-import { CreateLiveClassModal } from './CreateLiveClassModal';
+import { useDebounce } from '../hooks/useDebounce';
+import { PaginationControls } from './ui/ProductionUI';
+import { CreateLiveClassModal, type PreClassAttachmentDraft } from './CreateLiveClassModal';
 import { LiveWaitingRoomModal } from './LiveWaitingRoomModal';
 import { LiveClassroomModal } from './LiveClassroomModal';
 import { PostClassHubModal } from './PostClassHubModal';
@@ -30,9 +33,15 @@ import {
 
 interface LiveClassesViewProps {
   onLiveSessionChange?: (isActive: boolean) => void;
+  subjectFolders?: SubjectFolder[];
+  chapterFolders?: ChapterFolder[];
 }
 
-export const LiveClassesView: React.FC<LiveClassesViewProps> = ({ onLiveSessionChange }) => {
+export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
+  onLiveSessionChange,
+  subjectFolders = [],
+  chapterFolders = [],
+}) => {
   const { userProfile, currentUser, role, activeAssignment, sessionToken } = useAuth();
   const isTeacher = role === 'teacher' || role === 'admin';
   const lockedAssignment = role === 'teacher' ? activeAssignment : null;
@@ -42,6 +51,9 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({ onLiveSessionC
   const [liveClasses, setLiveClasses] = useState<LiveClass[]>([]);
   const [filterTab, setFilterTab] = useState<'all' | 'live' | 'upcoming' | 'recordings' | 'analytics'>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearch = useDebounce(searchQuery, 200);
+  const [currentPage, setCurrentPage] = useState(1);
+  const PAGE_SIZE = 9;
 
   // Modals state
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -169,10 +181,12 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({ onLiveSessionC
     : liveClasses;
 
   const filteredClasses = visibleClasses.filter((c) => {
+    const q = debouncedSearch.trim().toLowerCase();
     const matchesSearch =
-      c.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      c.subjectName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      c.teacherName.toLowerCase().includes(searchQuery.toLowerCase());
+      !q ||
+      c.title.toLowerCase().includes(q) ||
+      c.subjectName.toLowerCase().includes(q) ||
+      c.teacherName.toLowerCase().includes(q);
 
     if (!matchesSearch) return false;
 
@@ -182,18 +196,25 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({ onLiveSessionC
     return true;
   });
 
+  const safePage = Math.min(currentPage, Math.max(1, Math.ceil(filteredClasses.length / PAGE_SIZE)));
+  const paginatedClasses = filteredClasses.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
     // Schedule class submission (STRICTLY teacher/admin only; enforces server-side assignment lock & conflict checks)
   const handleScheduleClass = async (
-    classData: Omit<LiveClass, 'id' | 'createdAt' | 'updatedAt' | 'recordingStatus'> & { assignmentId?: string }
+    classData: Omit<LiveClass, 'id' | 'createdAt' | 'updatedAt' | 'recordingStatus'> & {
+      assignmentId?: string;
+      preClassResources?: PreClassAttachmentDraft[];
+    }
   ) => {
     if (!canSchedule) {
       throw new Error('You do not have permission to schedule live classes for this assignment.');
     }
+    const { preClassResources = [], ...classCore } = classData;
     const nowIso = new Date().toISOString();
     const rawPayload: any = {
-      ...classData,
-      teacherId: lockedAssignment?.teacherId || currentUser?.uid || userProfile?.id || classData.teacherId,
-      teacherName: lockedAssignment?.teacherName || userProfile?.displayName || classData.teacherName,
+      ...classCore,
+      teacherId: lockedAssignment?.teacherId || currentUser?.uid || userProfile?.id || classCore.teacherId,
+      teacherName: lockedAssignment?.teacherName || userProfile?.displayName || classCore.teacherName,
       ...(lockedAssignment
         ? {
             subjectId: lockedAssignment.subjectId,
@@ -265,9 +286,34 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({ onLiveSessionC
           console.warn('Firestore mirror warning on schedule:', err);
         }
       );
+
+      // Save any pre-class notes/slides into the class resources subcollection
+      if (preClassResources.length > 0) {
+        const uploaderUid = currentUser?.uid || userProfile?.id || authoritativeClass.teacherId;
+        const uploaderName = userProfile?.displayName || authoritativeClass.teacherName || 'Teacher';
+        await Promise.all(
+          preClassResources.map((item) =>
+            addDoc(collection(db, 'liveClasses', authoritativeClass!.id, 'resources'), {
+              classId: authoritativeClass!.id,
+              name: item.name,
+              fileUrl: item.fileUrl,
+              fileType: item.fileType,
+              ...(item.fileSize ? { fileSize: item.fileSize } : {}),
+              uploadedBy: uploaderUid,
+              uploadedByName: uploaderName,
+              preClass: true,
+              createdAt: nowIso,
+            }).catch((err) => console.warn('Could not save pre-class note:', err))
+          )
+        );
+      }
     }
 
-    setSuccessToast(`Live Class "${authoritativeClass.title}" has been scheduled!`);
+    setSuccessToast(
+      preClassResources.length > 0
+        ? `Live Class "${authoritativeClass.title}" scheduled with ${preClassResources.length} pre-class note(s)!`
+        : `Live Class "${authoritativeClass.title}" has been scheduled!`
+    );
     setTimeout(() => setSuccessToast(null), 5000);
   };
 
@@ -533,7 +579,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({ onLiveSessionC
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {filteredClasses.map((cls) => {
+            {paginatedClasses.map((cls) => {
               const isLive = cls.status === 'LIVE';
               const isEnded = cls.status === 'ENDED';
               const isAvailable = cls.status === 'AVAILABLE' || !!cls.recordingUrl;
@@ -641,6 +687,13 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({ onLiveSessionC
             })}
           </div>
         )}
+        <PaginationControls
+          page={safePage}
+          totalItems={filteredClasses.length}
+          pageSize={PAGE_SIZE}
+          onPageChange={setCurrentPage}
+          itemLabel="classes"
+        />
       </div>
 
       {/* MODALS */}
@@ -651,6 +704,8 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({ onLiveSessionC
           onClose={() => setIsCreateOpen(false)}
           onSubmit={handleScheduleClass}
           lockedAssignment={lockedAssignment}
+          subjectFolders={subjectFolders}
+          chapterFolders={chapterFolders}
         />
       )}
 

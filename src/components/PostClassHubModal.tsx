@@ -823,7 +823,7 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
                                   onClick={() => setPreviewImageUrl(res.fileUrl)}
                                   className="w-11 h-11 rounded-lg overflow-hidden bg-black/10 shrink-0 cursor-pointer"
                                 >
-                                  <img src={res.fileUrl} alt={res.name} className="w-full h-full object-cover" />
+                                  <img src={res.fileUrl} alt={res.name} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                                 </button>
                               ) : (
                                 <div className="w-11 h-11 rounded-lg bg-blue-100 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
@@ -986,7 +986,7 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
                             onClick={() => setPreviewImageUrl(res.fileUrl)}
                             className="w-full h-36 rounded-xl overflow-hidden bg-slate-200 dark:bg-slate-900 cursor-pointer"
                           >
-                            <img src={res.fileUrl} alt={res.name} className="w-full h-full object-contain" />
+                            <img src={res.fileUrl} alt={res.name} loading="lazy" decoding="async" className="w-full h-full object-contain" />
                           </button>
                         )}
                         <div className="flex items-center justify-between gap-2">

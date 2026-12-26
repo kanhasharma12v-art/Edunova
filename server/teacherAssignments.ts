@@ -321,6 +321,7 @@ export interface TeacherAssignmentService {
     assignments: TeacherAssignment[];
     permissionVersion: number;
   };
+  purgeFullyDeletedDoubts: (maxAgeMs?: number) => { purgedDoubts: number; purgedSolutions: number };
 }
 
 export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentDeps): TeacherAssignmentService {
@@ -1670,7 +1671,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
     if (!sess) return;
 
     if (sess.role === 'admin') {
-      return res.json({ doubts: store.doubts });
+      return res.json({ doubts: store.doubts.filter((d) => !d.adminDeleted && !d.fullyDeletedAt) });
     }
 
     const assignmentId = typeof req.query.assignmentId === 'string' ? req.query.assignmentId : null;
@@ -1697,20 +1698,130 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
       });
     }
 
-    const scoped = store.doubts.filter((d) => matchesDoubtScope(check.assignment!, d));
+    const scoped = store.doubts.filter(
+      (d) => !d.teacherDeleted && !d.adminDeleted && !d.fullyDeletedAt && matchesDoubtScope(check.assignment!, d)
+    );
     return res.json({
       assignment: stripSecrets(check.assignment),
       doubts: scoped,
     });
   });
 
-  // GET /api/doubts/sync — authoritative doubt status & solutions overlay (prevents solved doubts reverting to pending on refresh)
+  // GET /api/doubts/sync — authoritative doubt status, deletion flags & solutions overlay
   app.get('/api/doubts/sync', (_req: Request, res: Response) => {
+    const deletedDoubtIds = store.doubts
+      .filter((d) => Boolean(d.adminDeleted || d.fullyDeletedAt))
+      .map((d) => d.id);
+    const activeDoubts = store.doubts.filter((d) => !d.adminDeleted && !d.fullyDeletedAt);
+    const activeDoubtIds = new Set(activeDoubts.map((d) => d.id));
     return res.json({
-      doubts: store.doubts,
-      solutions: store.solutions,
+      doubts: activeDoubts,
+      solutions: store.solutions.filter((s) => activeDoubtIds.has(s.doubtId)),
+      deletedDoubtIds,
       updatedAt: store.updatedAt,
     });
+  });
+
+  // POST /api/doubts/:doubtId/delete — persistent soft-delete per end; marks fullyDeletedAt when deleted from all ends
+  app.post('/api/doubts/:doubtId/delete', (req: Request, res: Response) => {
+    const doubtId = String(req.params.doubtId || '').trim();
+    if (!doubtId || !/^[a-zA-Z0-9_\-:.]{1,128}$/.test(doubtId)) {
+      return res.status(400).json({ error: 'Invalid doubt ID.' });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const requestedRole = String(body.role || 'student').trim().toLowerCase();
+    const nowIso = new Date().toISOString();
+
+    let doubt = store.doubts.find((d) => d.id === doubtId);
+
+    // If a verified teacher/admin session is attached, honor elevated role; never let unauthenticated callers act as teacher/admin
+    const token = parseBearerToken(req);
+    const sess = token ? activeSessions.get(token) : undefined;
+    const isValidSess = Boolean(sess && sess.expiresAt > Date.now());
+
+    if (requestedRole === 'admin' || requestedRole === 'teacher') {
+      if (!isValidSess || !sess || (sess.role !== 'admin' && sess.role !== 'teacher')) {
+        return res.status(401).json({ error: 'Authorized teacher or admin session required to delete doubts.' });
+      }
+      if (!doubt) {
+        // Create tombstone so future syncs never resurrect it
+        doubt = {
+          id: doubtId,
+          studentId: String(body.studentId || 'unknown'),
+          studentName: 'Student',
+          subjectId: normalizeSubjectId(String(body.subjectId || 'general')),
+          subjectName: String(body.subjectName || 'General'),
+          chapterTitle: 'General',
+          questionText: '',
+          status: 'closed',
+          createdAt: nowIso,
+        };
+        store.doubts.unshift(doubt);
+      }
+
+      if (sess.role === 'admin') {
+        doubt.adminDeleted = true;
+        doubt.teacherDeleted = true;
+        doubt.teacherDeletedAt = doubt.teacherDeletedAt || nowIso;
+        doubt.deletedAt = nowIso;
+        doubt.fullyDeletedAt = nowIso;
+        store.solutions = store.solutions.filter((s) => s.doubtId !== doubtId);
+      } else {
+        doubt.teacherDeleted = true;
+        doubt.teacherDeletedAt = nowIso;
+        if (doubt.studentDeleted) {
+          doubt.deletedAt = nowIso;
+          doubt.fullyDeletedAt = nowIso;
+        }
+      }
+
+      saveStore();
+      return res.json({ ok: true, id: doubtId, doubt });
+    }
+
+    // Student soft-delete (strictly owner-scoped)
+    const studentId = String(body.studentId || '').trim();
+    if (!doubt) {
+      if (!studentId) {
+        return res.status(400).json({ error: 'Student ID is required.' });
+      }
+      doubt = {
+        id: doubtId,
+        studentId,
+        studentName: 'Student',
+        subjectId: normalizeSubjectId(String(body.subjectId || 'general')),
+        subjectName: String(body.subjectName || 'General'),
+        chapterTitle: 'General',
+        questionText: '',
+        status: 'pending',
+        createdAt: nowIso,
+        studentDeleted: true,
+        studentDeletedAt: nowIso,
+      };
+      store.doubts.unshift(doubt);
+      saveStore();
+      return res.json({ ok: true, id: doubtId, doubt });
+    }
+
+    if (
+      studentId &&
+      doubt.studentId !== studentId &&
+      doubt.studentId !== 'student-demo-101' &&
+      doubt.studentId !== 'student-user'
+    ) {
+      return res.status(403).json({ error: 'You can only remove your own doubts.' });
+    }
+
+    doubt.studentDeleted = true;
+    doubt.studentDeletedAt = nowIso;
+    if (doubt.teacherDeleted || doubt.adminDeleted) {
+      doubt.deletedAt = doubt.deletedAt || nowIso;
+      doubt.fullyDeletedAt = doubt.fullyDeletedAt || nowIso;
+      store.solutions = store.solutions.filter((s) => s.doubtId !== doubtId);
+    }
+    saveStore();
+    return res.json({ ok: true, id: doubtId, doubt });
   });
 
   // POST /api/teacher/doubts/:doubtId/action — accept/solve/reply with zero-trust check + persistent upsert
@@ -1960,7 +2071,9 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
 
     const safeAsgn = stripSecrets(check.assignment);
     const scopedDoubts = check.assignment.permissions.canManageDoubts
-      ? store.doubts.filter((d) => matchesDoubtScope(check.assignment!, d))
+      ? store.doubts.filter(
+          (d) => !d.teacherDeleted && !d.adminDeleted && !d.fullyDeletedAt && matchesDoubtScope(check.assignment!, d)
+        )
       : [];
     const scopedClasses = serverLiveClasses.filter((c) => matchesClassScope(safeAsgn, c));
     const todayStr = new Date().toISOString().split('T')[0];
@@ -2137,10 +2250,39 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
     saveStore();
   }
 
+  function purgeFullyDeletedDoubts(maxAgeMs = 24 * 60 * 60 * 1000): {
+    purgedDoubts: number;
+    purgedSolutions: number;
+  } {
+    const cutoff = Date.now() - maxAgeMs;
+    const beforeDoubts = store.doubts.length;
+    const removedIds = new Set<string>();
+    store.doubts = store.doubts.filter((d) => {
+      if (!d.fullyDeletedAt) return true;
+      const ts = Date.parse(d.fullyDeletedAt);
+      if (Number.isNaN(ts) || ts <= cutoff) {
+        removedIds.add(d.id);
+        return false;
+      }
+      return true;
+    });
+    const purgedDoubts = beforeDoubts - store.doubts.length;
+
+    let purgedSolutions = 0;
+    if (removedIds.size > 0) {
+      const beforeSol = store.solutions.length;
+      store.solutions = store.solutions.filter((s) => !removedIds.has(s.doubtId));
+      purgedSolutions = beforeSol - store.solutions.length;
+      saveStore();
+    }
+    return { purgedDoubts, purgedSolutions };
+  }
+
   return {
     enforceTeacherClassSchedule,
     recordClassScheduledAudit,
     getActiveAssignmentsForTeacher,
     getTeacherPermissionSnapshot,
+    purgeFullyDeletedDoubts,
   };
 }

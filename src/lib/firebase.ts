@@ -70,6 +70,40 @@ export function isInIframe(): boolean {
   }
 }
 
+/**
+ * Detects Android WebView / Web2APK wrapper environments where Google OAuth popups
+ * or redirects can stall on a blank white screen.
+ */
+export function isEmbeddedWebView(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isAndroidWV = /; wv\)/i.test(ua) || (/Android/i.test(ua) && /Version\/\d+\.\d+.*Chrome/i.test(ua));
+  const isWrapper = /\b(Web2APK|WebIntoApp|Median|GoNative|AppGeyser|Sketchware)\b/i.test(ua);
+  return isAndroidWV || isWrapper;
+}
+
+const GOOGLE_REDIRECT_PENDING_KEY = 'edunova_google_redirect_pending_ts';
+
+export function markGoogleRedirectPending(): void {
+  try {
+    localStorage.setItem(GOOGLE_REDIRECT_PENDING_KEY, String(Date.now()));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function consumeGoogleRedirectPending(): boolean {
+  try {
+    const raw = localStorage.getItem(GOOGLE_REDIRECT_PENDING_KEY);
+    if (!raw) return false;
+    localStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+    const ts = Number(raw);
+    return Number.isFinite(ts) && Date.now() - ts < 2 * 60 * 1000;
+  } catch {
+    return false;
+  }
+}
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -203,24 +237,56 @@ export function formatGoogleAuthError(err: any): {
 }
 
 export async function loginWithGoogle(): Promise<User> {
-  await ensureAuthPersistence();
-  const result = await signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
-  return result.user;
+  // Fast timeout guard prevents frozen blank popup screens in Android WebView / Web2APK wrappers
+  const timeoutMs = isEmbeddedWebView() ? 18000 : 45000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const popupPromise = signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const err: any = new Error(
+        isEmbeddedWebView()
+          ? 'Google Sign-In did not finish inside this app window. Tap "Try Redirect Sign-In" below or open EduNova in Chrome.'
+          : 'Google Sign-In timed out. Please try again.'
+      );
+      err.code = isEmbeddedWebView() ? 'auth/popup-blocked' : 'auth/network-request-failed';
+      reject(err);
+    }, timeoutMs);
+  });
+  try {
+    const result = await Promise.race([popupPromise, timeoutPromise]);
+    return result.user;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function loginWithGoogleRedirect(): Promise<void> {
   await ensureAuthPersistence();
+  markGoogleRedirectPending();
   await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
 }
 
 export async function checkGoogleRedirectResult(): Promise<User | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await ensureAuthPersistence();
-    const result = await getRedirectResult(auth, browserPopupRedirectResolver);
-    return result?.user || null;
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), 4500);
+    });
+    const result = await Promise.race([
+      getRedirectResult(auth, browserPopupRedirectResolver),
+      timeoutPromise,
+    ]);
+    if (result?.user) {
+      consumeGoogleRedirectPending();
+      return result.user;
+    }
+    return null;
   } catch (err) {
     console.warn('Redirect sign-in result check notice:', err);
     return null;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
