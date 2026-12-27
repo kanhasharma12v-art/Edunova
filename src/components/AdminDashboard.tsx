@@ -53,6 +53,7 @@ import {
 } from '../types';
 import { SUBJECTS } from '../lib/constants';
 import { AdminTeacherAssignmentsPanel } from './AdminTeacherAssignmentsPanel';
+import { AdminPlatformControlsPanel } from './AdminPlatformControlsPanel';
 
 export interface AccessCodeRecord {
   id: string;
@@ -110,6 +111,7 @@ interface AdminDashboardProps {
   materials: StudyMaterial[];
   topics?: TopicItem[];
   onOpenDoubt: (doubt: Doubt) => void;
+  onEditDoubtSubject?: (doubt: Doubt) => void;
   onNavigateTab: (tab: TabType) => void;
   onDeleteDoubt: (doubtId: string) => Promise<void>;
   onSwitchPersona: (role: 'student' | 'teacher' | 'admin') => void;
@@ -131,6 +133,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   materials,
   topics = [],
   onOpenDoubt,
+  onEditDoubtSubject,
   onNavigateTab,
   onDeleteDoubt,
   onSwitchPersona,
@@ -143,7 +146,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onDeleteQuiz,
   onPurgeAllData,
 }) => {
-  const [activeTab, setActiveTab] = useState<'students' | 'codes' | 'teachers' | 'overview' | 'doubts' | 'solutions' | 'subjects' | 'security'>('teachers');
+  const [activeTab, setActiveTab] = useState<'platform' | 'students' | 'codes' | 'teachers' | 'overview' | 'doubts' | 'solutions' | 'subjects' | 'security'>('teachers');
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'accepted' | 'solved'>('all');
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
@@ -384,6 +387,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       <nav className="flex items-center gap-5 border-b border-slate-200 dark:border-slate-800 overflow-x-auto scrollbar-none px-1">
         {[
           { id: 'teachers' as const, label: 'Teacher Management' },
+          { id: 'platform' as const, label: 'Subjects, Live & Reports' },
           { id: 'overview' as const, label: 'Overview' },
           { id: 'doubts' as const, label: `Doubts (${doubts.length})` },
           { id: 'solutions' as const, label: `Solutions (${solutions.length})` },
@@ -410,6 +414,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* 3b. Tab: Teacher Management & Subject-Wise Assignments */}
       {activeTab === 'teachers' && <AdminTeacherAssignmentsPanel />}
+
+      {/* 3c. Tab: Subjects CRUD, All Live Classes End/Delete & Reports 1-Tap Block */}
+      {activeTab === 'platform' && <AdminPlatformControlsPanel />}
 
       {/* 4. Tab: Overview & Quick Review */}
       {activeTab === 'overview' && (
@@ -508,7 +515,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {doubts.slice(0, 4).map((doubt) => (
                 <div key={doubt.id} className="py-3 flex items-center justify-between gap-3">
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 mb-0.5">
+                    <div className="flex items-center gap-2 flex-wrap mb-0.5">
                       <Badge
                         variant={
                           doubt.status === 'solved'
@@ -521,6 +528,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         {doubt.status}
                       </Badge>
                       <span className="text-xs font-semibold text-slate-900">{doubt.subjectName}</span>
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 border border-sky-200">
+                        {doubt.classLevels && doubt.classLevels.length > 0
+                          ? doubt.classLevels.join(', ')
+                          : doubt.classLevel || 'Unassigned'}
+                      </span>
                       <span className="text-[11px] text-slate-400">· {doubt.studentName}</span>
                     </div>
                     <p className="text-xs text-slate-700 truncate">{doubt.questionText}</p>
@@ -598,13 +610,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <span className="text-xs font-bold text-slate-900">{doubt.subjectName}</span>
                           <span className="text-xs text-slate-400">/</span>
                           <span className="text-xs text-slate-600">{doubt.chapterTitle}</span>
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 border border-sky-200">
+                            {doubt.classLevels && doubt.classLevels.length > 0
+                              ? doubt.classLevels.join(', ')
+                              : doubt.classLevel || 'Unassigned'}
+                          </span>
                         </div>
                         <h4 className="text-xs sm:text-sm font-semibold text-slate-900 leading-snug">
                           {doubt.questionText}
                         </h4>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center flex-wrap justify-end gap-1.5 shrink-0">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          icon={<Pencil className="w-3.5 h-3.5" />}
+                          onClick={() => (onEditDoubtSubject ? onEditDoubtSubject(doubt) : onOpenDoubt(doubt))}
+                          title="Edit Doubt Subject and Target Classes"
+                        >
+                          Edit Subject
+                        </Button>
                         <Button
                           variant="outline"
                           size="sm"

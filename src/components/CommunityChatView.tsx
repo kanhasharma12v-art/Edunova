@@ -32,7 +32,18 @@ import {
   User,
   X,
 } from 'lucide-react';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  limit,
+  query,
+  setDoc,
+} from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
+import { db } from '../lib/firebase';
+import { normalizeClassLevel } from '../lib/constants';
 import { convertImageFileToWebP } from '../lib/imageOptimizer';
 import {
   CommunityComment,
@@ -94,6 +105,86 @@ function isSafeDisplayUrl(url?: string | null): url is string {
   return url.startsWith('/uploads/') || /^https?:\/\//i.test(url) || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(url);
 }
 
+function stripUndefined<T>(obj: T): T {
+  if (Array.isArray(obj)) {
+    return obj.map((item) => stripUndefined(item)) as unknown as T;
+  }
+  if (obj && typeof obj === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefined(v);
+      }
+    }
+    return out as T;
+  }
+  return obj;
+}
+
+function normalizeCommunityClassClient(value?: string | null): string {
+  const base = normalizeClassLevel(value);
+  if (!base || base === 'all') return base;
+  const romanMatch = base.match(/\b(?:class|grade|std)?\s*(xii|xi|ix|x|viii|vii|vi)\b/i);
+  if (romanMatch && romanMatch[1]) {
+    const map: Record<string, string> = { vi: '6', vii: '7', viii: '8', ix: '9', x: '10', xi: '11', xii: '12' };
+    return `class ${map[romanMatch[1].toLowerCase()]}`;
+  }
+  return base;
+}
+
+function matchesGroupClassClient(
+  groupClass: string | undefined | null,
+  myClass: string,
+  isAdminUser: boolean
+): boolean {
+  if (isAdminUser) return true;
+  const normGroup = normalizeCommunityClassClient(groupClass || 'All Classes');
+  const normMe = normalizeCommunityClassClient(myClass);
+  if (!normGroup || normGroup === 'all') return true;
+  if (!normMe || normMe === 'all') return false;
+  return normGroup === normMe;
+}
+
+function toFirestoreGroup(group: CommunityGroup): Record<string, unknown> {
+  const {
+    isBlockedForMe: _b,
+    hasAcceptedTermsForMe: _a,
+    postCount: _p,
+    messageCount: _m,
+    timetableCount: _t,
+    ...rest
+  } = group;
+  return stripUndefined({
+    ...rest,
+    blockedMembers: Array.isArray(rest.blockedMembers) ? rest.blockedMembers : [],
+    acceptedTermsBy: Array.isArray(rest.acceptedTermsBy) ? rest.acceptedTermsBy : [],
+    bannedKeywords: Array.isArray(rest.bannedKeywords) ? rest.bannedKeywords : [],
+  });
+}
+
+function toCompactFirestorePost(post: CommunityPost): Record<string, unknown> {
+  const safePhotos = Array.isArray(post.photos)
+    ? post.photos.filter((u) => {
+        if (!isSafeDisplayUrl(u)) return false;
+        if (u.startsWith('data:image/') && u.length > 150_000) return false;
+        return true;
+      })
+    : [];
+  const safeUserPhoto =
+    post.userPhoto && !(post.userPhoto.startsWith('data:image/') && post.userPhoto.length > 100_000)
+      ? post.userPhoto
+      : null;
+  return stripUndefined({
+    ...post,
+    userPhoto: safeUserPhoto,
+    photos: safePhotos,
+    reactions: post.reactions || {},
+    views: typeof post.views === 'number' ? post.views : 1,
+    comments: Array.isArray(post.comments) ? post.comments : [],
+    reportedBy: Array.isArray(post.reportedBy) ? post.reportedBy : [],
+  });
+}
+
 const SafeAvatar: React.FC<{ src?: string | null; name: string; size?: 'sm' | 'md' }> = ({ src, name, size = 'md' }) => {
   const [failed, setFailed] = useState(false);
   const cls = size === 'sm' ? 'w-8 h-8' : 'w-10 h-10';
@@ -122,12 +213,18 @@ interface CommunityChatViewProps {
 }
 
 export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose }) => {
-  const { userProfile, currentUser, role, sessionToken } = useAuth();
+  const { userProfile, currentUser, role, sessionToken, activeAssignment } = useAuth();
   const userId = userProfile?.id || currentUser?.uid || 'student-guest';
   const userName = userProfile?.displayName || currentUser?.displayName || 'Student';
   const userPhoto = userProfile?.photoURL || currentUser?.photoURL || '';
   const isPrivileged = role === 'admin' || role === 'teacher';
   const isAdmin = role === 'admin';
+  const activeClassLevel =
+    role === 'teacher'
+      ? (activeAssignment?.classLevel || '')
+      : role === 'student'
+        ? (userProfile?.grade || '')
+        : '';
 
   const authHeaders = useMemo(() => {
     let tok = sessionToken || '';
@@ -141,8 +238,16 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
     return headers;
   }, [sessionToken]);
 
+  const selectedGroupStorageKey = `edunova_community_selected_group_${userId}`;
+
   const [groups, setGroups] = useState<CommunityGroup[]>([]);
-  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(`edunova_community_selected_group_${userProfile?.id || currentUser?.uid || 'student-guest'}`);
+    } catch {
+      return null;
+    }
+  });
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [feedTab, setFeedTab] = useState<FeedTab>('all');
   const [screenMode, setScreenMode] = useState<ScreenMode>('feed');
@@ -190,7 +295,9 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
   // Create Group screen (Admin/Teacher)
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupDesc, setNewGroupDesc] = useState('');
-  const [newGroupClass, setNewGroupClass] = useState('All Classes');
+  const [newGroupClass, setNewGroupClass] = useState(
+    activeClassLevel || 'Class 11'
+  );
   const [newGroupTerms, setNewGroupTerms] = useState('');
   const [newGroupKeywords, setNewGroupKeywords] = useState('');
   const [creatingGroup, setCreatingGroup] = useState(false);
@@ -198,15 +305,38 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
   // Rules editor
   const [editName, setEditName] = useState('');
   const [editDesc, setEditDesc] = useState('');
+  const [editClassLevel, setEditClassLevel] = useState('All Classes');
   const [editTerms, setEditTerms] = useState('');
   const [editKeywords, setEditKeywords] = useState('');
   const [savingRules, setSavingRules] = useState(false);
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
+  const [drawerConfirmDeleteId, setDrawerConfirmDeleteId] = useState<string | null>(null);
+
+  const deletedGroupIdsRef = useRef<Set<string>>(new Set());
+  const deletedPostIdsRef = useRef<Set<string>>(new Set());
+  const deletedTtIdsRef = useRef<Set<string>>(new Set());
+  const groupsRef = useRef<CommunityGroup[]>([]);
+  const loadedGroupIdRef = useRef<string | null>(null);
 
   // Moderation block form
   const [blockUserId, setBlockUserId] = useState('');
   const [blockUserName, setBlockUserName] = useState('');
   const [blockReason, setBlockReason] = useState('');
+
+  useEffect(() => {
+    groupsRef.current = groups;
+  }, [groups]);
+
+  const persistSelectedGroup = useCallback(
+    (groupId: string | null) => {
+      setSelectedGroupId(groupId);
+      try {
+        if (groupId) localStorage.setItem(selectedGroupStorageKey, groupId);
+        else localStorage.removeItem(selectedGroupStorageKey);
+      } catch {}
+    },
+    [selectedGroupStorageKey]
+  );
 
   const showToast = useCallback((type: 'error' | 'success', text: string) => {
     setToast({ type, text });
@@ -220,44 +350,290 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
 
   const fetchGroups = useCallback(async () => {
     try {
-      const res = await fetch(`/api/community/groups?userId=${encodeURIComponent(userId)}`, {
-        headers: authHeaders,
-      });
-      if (!res.ok) throw new Error('Could not load community groups.');
-      const data = await res.json();
-      const list = Array.isArray(data.groups) ? (data.groups as CommunityGroup[]) : [];
+      const qs = new URLSearchParams({ userId });
+      if (activeClassLevel) qs.set('classLevel', activeClassLevel);
+
+      let serverGroups: CommunityGroup[] = [];
+      let serverDeletedIds: string[] = [];
+      let serverOk = false;
+
+      try {
+        const res = await fetch(`/api/community/groups?${qs.toString()}`, {
+          headers: authHeaders,
+          cache: 'no-store',
+        });
+        if (res.ok) {
+          const data = await res.json();
+          serverGroups = Array.isArray(data.groups) ? (data.groups as CommunityGroup[]) : [];
+          serverDeletedIds = Array.isArray(data.deletedGroupIds) ? data.deletedGroupIds : [];
+          serverOk = true;
+        }
+      } catch {}
+
+      for (const id of serverDeletedIds) deletedGroupIdsRef.current.add(id);
+
+      let cloudGroups: CommunityGroup[] = [];
+      if (currentUser) {
+        try {
+          const snap = await getDocs(query(collection(db, 'communityGroups'), limit(100)));
+          cloudGroups = snap.docs
+            .map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as unknown as CommunityGroup)
+            .filter((g) => g && g.id && g.name);
+        } catch {}
+      }
+
+      if (!serverOk && cloudGroups.length === 0) {
+        throw new Error('Could not load community groups.');
+      }
+
+      const mergedMap = new Map<string, CommunityGroup>();
+      const serverIds = new Set<string>();
+      const cloudIds = new Set<string>();
+
+      for (const g of cloudGroups) {
+        if (!g?.id || deletedGroupIdsRef.current.has(g.id)) continue;
+        cloudIds.add(g.id);
+        mergedMap.set(g.id, g);
+      }
+
+      for (const g of serverGroups) {
+        if (!g?.id || deletedGroupIdsRef.current.has(g.id)) continue;
+        serverIds.add(g.id);
+        const existing = mergedMap.get(g.id);
+        if (!existing) {
+          mergedMap.set(g.id, g);
+        } else {
+          const serverTime = new Date(g.updatedAt || g.createdAt || 0).getTime();
+          const cloudTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+          mergedMap.set(g.id, serverTime >= cloudTime ? g : { ...existing, isBlockedForMe: g.isBlockedForMe, hasAcceptedTermsForMe: g.hasAcceptedTermsForMe });
+        }
+      }
+
+      const myNorm = normalizeCommunityClassClient(activeClassLevel);
+      const list = Array.from(mergedMap.values())
+        .filter((g) => matchesGroupClassClient(g.classLevel, activeClassLevel, isAdmin))
+        .map((g) => ({
+          ...g,
+          blockedMembers: Array.isArray(g.blockedMembers) ? g.blockedMembers : [],
+          acceptedTermsBy: Array.isArray(g.acceptedTermsBy) ? g.acceptedTermsBy : [],
+          bannedKeywords: Array.isArray(g.bannedKeywords) ? g.bannedKeywords : [],
+          isBlockedForMe:
+            typeof g.isBlockedForMe === 'boolean'
+              ? g.isBlockedForMe
+              : Array.isArray(g.blockedMembers) && g.blockedMembers.some((b) => b.userId === userId),
+          hasAcceptedTermsForMe:
+            typeof g.hasAcceptedTermsForMe === 'boolean'
+              ? g.hasAcceptedTermsForMe
+              : Array.isArray(g.acceptedTermsBy) && g.acceptedTermsBy.includes(userId),
+        }))
+        .sort((a, b) => {
+          if (myNorm && myNorm !== 'all') {
+            const aExact = normalizeCommunityClassClient(a.classLevel) === myNorm ? 1 : 0;
+            const bExact = normalizeCommunityClassClient(b.classLevel) === myNorm ? 1 : 0;
+            if (aExact !== bExact) return bExact - aExact;
+          }
+          return new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime();
+        });
+
       setGroups(list);
+
+      // Re-hydrate server store from Firestore if admin/teacher sees cloud groups missing locally
+      if (isPrivileged && currentUser) {
+        const missingInServer = cloudGroups.filter(
+          (g) => !serverIds.has(g.id) && !deletedGroupIdsRef.current.has(g.id)
+        );
+        if (missingInServer.length > 0) {
+          fetch('/api/community/sync', {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({ groups: missingInServer }),
+          }).catch(() => {});
+        }
+        // Admin also backs up any server-only groups to Firestore so they survive restarts permanently
+        if (isAdmin) {
+          const missingInCloud = serverGroups.filter(
+            (g) => !cloudIds.has(g.id) && !deletedGroupIdsRef.current.has(g.id)
+          );
+          for (const g of missingInCloud) {
+            setDoc(doc(db, 'communityGroups', g.id), toFirestoreGroup(g), { merge: true }).catch(() => {});
+          }
+        }
+      }
+
       setSelectedGroupId((prev) => {
         if (prev && list.some((g) => g.id === prev)) return prev;
-        return list[0]?.id || null;
+        let saved: string | null = null;
+        try {
+          saved = localStorage.getItem(selectedGroupStorageKey);
+        } catch {}
+        if (saved && list.some((g) => g.id === saved)) return saved;
+        const nextId = list[0]?.id || null;
+        try {
+          if (nextId) localStorage.setItem(selectedGroupStorageKey, nextId);
+          else localStorage.removeItem(selectedGroupStorageKey);
+        } catch {}
+        return nextId;
       });
     } catch (err: any) {
       showToast('error', err?.message || 'Could not load groups.');
     } finally {
       setLoadingGroups(false);
     }
-  }, [userId, authHeaders, showToast]);
+  }, [userId, activeClassLevel, authHeaders, currentUser, isAdmin, isPrivileged, selectedGroupStorageKey, showToast]);
 
   const fetchGroupData = useCallback(
     async (groupId: string, silent = false) => {
-      if (!silent) setLoadingWorkspace(true);
+      const switchedGroup = loadedGroupIdRef.current !== groupId;
+      if (!silent || switchedGroup) {
+        if (switchedGroup) {
+          loadedGroupIdRef.current = groupId;
+          setPosts([]);
+          setTimetable([]);
+          setViolations([]);
+          setDetailPostId(null);
+          setReactPickerPostId(null);
+          setMenuPostId(null);
+        }
+        if (!silent) setLoadingWorkspace(true);
+      }
+
       try {
-        const res = await fetch(
-          `/api/community/groups/${encodeURIComponent(groupId)}/data?userId=${encodeURIComponent(userId)}`,
-          { headers: authHeaders }
-        );
-        if (!res.ok) throw new Error('Could not load group data.');
-        const data = await res.json();
-        const grp = data.group as CommunityGroup;
-        setActiveGroup(grp);
-        setPosts(Array.isArray(data.posts) ? data.posts : []);
-        setTimetable(Array.isArray(data.timetable) ? data.timetable : []);
-        setViolations(Array.isArray(data.violations) ? data.violations : []);
-        if (!silent) {
+        const qs = new URLSearchParams({ userId });
+        if (activeClassLevel) qs.set('classLevel', activeClassLevel);
+
+        let serverGroup: CommunityGroup | null = null;
+        let serverPosts: CommunityPost[] = [];
+        let serverTt: CommunityTimetableEntry[] = [];
+        let serverViolations: CommunityViolation[] = [];
+        let serverOk = false;
+
+        try {
+          const res = await fetch(
+            `/api/community/groups/${encodeURIComponent(groupId)}/data?${qs.toString()}`,
+            { headers: authHeaders, cache: 'no-store' }
+          );
+          if (res.ok) {
+            const data = await res.json();
+            serverGroup = data.group as CommunityGroup;
+            serverPosts = Array.isArray(data.posts) ? data.posts : [];
+            serverTt = Array.isArray(data.timetable) ? data.timetable : [];
+            serverViolations = Array.isArray(data.violations) ? data.violations : [];
+            if (Array.isArray(data.deletedPostIds)) {
+              for (const id of data.deletedPostIds) deletedPostIdsRef.current.add(id);
+            }
+            if (Array.isArray(data.deletedTimetableIds)) {
+              for (const id of data.deletedTimetableIds) deletedTtIdsRef.current.add(id);
+            }
+            serverOk = true;
+          }
+        } catch {}
+
+        let cloudPosts: CommunityPost[] = [];
+        let cloudTt: CommunityTimetableEntry[] = [];
+        if (currentUser) {
+          const [postsSnap, ttSnap] = await Promise.all([
+            getDocs(query(collection(db, 'communityGroups', groupId, 'posts'), limit(150))).catch(() => null),
+            getDocs(query(collection(db, 'communityGroups', groupId, 'timetable'), limit(150))).catch(() => null),
+          ]);
+          if (postsSnap) {
+            cloudPosts = postsSnap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as unknown as CommunityPost)
+              .filter((p) => p && p.id && p.groupId === groupId && !deletedPostIdsRef.current.has(p.id));
+          }
+          if (ttSnap) {
+            cloudTt = ttSnap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }) as unknown as CommunityTimetableEntry)
+              .filter((t) => t && t.id && t.groupId === groupId && !deletedTtIdsRef.current.has(t.id));
+          }
+        }
+
+        const fallbackGroup = groupsRef.current.find((g) => g.id === groupId) || null;
+        const grp = serverGroup || fallbackGroup;
+        if (!grp) {
+          if (!serverOk) throw new Error('Could not load group data.');
+          return;
+        }
+
+        // Merge posts (server takes precedence on conflicts; cloud fills any lost entries)
+        const postMap = new Map<string, CommunityPost>();
+        const serverPostIds = new Set<string>();
+        const cloudPostIds = new Set<string>();
+        for (const p of cloudPosts) {
+          if (deletedPostIdsRef.current.has(p.id)) continue;
+          cloudPostIds.add(p.id);
+          postMap.set(p.id, p);
+        }
+        for (const p of serverPosts) {
+          if (p.groupId !== groupId || deletedPostIdsRef.current.has(p.id)) continue;
+          serverPostIds.add(p.id);
+          postMap.set(p.id, p);
+        }
+        const mergedPosts = Array.from(postMap.values())
+          .filter((p) => isAdmin || isPrivileged || matchesGroupClassClient(p.classLevel || grp.classLevel, activeClassLevel, isAdmin))
+          .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+
+        // Merge timetable entries
+        const ttMap = new Map<string, CommunityTimetableEntry>();
+        const serverTtIds = new Set<string>();
+        const cloudTtIds = new Set<string>();
+        for (const t of cloudTt) {
+          if (deletedTtIdsRef.current.has(t.id)) continue;
+          cloudTtIds.add(t.id);
+          ttMap.set(t.id, t);
+        }
+        for (const t of serverTt) {
+          if (t.groupId !== groupId || deletedTtIdsRef.current.has(t.id)) continue;
+          serverTtIds.add(t.id);
+          ttMap.set(t.id, t);
+        }
+        const mergedTt = Array.from(ttMap.values());
+
+        setActiveGroup({
+          ...grp,
+          blockedMembers: Array.isArray(grp.blockedMembers) ? grp.blockedMembers : [],
+          acceptedTermsBy: Array.isArray(grp.acceptedTermsBy) ? grp.acceptedTermsBy : [],
+          bannedKeywords: Array.isArray(grp.bannedKeywords) ? grp.bannedKeywords : [],
+        });
+        setPosts(mergedPosts);
+        setTimetable(mergedTt);
+        setViolations(serverViolations);
+
+        if (!silent || switchedGroup) {
           setEditName(grp.name);
-          setEditDesc(grp.description);
-          setEditTerms(grp.termsAndConditions);
+          setEditDesc(grp.description || '');
+          setEditClassLevel(grp.classLevel || 'All Classes');
+          setEditTerms(grp.termsAndConditions || '');
           setEditKeywords((grp.bannedKeywords || []).join(', '));
+        }
+
+        // Re-hydrate missing cloud posts/timetable back to server for privileged users
+        if (isPrivileged && currentUser) {
+          const missingPostsInServer = cloudPosts.filter((p) => !serverPostIds.has(p.id));
+          const missingTtInServer = cloudTt.filter((t) => !serverTtIds.has(t.id));
+          if (missingPostsInServer.length > 0 || missingTtInServer.length > 0) {
+            fetch('/api/community/sync', {
+              method: 'POST',
+              headers: authHeaders,
+              body: JSON.stringify({
+                groups: [grp],
+                posts: missingPostsInServer,
+                timetable: missingTtInServer,
+              }),
+            }).catch(() => {});
+          }
+          // Back up own server-only posts/timetable into Firestore (respects author uid rule)
+          const ownMissingPosts = serverPosts.filter(
+            (p) => !cloudPostIds.has(p.id) && p.userId === currentUser.uid
+          );
+          for (const p of ownMissingPosts) {
+            setDoc(doc(db, 'communityGroups', groupId, 'posts', p.id), toCompactFirestorePost(p)).catch(() => {});
+          }
+          const ownMissingTt = serverTt.filter(
+            (t) => !cloudTtIds.has(t.id) && t.userId === currentUser.uid
+          );
+          for (const t of ownMissingTt) {
+            setDoc(doc(db, 'communityGroups', groupId, 'timetable', t.id), stripUndefined(t)).catch(() => {});
+          }
         }
       } catch (err: any) {
         if (!silent) showToast('error', err?.message || 'Failed to load group.');
@@ -265,7 +641,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         if (!silent) setLoadingWorkspace(false);
       }
     },
-    [userId, authHeaders, showToast]
+    [userId, activeClassLevel, authHeaders, currentUser, isAdmin, isPrivileged, showToast]
   );
 
   useEffect(() => {
@@ -273,7 +649,13 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
   }, [fetchGroups]);
 
   useEffect(() => {
-    if (!selectedGroupId) return;
+    if (!selectedGroupId) {
+      setActiveGroup(null);
+      setPosts([]);
+      setTimetable([]);
+      setViolations([]);
+      return;
+    }
     void fetchGroupData(selectedGroupId, false);
     const interval = window.setInterval(() => {
       void fetchGroupData(selectedGroupId, true);
@@ -388,6 +770,16 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
       if (!res.ok) throw new Error(data.error || 'Could not accept terms.');
       setActiveGroup(data.group);
       setGroups((prev) => prev.map((g) => (g.id === activeGroup.id ? data.group : g)));
+      if (currentUser && data.group) {
+        setDoc(
+          doc(db, 'communityGroups', activeGroup.id),
+          {
+            acceptedTermsBy: Array.isArray(data.group.acceptedTermsBy) ? data.group.acceptedTermsBy : [userId],
+            updatedAt: data.group.updatedAt || new Date().toISOString(),
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
       showToast('success', 'Terms & Conditions accepted!');
     } catch (err: any) {
       showToast('error', err?.message || 'Failed to accept terms.');
@@ -409,6 +801,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
           userId,
           userName,
           userPhoto,
+          classLevel: activeClassLevel || activeGroup.classLevel || 'All Classes',
           subject: draftPostSubject.trim() || 'Discussion',
           studyingNow: draftPostText.trim().slice(0, 120),
           details: draftPostText.trim(),
@@ -427,6 +820,15 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         return;
       }
       setPosts((prev) => [data.post, ...prev]);
+      if (currentUser && data.post?.id) {
+        setDoc(
+          doc(db, 'communityGroups', activeGroup.id, 'posts', data.post.id),
+          toCompactFirestorePost({
+            ...data.post,
+            userId: currentUser.uid,
+          })
+        ).catch(() => {});
+      }
       setDraftPostText('');
       setDraftPostSubject('');
       setDraftPhotos([]);
@@ -454,6 +856,13 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.reactions) {
         setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, reactions: data.reactions } : p)));
+        if (currentUser) {
+          setDoc(
+            doc(db, 'communityGroups', activeGroup.id, 'posts', postId),
+            { reactions: data.reactions },
+            { merge: true }
+          ).catch(() => {});
+        }
       }
     } catch {
       showToast('error', 'Could not add reaction.');
@@ -530,7 +939,11 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         { method: 'DELETE', headers: authHeaders }
       );
       if (!res.ok) throw new Error('Delete failed.');
+      deletedPostIdsRef.current.add(postId);
       setPosts((prev) => prev.filter((p) => p.id !== postId));
+      if (currentUser) {
+        deleteDoc(doc(db, 'communityGroups', activeGroup.id, 'posts', postId)).catch(() => {});
+      }
       if (detailPostId === postId) {
         setDetailPostId(null);
         setScreenMode('feed');
@@ -567,11 +980,17 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         if (data.terminated) void fetchGroupData(activeGroup.id, true);
         return;
       }
+      const nextComments = [...(detailPost.comments || []), data.comment];
       setPosts((prev) =>
-        prev.map((p) =>
-          p.id === detailPost.id ? { ...p, comments: [...(p.comments || []), data.comment] } : p
-        )
+        prev.map((p) => (p.id === detailPost.id ? { ...p, comments: nextComments } : p))
       );
+      if (currentUser) {
+        setDoc(
+          doc(db, 'communityGroups', activeGroup.id, 'posts', detailPost.id),
+          { comments: stripUndefined(nextComments) },
+          { merge: true }
+        ).catch(() => {});
+      }
       setCommentText('');
       setReplyTargetComment(null);
     } catch (err: any) {
@@ -590,13 +1009,20 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
       );
       const data = await res.json().catch(() => ({}));
       if (res.ok && Array.isArray(data.likes)) {
-        setPosts((prev) =>
-          prev.map((p) =>
-            p.id === postId
-              ? { ...p, comments: (p.comments || []).map((c) => (c.id === commentId ? { ...c, likes: data.likes } : c)) }
-              : p
-          )
+        const target = posts.find((p) => p.id === postId);
+        const nextComments = (target?.comments || []).map((c) =>
+          c.id === commentId ? { ...c, likes: data.likes } : c
         );
+        setPosts((prev) =>
+          prev.map((p) => (p.id === postId ? { ...p, comments: nextComments } : p))
+        );
+        if (currentUser && target) {
+          setDoc(
+            doc(db, 'communityGroups', activeGroup.id, 'posts', postId),
+            { comments: stripUndefined(nextComments) },
+            { merge: true }
+          ).catch(() => {});
+        }
       }
     } catch {}
   };
@@ -620,11 +1046,18 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         { method: 'DELETE', headers: authHeaders }
       );
       if (res.ok) {
+        const target = posts.find((p) => p.id === postId);
+        const nextComments = (target?.comments || []).filter((c) => c.id !== commentId);
         setPosts((prev) =>
-          prev.map((p) =>
-            p.id === postId ? { ...p, comments: (p.comments || []).filter((c) => c.id !== commentId) } : p
-          )
+          prev.map((p) => (p.id === postId ? { ...p, comments: nextComments } : p))
         );
+        if (currentUser && target) {
+          setDoc(
+            doc(db, 'communityGroups', activeGroup.id, 'posts', postId),
+            { comments: stripUndefined(nextComments) },
+            { merge: true }
+          ).catch(() => {});
+        }
       }
     } catch {}
   };
@@ -641,6 +1074,9 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
       if (!res.ok) throw new Error(data.error || 'Failed to update setting.');
       setActiveGroup(data.group);
       setGroups((prev) => prev.map((g) => (g.id === activeGroup.id ? data.group : g)));
+      if (currentUser && data.group) {
+        setDoc(doc(db, 'communityGroups', activeGroup.id), toFirestoreGroup(data.group), { merge: true }).catch(() => {});
+      }
       showToast('success', 'Setting updated.');
     } catch (err: any) {
       showToast('error', err?.message || 'Update failed.');
@@ -652,27 +1088,34 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
     if (!newGroupName.trim()) return;
     setCreatingGroup(true);
     try {
+      const chosenClass = isAdmin ? newGroupClass : (activeClassLevel || newGroupClass);
       const res = await fetch('/api/community/groups', {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
           name: newGroupName.trim(),
           description: newGroupDesc.trim(),
-          classLevel: newGroupClass,
+          classLevel: chosenClass,
           termsAndConditions: newGroupTerms.trim(),
           bannedKeywords: newGroupKeywords,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not create group.');
+      if (currentUser && data.group?.id) {
+        await setDoc(doc(db, 'communityGroups', data.group.id), toFirestoreGroup(data.group)).catch(() => {});
+      }
       setNewGroupName('');
       setNewGroupDesc('');
       setNewGroupTerms('');
       setNewGroupKeywords('');
+      if (data.group?.id) {
+        deletedGroupIdsRef.current.delete(data.group.id);
+        persistSelectedGroup(data.group.id);
+      }
       await fetchGroups();
-      if (data.group?.id) setSelectedGroupId(data.group.id);
       setScreenMode('feed');
-      showToast('success', 'Group created!');
+      showToast('success', `Group created for ${data.group?.classLevel || chosenClass}!`);
     } catch (err: any) {
       showToast('error', err?.message || 'Create failed.');
     } finally {
@@ -691,6 +1134,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         body: JSON.stringify({
           name: editName.trim(),
           description: editDesc.trim(),
+          ...(isAdmin ? { classLevel: editClassLevel } : {}),
           termsAndConditions: editTerms.trim(),
           bannedKeywords: editKeywords,
         }),
@@ -699,6 +1143,9 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
       if (!res.ok) throw new Error(data.error || 'Could not save rules.');
       setActiveGroup(data.group);
       setGroups((prev) => prev.map((g) => (g.id === activeGroup.id ? data.group : g)));
+      if (currentUser && data.group) {
+        setDoc(doc(db, 'communityGroups', activeGroup.id), toFirestoreGroup(data.group), { merge: true }).catch(() => {});
+      }
       showToast('success', 'Rules saved!');
     } catch (err: any) {
       showToast('error', err?.message || 'Save failed.');
@@ -707,18 +1154,34 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
     }
   };
 
-  const handleDeleteGroup = async () => {
-    if (!activeGroup) return;
+  const handleDeleteGroup = async (targetGroupId?: string) => {
+    const idToDelete = targetGroupId || activeGroup?.id;
+    if (!idToDelete) return;
     try {
-      const res = await fetch(`/api/community/groups/${encodeURIComponent(activeGroup.id)}`, {
+      const res = await fetch(`/api/community/groups/${encodeURIComponent(idToDelete)}`, {
         method: 'DELETE',
         headers: authHeaders,
       });
-      if (!res.ok) throw new Error('Could not delete group.');
+      if (!res.ok && res.status !== 404) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.error || 'Could not delete group.');
+      }
+      deletedGroupIdsRef.current.add(idToDelete);
+      if (currentUser) {
+        await deleteDoc(doc(db, 'communityGroups', idToDelete)).catch(() => {});
+      }
       setConfirmDeleteGroup(false);
-      setScreenMode('feed');
+      setDrawerConfirmDeleteId(null);
+      if (selectedGroupId === idToDelete) {
+        persistSelectedGroup(null);
+        setActiveGroup(null);
+        setPosts([]);
+        setTimetable([]);
+        setViolations([]);
+        setScreenMode('feed');
+      }
       await fetchGroups();
-      showToast('success', 'Group deleted.');
+      showToast('success', 'Group deleted permanently.');
     } catch (err: any) {
       showToast('error', err?.message || 'Delete failed.');
     }
@@ -735,6 +1198,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         body: JSON.stringify({
           userId,
           userName,
+          classLevel: activeClassLevel || activeGroup.classLevel || 'All Classes',
           day: ttDay,
           startTime: ttStart,
           endTime: ttEnd,
@@ -745,6 +1209,12 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not save timetable slot.');
       setTimetable((prev) => [...prev, data.entry]);
+      if (currentUser && data.entry?.id) {
+        setDoc(
+          doc(db, 'communityGroups', activeGroup.id, 'timetable', data.entry.id),
+          stripUndefined({ ...data.entry, userId: currentUser.uid })
+        ).catch(() => {});
+      }
       setTtSubject('');
       setTtTopic('');
       showToast('success', 'Timetable added!');
@@ -762,7 +1232,13 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         `/api/community/groups/${encodeURIComponent(activeGroup.id)}/timetable/${encodeURIComponent(entryId)}?userId=${encodeURIComponent(userId)}`,
         { method: 'DELETE', headers: authHeaders }
       );
-      if (res.ok) setTimetable((prev) => prev.filter((t) => t.id !== entryId));
+      if (res.ok) {
+        deletedTtIdsRef.current.add(entryId);
+        setTimetable((prev) => prev.filter((t) => t.id !== entryId));
+        if (currentUser) {
+          deleteDoc(doc(db, 'communityGroups', activeGroup.id, 'timetable', entryId)).catch(() => {});
+        }
+      }
     } catch {}
   };
 
@@ -781,6 +1257,9 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setActiveGroup(data.group);
+        if (currentUser && data.group) {
+          setDoc(doc(db, 'communityGroups', activeGroup.id), toFirestoreGroup(data.group), { merge: true }).catch(() => {});
+        }
         setBlockUserId('');
         setBlockUserName('');
         setBlockReason('');
@@ -800,6 +1279,9 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setActiveGroup(data.group);
+        if (currentUser && data.group) {
+          setDoc(doc(db, 'communityGroups', activeGroup.id), toFirestoreGroup(data.group), { merge: true }).catch(() => {});
+        }
         showToast('success', 'Member unblocked.');
       }
     } catch {}
@@ -1058,33 +1540,86 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
             <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
               {loadingGroups ? (
                 <p className="text-xs text-slate-500 p-4 text-center">Loading groups...</p>
+              ) : groups.length === 0 ? (
+                <p className="text-xs text-slate-500 p-4 text-center leading-relaxed">
+                  No community groups found for {activeClassLevel || 'your class'} yet.
+                </p>
               ) : (
                 groups.map((g) => {
                   const active = g.id === selectedGroupId;
+                  const confirming = drawerConfirmDeleteId === g.id;
                   return (
-                    <button
+                    <div
                       key={g.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedGroupId(g.id);
-                        setScreenMode('feed');
-                        setDrawerOpen(false);
-                      }}
-                      className={`w-full rounded-xl px-4 py-3.5 flex items-center justify-between gap-2 text-left transition cursor-pointer ${
+                      className={`w-full rounded-xl px-3.5 py-3 transition ${
                         active
-                          ? 'bg-[#ede9fe] dark:bg-indigo-950/70 text-slate-900 dark:text-white font-bold'
-                          : 'bg-[#f7f8fb] dark:bg-slate-800/70 text-slate-800 dark:text-slate-200 font-semibold hover:bg-slate-100 dark:hover:bg-slate-800'
+                          ? 'bg-[#ede9fe] dark:bg-indigo-950/70 text-slate-900 dark:text-white'
+                          : 'bg-[#f7f8fb] dark:bg-slate-800/70 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
                       }`}
                     >
-                      <div className="min-w-0">
-                        <div className="text-sm leading-snug line-clamp-2">{g.name}</div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1.5">
-                          <span>{g.classLevel}</span>
-                          {!g.repliesEnabled && <span>· Replies Off</span>}
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            persistSelectedGroup(g.id);
+                            setScreenMode('feed');
+                            setDrawerConfirmDeleteId(null);
+                            setDrawerOpen(false);
+                          }}
+                          className="flex-1 min-w-0 text-left cursor-pointer"
+                        >
+                          <div className={`text-sm leading-snug line-clamp-2 ${active ? 'font-bold' : 'font-semibold'}`}>
+                            {g.name}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-1.5">
+                            <span className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 font-semibold text-slate-700 dark:text-slate-200">
+                              {g.classLevel}
+                            </span>
+                            {!g.repliesEnabled && <span>· Replies Off</span>}
+                          </div>
+                        </button>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isAdmin && !confirming && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDrawerConfirmDeleteId(g.id);
+                              }}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                              title="Delete group"
+                              aria-label={`Delete ${g.name}`}
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                          <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
                         </div>
                       </div>
-                      <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
-                    </button>
+
+                      {isAdmin && confirming && (
+                        <div className="mt-2 pt-2 border-t border-slate-200/80 dark:border-slate-700 flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-bold text-rose-600 dark:text-rose-400">Delete permanently?</span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteGroup(g.id)}
+                              className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold cursor-pointer"
+                            >
+                              Yes
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDrawerConfirmDeleteId(null)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold cursor-pointer"
+                            >
+                              No
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   );
                 })
               )}
@@ -1095,6 +1630,8 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
                 <button
                   type="button"
                   onClick={() => {
+                    setNewGroupClass(isAdmin ? 'Class 11' : (activeClassLevel || 'Class 11'));
+                    setDrawerConfirmDeleteId(null);
                     setDrawerOpen(false);
                     setScreenMode('create_group');
                   }}
@@ -1440,6 +1977,17 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
                   placeholder="Description"
                   className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm"
                 />
+                {isAdmin && (
+                  <select
+                    value={editClassLevel}
+                    onChange={(e) => setEditClassLevel(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm"
+                  >
+                    {CLASS_OPTIONS.map((c) => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                )}
                 <textarea
                   rows={5}
                   value={editTerms}
@@ -1559,7 +2107,12 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
           </header>
           <form onSubmit={handleCreateGroup} className="flex-1 overflow-y-auto p-4 sm:p-6 max-w-2xl mx-auto w-full space-y-4">
             <input required value={newGroupName} onChange={(e) => setNewGroupName(e.target.value)} placeholder="Group Name" className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-3 text-sm" />
-            <select value={newGroupClass} onChange={(e) => setNewGroupClass(e.target.value)} className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-3 text-sm">
+            <select
+              value={isAdmin ? newGroupClass : (activeClassLevel || newGroupClass)}
+              disabled={!isAdmin && Boolean(activeClassLevel)}
+              onChange={(e) => setNewGroupClass(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-3 text-sm disabled:opacity-70"
+            >
               {CLASS_OPTIONS.map((c) => <option key={c} value={c}>{c}</option>)}
             </select>
             <input value={newGroupDesc} onChange={(e) => setNewGroupDesc(e.target.value)} placeholder="Description" className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-3 text-sm" />
@@ -1592,9 +2145,16 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
                 <h1 className="text-[16px] font-extrabold text-slate-900 dark:text-white truncate leading-tight">
                   Student Discussion
                 </h1>
-                <p className="text-[11.5px] text-slate-500 dark:text-slate-400 truncate leading-tight">
-                  {activeGroup ? `${activeGroup.name}` : 'Loading...'}
-                </p>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <p className="text-[11.5px] text-slate-500 dark:text-slate-400 truncate leading-tight">
+                    {activeGroup ? activeGroup.name : 'Loading...'}
+                  </p>
+                  {activeGroup?.classLevel && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800 shrink-0 leading-none">
+                      {activeGroup.classLevel}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
 

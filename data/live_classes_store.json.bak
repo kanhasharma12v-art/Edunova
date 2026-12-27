@@ -1,0 +1,28 @@
+[
+  {
+    "id": "live_1798368423376_70684fa",
+    "title": "Electro",
+    "description": "Comprehensive interactive academic masterclass on EduNova.",
+    "teacherId": "edunova-admin-master",
+    "teacherName": "EduNova Administrator",
+    "teacherAvatar": null,
+    "classLevel": "Class 11",
+    "stream": "PCM",
+    "batchId": "Batch 2026 - Academic Scholars",
+    "subjectId": "physics",
+    "subjectName": "Physics",
+    "chapterTitle": "General Curriculum",
+    "scheduledDate": "2026-12-28",
+    "scheduledStartAt": "2026-12-28T11:30:00.000Z",
+    "scheduledEndAt": "2026-12-28T12:30:00.000Z",
+    "expectedDurationMinutes": 60,
+    "classType": "Regular Lecture",
+    "recordingPreference": "record",
+    "studentAccess": "batch",
+    "status": "SCHEDULED",
+    "mediaRoomId": "room-1798368423002-xhd3si",
+    "recordingStatus": "NOT_STARTED",
+    "createdAt": "2026-12-27T10:47:03.376Z",
+    "updatedAt": "2026-12-27T10:47:03.376Z"
+  }
+]

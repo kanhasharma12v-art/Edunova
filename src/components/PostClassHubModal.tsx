@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
   X,
   Download,
@@ -18,6 +19,9 @@ import {
   Trash2,
   ExternalLink,
   Paperclip,
+  RotateCcw,
+  RotateCw,
+  BookmarkCheck,
 } from 'lucide-react';
 import {
   collection,
@@ -78,6 +82,89 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
   const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
   const fileUploadInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  // Recorded lecture video player state (speed, skip, Resume Watching, error recovery, source resolution)
+  const videoRef = React.useRef<HTMLVideoElement | null>(null);
+  const lastVideoProgressSaveRef = React.useRef<number>(0);
+  const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [sourceResolution, setSourceResolution] = useState<string | null>(null);
+  const [savedResumeSec, setSavedResumeSec] = useState<number | null>(null);
+  const [videoReloadKey, setVideoReloadKey] = useState<number>(0);
+
+  const formatSec = (sec: number) => {
+    const s = Math.max(0, Math.floor(sec));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    return h > 0
+      ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+      : `${m}:${String(r).padStart(2, '0')}`;
+  };
+
+  // Load saved student playback progress for this recorded lecture
+  useEffect(() => {
+    if (!isOpen || !liveClass.id || !currentUid) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(
+          `/api/live/dvr/${encodeURIComponent(liveClass.id)}/progress?userId=${encodeURIComponent(currentUid)}`,
+          { cache: 'no-store' }
+        );
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        const posMs = Number(data?.progress?.positionMs || 0);
+        const durMs = Number(data?.progress?.durationMs || 0);
+        if (posMs >= 5000 && (!durMs || posMs < durMs - 5000)) {
+          setSavedResumeSec(posMs / 1000);
+        }
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, liveClass.id, currentUid]);
+
+  const persistVideoProgress = (currentTimeSec: number, durationSec: number, force = false) => {
+    if (!currentUid || !liveClass.id) return;
+    const now = Date.now();
+    if (!force && now - lastVideoProgressSaveRef.current < 8000) return;
+    lastVideoProgressSaveRef.current = now;
+    void (async () => {
+      try {
+        const token = await currentUser?.getIdToken?.();
+        await fetch(`/api/live/dvr/${encodeURIComponent(liveClass.id)}/progress`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            userId: currentUid,
+            positionMs: Math.round(currentTimeSec * 1000),
+            durationMs: Number.isFinite(durationSec) ? Math.round(durationSec * 1000) : 0,
+            cursorTs: 0,
+          }),
+        });
+      } catch {}
+    })();
+  };
+
+  const applyPlaybackSpeed = (rate: number) => {
+    setPlaybackSpeed(rate);
+    if (videoRef.current) {
+      videoRef.current.playbackRate = rate;
+    }
+  };
+
+  const skipVideoBy = (deltaSec: number) => {
+    const v = videoRef.current;
+    if (!v) return;
+    const next = Math.max(0, Math.min(Number.isFinite(v.duration) ? v.duration : Infinity, v.currentTime + deltaSec));
+    v.currentTime = next;
+    persistVideoProgress(next, v.duration, true);
+  };
 
   // Real-time synchronization
   useEffect(() => {
@@ -343,6 +430,8 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
     if (!isTeacher) return;
     setNotesLoading(true);
     setHubError(null);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 50_000);
     try {
       const token = localStorage.getItem('edunova_session_token') || '';
       const chatHighlights = questions
@@ -363,16 +452,22 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
           chapter: currentClass.chapterTitle,
           chatHighlights,
         }),
+        signal: controller.signal,
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data?.error || 'Could not generate AI notes.');
       if (data?.notes) {
         await setDoc(doc(db, 'lectureNotes', liveClass.id), data.notes, { merge: true });
         setLectureNotes(data.notes as LectureNoteRecord);
       }
     } catch (err: any) {
-      setHubError(err?.message || 'Failed to generate AI notes.');
+      if (err?.name === 'AbortError') {
+        setHubError('AI notes generation timed out. Please try again.');
+      } else {
+        setHubError(err?.message || 'Failed to generate AI notes.');
+      }
     } finally {
+      clearTimeout(timeoutId);
       setNotesLoading(false);
     }
   };
@@ -416,114 +511,116 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
   // Student specific attendance record
   const myAttendance = attendance.find((a) => a.studentId === currentUid);
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in">
-      <div className="bg-white dark:bg-slate-900 w-full max-w-4xl rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[92vh]">
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
+    <div className="fixed inset-0 z-[110] flex items-center justify-center p-2.5 sm:p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in">
+      <div className="bg-white dark:bg-slate-900 w-full max-w-4xl rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[90dvh]">
         {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/50">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 flex items-center justify-center">
+        <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50/50 dark:bg-slate-900/50 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
               <Sparkles className="w-5 h-5" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-bold tracking-wider uppercase text-blue-600 dark:text-blue-400">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[11px] sm:text-xs font-bold tracking-wider uppercase text-blue-600 dark:text-blue-400">
                   EduNova Post-Class Hub
                 </span>
-                <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full uppercase bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full uppercase bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
                   {currentClass.status}
                 </span>
               </div>
-              <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate max-w-md">
+              <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
                 {currentClass.title}
               </h2>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="p-2 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="p-2 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Tab Navigation */}
-        <div className="px-6 border-b border-slate-100 dark:border-slate-800 flex items-center gap-1 sm:gap-4 overflow-x-auto text-xs font-bold text-slate-500">
+        <div className="px-3 sm:px-6 border-b border-slate-100 dark:border-slate-800 flex items-center gap-4 sm:gap-5 overflow-x-auto flex-nowrap text-xs font-bold text-slate-500 shrink-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           <button
             onClick={() => setActiveTab('recording')}
-            className={`py-3 border-b-2 flex items-center gap-1.5 transition ${
+            className={`py-3 border-b-2 flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
               activeTab === 'recording'
                 ? 'border-blue-600 text-blue-600 dark:text-blue-400'
                 : 'border-transparent hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <Video className="w-3.5 h-3.5" />
+            <Video className="w-3.5 h-3.5 shrink-0" />
             <span>Recording Replay</span>
           </button>
 
           <button
             onClick={() => setActiveTab('notes')}
-            className={`py-3 border-b-2 flex items-center gap-1.5 transition shrink-0 ${
+            className={`py-3 border-b-2 flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
               activeTab === 'notes'
                 ? 'border-blue-600 text-blue-600 dark:text-blue-400'
                 : 'border-transparent hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <FileText className="w-3.5 h-3.5" />
+            <FileText className="w-3.5 h-3.5 shrink-0" />
             <span>AI Notes</span>
           </button>
 
           <button
             onClick={() => setActiveTab('resources')}
-            className={`py-3 border-b-2 flex items-center gap-1.5 transition ${
+            className={`py-3 border-b-2 flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
               activeTab === 'resources'
                 ? 'border-blue-600 text-blue-600 dark:text-blue-400'
                 : 'border-transparent hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <FolderDown className="w-3.5 h-3.5" />
+            <FolderDown className="w-3.5 h-3.5 shrink-0" />
             <span>Class Materials ({resources.length})</span>
           </button>
 
           <button
             onClick={() => setActiveTab('qa')}
-            className={`py-3 border-b-2 flex items-center gap-1.5 transition ${
+            className={`py-3 border-b-2 flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
               activeTab === 'qa'
                 ? 'border-blue-600 text-blue-600 dark:text-blue-400'
                 : 'border-transparent hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <HelpCircle className="w-3.5 h-3.5" />
+            <HelpCircle className="w-3.5 h-3.5 shrink-0" />
             <span>Q&A Summary ({questions.length})</span>
           </button>
 
           <button
             onClick={() => setActiveTab('polls')}
-            className={`py-3 border-b-2 flex items-center gap-1.5 transition ${
+            className={`py-3 border-b-2 flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
               activeTab === 'polls'
                 ? 'border-blue-600 text-blue-600 dark:text-blue-400'
                 : 'border-transparent hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <BarChart2 className="w-3.5 h-3.5" />
+            <BarChart2 className="w-3.5 h-3.5 shrink-0" />
             <span>Poll Results ({polls.length})</span>
           </button>
 
           <button
             onClick={() => setActiveTab('attendance')}
-            className={`py-3 border-b-2 flex items-center gap-1.5 transition ${
+            className={`py-3 border-b-2 flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
               activeTab === 'attendance'
                 ? 'border-blue-600 text-blue-600 dark:text-blue-400'
                 : 'border-transparent hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            <Users className="w-3.5 h-3.5" />
+            <Users className="w-3.5 h-3.5 shrink-0" />
             <span>Attendance & Stats</span>
           </button>
         </div>
 
         {/* Content Body */}
-        <div className="p-6 overflow-y-auto flex-1">
+        <div className="p-4 sm:p-6 overflow-y-auto flex-1">
           {hubError ? (
             <div className="mb-4 p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-200 flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0" />
@@ -744,13 +841,147 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
             <div className="space-y-4">
               {currentClass.recordingUrl ? (
                 <div className="space-y-4">
+                  {savedResumeSec !== null && (
+                    <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
+                        <BookmarkCheck className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>Resume where you left off ({formatSec(savedResumeSec)})</span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const v = videoRef.current;
+                            if (v) {
+                              v.currentTime = savedResumeSec;
+                              v.play().catch(() => {});
+                            }
+                            setSavedResumeSec(null);
+                          }}
+                          className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-[11px] cursor-pointer"
+                        >
+                          Resume
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSavedResumeSec(null)}
+                          className="px-2 py-1 rounded-lg text-amber-800 dark:text-amber-300 hover:bg-amber-200/40 text-[11px] font-semibold cursor-pointer"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="relative aspect-video bg-black rounded-2xl overflow-hidden border border-slate-800 shadow-xl">
-                    <video
-                      controls
-                      src={currentClass.recordingUrl}
-                      className="w-full h-full object-contain"
-                    />
+                    {videoError ? (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center bg-slate-950 text-slate-200">
+                        <AlertCircle className="w-8 h-8 text-rose-400" />
+                        <p className="text-sm font-bold">{videoError}</p>
+                        <p className="text-xs text-slate-400 max-w-sm">
+                          Check your internet connection and retry, or open the direct file link below.
+                        </p>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVideoError(null);
+                              setVideoReloadKey((k) => k + 1);
+                            }}
+                            className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+                          >
+                            Retry Playback
+                          </button>
+                          <a
+                            href={currentClass.recordingUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            Open Video <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        </div>
+                      </div>
+                    ) : (
+                      <video
+                        key={videoReloadKey}
+                        ref={videoRef}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        src={currentClass.recordingUrl}
+                        className="w-full h-full object-contain"
+                        onLoadedMetadata={(e) => {
+                          const v = e.currentTarget;
+                          v.playbackRate = playbackSpeed;
+                          if (v.videoWidth > 0 && v.videoHeight > 0) {
+                            setSourceResolution(`${v.videoWidth}×${v.videoHeight}`);
+                          }
+                        }}
+                        onTimeUpdate={(e) => {
+                          const v = e.currentTarget;
+                          if (!v.paused && v.currentTime > 1) {
+                            persistVideoProgress(v.currentTime, v.duration, false);
+                          }
+                        }}
+                        onPause={(e) => {
+                          const v = e.currentTarget;
+                          if (v.currentTime > 1) {
+                            persistVideoProgress(v.currentTime, v.duration, true);
+                          }
+                        }}
+                        onError={() => {
+                          setVideoError('Could not load this recording stream.');
+                        }}
+                      />
+                    )}
                   </div>
+
+                  {/* Playback controls strip (honest single-source resolution + 0.5x–2x speed + skip) */}
+                  {!videoError && (
+                    <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => skipVideoBy(-10)}
+                          className="h-8 px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-1 cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800"
+                          title="Back 10 seconds"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" /> 10s
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => skipVideoBy(10)}
+                          className="h-8 px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-1 cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800"
+                          title="Forward 10 seconds"
+                        >
+                          10s <RotateCw className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {sourceResolution && (
+                          <span className="text-[10.5px] font-semibold text-slate-500 dark:text-slate-400">
+                            Source: {sourceResolution}
+                          </span>
+                        )}
+                        <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                          <span>Speed</span>
+                          <select
+                            value={playbackSpeed}
+                            onChange={(e) => applyPlaybackSpeed(Number(e.target.value))}
+                            className="h-8 px-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-100 cursor-pointer"
+                          >
+                            {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((r) => (
+                              <option key={r} value={r}>
+                                {r}x
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Teacher Publish Status & Controls */}
                   {isTeacher && currentClass.recordingStatus !== 'PUBLISHED' && (
@@ -1203,6 +1434,7 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

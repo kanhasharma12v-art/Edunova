@@ -61,6 +61,7 @@ export interface Doubt {
   subjectId: string;
   subjectName: string;
   classLevel?: string;
+  classLevels?: string[];
   stream?: 'PCM' | 'PCB' | 'PCMB' | string | null;
   batchId?: string;
   chapterTitle: string;
@@ -304,6 +305,7 @@ export interface CommunityMessage {
   replyToId?: string | null;
   replyToName?: string | null;
   replyToText?: string | null;
+  classLevel?: string;
   createdAt: string;
 }
 
@@ -339,6 +341,7 @@ export interface CommunityPost {
   views?: number;
   comments?: CommunityComment[];
   reportedBy?: string[];
+  classLevel?: string;
   createdAt: string;
 }
 
@@ -352,6 +355,7 @@ export interface CommunityTimetableEntry {
   endTime: string;
   subject: string;
   topic: string;
+  classLevel?: string;
   createdAt: string;
 }
 
@@ -433,6 +437,9 @@ export interface LiveClass {
   spotlightUserId?: string | null;
   spotlightUserName?: string | null;
   spotlightPhotoURL?: string | null;
+  stageLayout?: 'teacher' | 'split' | 'student';
+  stageLocked?: boolean;
+  dvrEnabled?: boolean;
   stageAllowedUserIds?: string[];
   allowStudentCamera?: boolean;
   allowStudentMic?: boolean;

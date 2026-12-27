@@ -477,19 +477,48 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             );
 
             const { okJson, data } = await safeReadJson(res);
-            if (res.ok && okJson && data?.valid && (data.role === 'teacher' || data.role === 'admin')) {
+            if (res.ok && okJson && data?.valid && (data.role === 'teacher' || data.role === 'admin' || data.role === 'student')) {
               if (isMounted && !roleLoginInProgressRef.current) {
                 setCurrentUser(null);
                 setSessionToken(storedToken);
-                setUserProfile(data.userProfile);
-                setRole(data.role);
-                setNeedsOnboarding(false);
-                if (data.role === 'teacher') {
-                  applyAssignmentSnapshot(data.assignments, data.activeAssignmentId, data.permissionStatus);
-                } else {
+                if (data.role === 'student') {
+                  const uid = data.userProfile?.id || '';
+                  let cached: Partial<UserProfile> | null = null;
+                  if (uid) {
+                    const raw = safeStorageGet(`edunova_cached_profile_${uid}`);
+                    if (raw) {
+                      try { cached = JSON.parse(raw) as UserProfile; } catch { cached = null; }
+                    }
+                  }
+                  const merged: UserProfile = {
+                    ...(cached || {}),
+                    ...data.userProfile,
+                    grade: data.userProfile?.grade || cached?.grade || undefined,
+                    stream: data.userProfile?.stream || cached?.stream || undefined,
+                    role: 'student',
+                  };
+                  const isOnboarded = Boolean(merged.grade && (data.userProfile?.onboarded || cached?.onboarded));
+                  merged.onboarded = isOnboarded;
+                  if (uid) {
+                    safeStorageSet(`edunova_cached_profile_${uid}`, JSON.stringify(merged));
+                  }
+                  setUserProfile(merged);
+                  setRole('student');
+                  setNeedsOnboarding(!isOnboarded);
                   setTeacherAssignments([]);
                   setActiveAssignment(null);
                   setPermissionStatus('active');
+                } else {
+                  setUserProfile(data.userProfile);
+                  setRole(data.role);
+                  setNeedsOnboarding(false);
+                  if (data.role === 'teacher') {
+                    applyAssignmentSnapshot(data.assignments, data.activeAssignmentId, data.permissionStatus);
+                  } else {
+                    setTeacherAssignments([]);
+                    setActiveAssignment(null);
+                    setPermissionStatus('active');
+                  }
                 }
               }
             } else if (res.status === 401 || res.status === 403 || (okJson && data?.valid === false)) {
@@ -657,16 +686,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     stream?: 'PCM' | 'PCB' | 'PCMB';
     photoURL?: string;
   }): Promise<{ success: boolean; error?: string }> => {
-    if (!currentUser) {
+    const activeToken = sessionToken || safeStorageGet(SESSION_TOKEN_KEY);
+    const activeUid = currentUser?.uid || userProfile?.id || '';
+    if (!currentUser && !(role === 'student' && activeToken && activeUid)) {
       return { success: false, error: 'No active signed-in account found. Please sign in.' };
     }
 
     try {
-      const resolvedPhoto = data.photoURL || currentUser.photoURL || '';
+      const resolvedPhoto = data.photoURL || currentUser?.photoURL || userProfile?.photoURL || '';
       const studentProfile: UserProfile = {
-        id: currentUser.uid,
-        email: currentUser.email || '',
-        displayName: data.displayName.trim() || currentUser.displayName || 'Student',
+        id: activeUid,
+        email: currentUser?.email || userProfile?.email || '',
+        displayName: data.displayName.trim() || currentUser?.displayName || userProfile?.displayName || 'Student',
         ...(resolvedPhoto ? { photoURL: resolvedPhoto } : {}),
         role: 'student',
         grade: data.grade,
@@ -676,14 +707,38 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
 
       // Cache locally first so reloads never trap the student in onboarding
-      safeStorageSet(`edunova_cached_profile_${currentUser.uid}`, JSON.stringify(studentProfile));
+      safeStorageSet(`edunova_cached_profile_${activeUid}`, JSON.stringify(studentProfile));
 
-      // Persist to Firestore with timeout so network hiccups never freeze onboarding
-      try {
-        const userRef = doc(db, 'users', currentUser.uid);
-        await withTimeout(setDoc(userRef, studentProfile, { merge: true }), 6000, 'Save student profile');
-      } catch (firestoreErr: any) {
-        console.warn('Firestore onboarding save notice (cached locally):', firestoreErr?.message || firestoreErr);
+      // Persist to Firestore when signed in via Firebase Auth
+      if (currentUser) {
+        try {
+          const userRef = doc(db, 'users', currentUser.uid);
+          await withTimeout(setDoc(userRef, studentProfile, { merge: true }), 6000, 'Save student profile');
+        } catch (firestoreErr: any) {
+          console.warn('Firestore onboarding save notice (cached locally):', firestoreErr?.message || firestoreErr);
+        }
+      }
+
+      // Persist to server session store when using an app handoff student session
+      if (!currentUser && activeToken) {
+        const res = await fetch('/api/auth/student-profile', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${activeToken}`,
+          },
+          body: JSON.stringify({
+            displayName: studentProfile.displayName,
+            grade: studentProfile.grade,
+            stream: studentProfile.stream,
+            photoURL: studentProfile.photoURL,
+            onboarded: true,
+          }),
+        });
+        const respData = await res.json().catch(() => ({}));
+        if (!res.ok || !respData?.success) {
+          return { success: false, error: respData?.error || 'Could not save your profile to the server. Please try again.' };
+        }
       }
 
       setUserProfile(studentProfile);
@@ -980,6 +1035,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } catch (err: any) {
         console.warn('Profile Firestore sync notice:', err?.message || err);
       }
+    } else if (role === 'student') {
+      const activeToken = sessionToken || safeStorageGet(SESSION_TOKEN_KEY);
+      if (activeToken) {
+        try {
+          const res = await fetch('/api/auth/student-profile', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${activeToken}`,
+            },
+            body: JSON.stringify({
+              displayName: nextProfile.displayName,
+              grade: nextProfile.grade,
+              stream: nextProfile.stream,
+              photoURL: nextProfile.photoURL,
+              bio: nextProfile.bio,
+            }),
+          });
+          const respData = await res.json().catch(() => ({}));
+          if (!res.ok || !respData?.success) {
+            return { success: false, error: respData?.error || 'Could not save profile changes to the server.' };
+          }
+          if (respData.userProfile) {
+            setUserProfile(respData.userProfile);
+            safeStorageSet(`edunova_cached_profile_${respData.userProfile.id}`, JSON.stringify(respData.userProfile));
+          }
+        } catch (err: any) {
+          return { success: false, error: err?.message || 'Network error while saving profile.' };
+        }
+      }
     }
 
     return { success: true };
@@ -1157,6 +1242,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           idToken: idToken || undefined,
           displayName: userProfile?.displayName || auth.currentUser?.displayName || undefined,
           photoURL: userProfile?.photoURL || auth.currentUser?.photoURL || undefined,
+          grade: userProfile?.grade || undefined,
+          stream: userProfile?.stream || undefined,
+          onboarded: Boolean(userProfile?.onboarded && userProfile?.grade),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -1184,21 +1272,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!res.ok || !data?.token || !data?.user) {
         return { success: false, error: data?.error || 'Sync code invalid or expired.' };
       }
+      const nextRole = (data.user.role || 'student') as UserRole;
       safeStorageSet(SESSION_TOKEN_KEY, data.token);
-      safeStorageSet(SESSION_ROLE_KEY, data.user.role || 'student');
+      safeStorageSet(SESSION_ROLE_KEY, nextRole);
       setSessionToken(data.token);
+
+      let cachedProfile: Partial<UserProfile> | null = null;
+      const rawCached = safeStorageGet(`edunova_cached_profile_${data.user.uid}`);
+      if (rawCached) {
+        try { cachedProfile = JSON.parse(rawCached) as UserProfile; } catch { cachedProfile = null; }
+      }
+      const resolvedGrade = data.user.grade || cachedProfile?.grade || undefined;
+      const resolvedStream = data.user.stream || cachedProfile?.stream || undefined;
+      const resolvedOnboarded =
+        nextRole !== 'student' ? true : Boolean(resolvedGrade && (data.user.onboarded || cachedProfile?.onboarded));
+
       const syncedProfile: UserProfile = {
+        ...(cachedProfile || {}),
         id: data.user.uid,
         email: data.user.email || '',
-        displayName: data.user.displayName || 'Student',
+        displayName: data.user.displayName || cachedProfile?.displayName || 'Student',
         ...(data.user.photoURL ? { photoURL: data.user.photoURL } : {}),
-        role: data.user.role || 'student',
-        onboarded: true,
-        createdAt: new Date().toISOString(),
+        ...(resolvedGrade ? { grade: resolvedGrade } : {}),
+        ...(resolvedStream ? { stream: resolvedStream } : {}),
+        role: nextRole,
+        onboarded: resolvedOnboarded,
+        createdAt: cachedProfile?.createdAt || new Date().toISOString(),
       };
+      safeStorageSet(`edunova_cached_profile_${data.user.uid}`, JSON.stringify(syncedProfile));
       setUserProfile(syncedProfile);
-      setRole(syncedProfile.role);
-      setNeedsOnboarding(false);
+      setRole(nextRole);
+      setNeedsOnboarding(nextRole === 'student' && !resolvedOnboarded);
       setAuthError(null);
       setAuthErrorCode(null);
       setLoading(false);

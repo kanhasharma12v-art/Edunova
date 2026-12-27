@@ -11,7 +11,7 @@ import {
   limit,
 } from 'firebase/firestore';
 import { db } from './lib/firebase';
-import { matchesStudentClass, normalizeClassLevel } from './lib/constants';
+import { matchesStudentClass, mergeLiveClassLists, normalizeClassLevel, SUBJECTS } from './lib/constants';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { Navbar } from './components/Navbar';
@@ -26,6 +26,7 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { DoubtsView } from './components/DoubtsView';
 import { CommunityChatView } from './components/CommunityChatView';
 import { GoToAppBanner } from './components/GoToAppBanner';
+import { OfflineBanner } from './components/OfflineBanner';
 import { AITutorView } from './components/AITutorView';
 import { MaterialsView } from './components/MaterialsView';
 import { ProfileView } from './components/ProfileView';
@@ -51,6 +52,12 @@ import {
   SubjectFolder,
   ChapterFolder,
 } from './types';
+import {
+  fetchQuizState,
+  saveQuizDraft,
+  submitQuizStateAttempt,
+  type QuizDraftRecord,
+} from './lib/replayClient';
 
 function MainApp() {
   const {
@@ -86,6 +93,7 @@ function MainApp() {
     }
   });
   const [quizAttempts, setQuizAttempts] = useState<QuizAttempt[]>([]);
+  const [quizDrafts, setQuizDrafts] = useState<Record<string, QuizDraftRecord>>({});
   const [mistakes, setMistakes] = useState<MistakeItem[]>(() => {
     try {
       const raw = localStorage.getItem('edunova_mistakes_v1');
@@ -143,10 +151,23 @@ function MainApp() {
   const [isSolutionModalOpen, setIsSolutionModalOpen] = useState(false);
   const [selectedDoubtDetail, setSelectedDoubtDetail] = useState<Doubt | null>(null);
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
+  const [autoOpenEditSubject, setAutoOpenEditSubject] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [isLiveClassroomOpen, setIsLiveClassroomOpen] = useState(false);
+  const [reconnectTick, setReconnectTick] = useState(0);
   const [isLibraryFullScreen, setIsLibraryFullScreen] = useState(false);
   const [focusedMaterialId, setFocusedMaterialId] = useState<string | null>(null);
+  const [saveNotice, setSaveNotice] = useState<{ type: 'error' | 'info'; message: string } | null>(null);
+  const saveNoticeTimerRef = useRef<number | null>(null);
+
+  const showSaveNotice = (message: string, type: 'error' | 'info' = 'error') => {
+    setSaveNotice({ type, message });
+    if (saveNoticeTimerRef.current) window.clearTimeout(saveNoticeTimerRef.current);
+    saveNoticeTimerRef.current = window.setTimeout(() => {
+      setSaveNotice(null);
+      saveNoticeTimerRef.current = null;
+    }, 6000);
+  };
 
   // Persistent Notification Read Tracking (localStorage + Firestore + Backend)
   const getReadStorageKey = () => `edunova_read_notif_ids_${userProfile?.id || role || 'anon'}`;
@@ -350,49 +371,50 @@ function MainApp() {
     return Array.from(byDoubt.values());
   };
 
-  // Firestore Realtime Synchronization + Authoritative Server Sync
+  const persistLibraryDeletedIds = () => {
+    try {
+      const bounded = Array.from(deletedLibraryIdsRef.current).slice(-500);
+      localStorage.setItem('edunova_library_deleted_ids_v1', JSON.stringify(bounded));
+    } catch {}
+  };
+
+  const mergeLibraryById = <T extends { id: string; createdAt?: string; updatedAt?: string }>(
+    prev: T[],
+    incoming: T[],
+    storageKey: string,
+    sortNewest = false
+  ): T[] => {
+    const deleted = deletedLibraryIdsRef.current;
+    const byId = new Map<string, T>();
+    for (const item of prev) {
+      if (item?.id && !deleted.has(item.id)) byId.set(item.id, item);
+    }
+    for (const item of incoming) {
+      if (!item?.id || deleted.has(item.id)) continue;
+      const existing = byId.get(item.id);
+      if (!existing) {
+        byId.set(item.id, item);
+      } else {
+        const prevTs = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+        const nextTs = new Date(item.updatedAt || item.createdAt || 0).getTime();
+        byId.set(item.id, nextTs >= prevTs ? { ...existing, ...item } : { ...item, ...existing });
+      }
+    }
+    const next = Array.from(byId.values());
+    if (sortNewest) {
+      next.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+    }
+    try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch {}
+    return next;
+  };
+
+  // Authoritative Server Sync + Public Live Classes listener (re-runs on sign-in, role switch, or class change)
   useEffect(() => {
-    // 1. Doubts listener (never lets stale pending overwrite solved!)
-    const doubtsUnsub = onSnapshot(
-      collection(db, 'doubts'),
-      (snapshot) => {
-        const loaded: Doubt[] = [];
-        snapshot.forEach((docSnap) => {
-          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
-        });
-        setDoubts((prev) => mergeDoubtsByPrecedence(prev, loaded));
-      },
-      (err) => console.warn('Doubts realtime notice:', err)
-    );
-
-    // 2. Solutions listener
-    const solUnsub = onSnapshot(
-      collection(db, 'solutions'),
-      (snapshot) => {
-        const loaded: Solution[] = [];
-        snapshot.forEach((docSnap) => {
-          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
-        });
-        setSolutions((prev) => {
-          const merged = mergeSolutions(prev, loaded);
-          // Also ensure any doubt that already has a published solution is displayed as solved
-          const solvedIds = new Set(merged.map((s) => s.doubtId));
-          if (solvedIds.size > 0) {
-            setDoubts((curr) =>
-              curr.map((d) => (solvedIds.has(d.id) && d.status !== 'solved' ? { ...d, status: 'solved' } : d))
-            );
-          }
-          return merged;
-        });
-      },
-      (err) => console.warn('Solutions realtime notice:', err)
-    );
-
-    // 2b. Authoritative backend doubt/solution sync on mount + every 12s (survives refresh even when Firestore rules reject code-auth teachers)
     let cancelledSync = false;
+
     const syncDoubtsFromServer = async () => {
       try {
-        const res = await fetch('/api/doubts/sync', { headers: { Accept: 'application/json' } });
+        const res = await fetch('/api/doubts/sync', { cache: 'no-store', headers: { Accept: 'application/json' } });
         const ct = res.headers.get('content-type') || '';
         if (!res.ok || !ct.includes('application/json') || cancelledSync) return;
         const data = await res.json();
@@ -412,103 +434,7 @@ function MainApp() {
         }
       } catch {}
     };
-    syncDoubtsFromServer();
-    const syncTimer = setInterval(syncDoubtsFromServer, 12000);
 
-    // 3. Flashcards listener
-    const fcUnsub = onSnapshot(
-      collection(db, 'flashcards'),
-      (snapshot) => {
-        const loaded: Flashcard[] = [];
-        snapshot.forEach((docSnap) => {
-          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
-        });
-        setFlashcards(loaded);
-      },
-      (err) => console.warn('Flashcards realtime notice:', err)
-    );
-
-    // 4. Topics listener
-    const topicsUnsub = onSnapshot(
-      collection(db, 'topics'),
-      (snapshot) => {
-        const loaded: TopicItem[] = [];
-        snapshot.forEach((docSnap) => {
-          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
-        });
-        setTopics(loaded);
-      },
-      (err) => console.warn('Topics realtime notice:', err)
-    );
-
-    const persistLibraryDeletedIds = () => {
-      try {
-        const bounded = Array.from(deletedLibraryIdsRef.current).slice(-500);
-        localStorage.setItem('edunova_library_deleted_ids_v1', JSON.stringify(bounded));
-      } catch {}
-    };
-
-    const mergeLibraryById = <T extends { id: string; createdAt?: string; updatedAt?: string }>(
-      prev: T[],
-      incoming: T[],
-      storageKey: string,
-      sortNewest = false
-    ): T[] => {
-      const deleted = deletedLibraryIdsRef.current;
-      const byId = new Map<string, T>();
-      for (const item of prev) {
-        if (item?.id && !deleted.has(item.id)) byId.set(item.id, item);
-      }
-      for (const item of incoming) {
-        if (!item?.id || deleted.has(item.id)) continue;
-        const existing = byId.get(item.id);
-        if (!existing) {
-          byId.set(item.id, item);
-        } else {
-          const prevTs = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-          const nextTs = new Date(item.updatedAt || item.createdAt || 0).getTime();
-          byId.set(item.id, nextTs >= prevTs ? { ...existing, ...item } : { ...item, ...existing });
-        }
-      }
-      const next = Array.from(byId.values());
-      if (sortNewest) {
-        next.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      }
-      try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch {}
-      return next;
-    };
-
-    // 5. Materials listener (merged so passcode-auth writes or server items are never wiped)
-    const materialsUnsub = onSnapshot(
-      collection(db, 'materials'),
-      (snapshot) => {
-        const loaded: StudyMaterial[] = [];
-        snapshot.forEach((docSnap) => {
-          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
-        });
-        if (loaded.length > 0) {
-          setMaterials((prev) => mergeLibraryById(prev, loaded, 'edunova_materials_v1', true));
-        }
-      },
-      (err) => console.warn('Materials realtime notice:', err)
-    );
-
-    // 5b. Quizzes listener
-    const quizzesUnsub = onSnapshot(
-      collection(db, 'quizzes'),
-      (snapshot) => {
-        const loaded: Quiz[] = [];
-        snapshot.forEach((docSnap) => {
-          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
-        });
-        if (loaded.length > 0) {
-          setQuizzes((prev) => mergeLibraryById(prev, loaded, 'edunova_quizzes_v1', true));
-        }
-      },
-      (err) => console.warn('Quizzes realtime notice:', err)
-    );
-
-    // 5c. Authoritative backend Study Library sync (makes uploaded PDFs, folders, and teacher tests visible to everyone)
     const syncLibraryFromServer = async () => {
       try {
         const res = await fetch('/api/library/sync', { headers: { Accept: 'application/json' }, cache: 'no-store' });
@@ -542,66 +468,12 @@ function MainApp() {
         }
       } catch {}
     };
-    syncLibraryFromServer();
-    const libSyncTimer = setInterval(syncLibraryFromServer, 15000);
 
-    // 6. Notifications listener
-    const notifUnsub = onSnapshot(
-      collection(db, 'notifications'),
-      (snapshot) => {
-        const loaded: NotificationItem[] = [];
-        snapshot.forEach((docSnap) => {
-          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
-        });
-        loaded.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-        setNotifications(applyStoredReadState(loaded));
-      },
-      (err) => console.warn('Notifications realtime notice:', err)
-    );
-
-    // 7. Live Classes listener merged with persisted server store (prevents disappearing scheduled classes on refresh)
+    // Live Classes listener merged with persisted server store (prevents disappearing scheduled classes on refresh)
     let latestFsLive: LiveClass[] = [];
     let latestSrvLive: LiveClass[] = [];
-    const mergeLiveLists = (fsList: LiveClass[], srvList: LiveClass[]): LiveClass[] => {
-      const rank = (s?: string) => {
-        switch (s) {
-          case 'CANCELLED': return 5;
-          case 'AVAILABLE': return 4;
-          case 'ENDED':
-          case 'PROCESSING': return 3;
-          case 'LIVE': return 2;
-          default: return 1;
-        }
-      };
-      const map = new Map<string, LiveClass>();
-      for (const item of srvList) {
-        if (item?.id) map.set(item.id, item);
-      }
-      for (const item of fsList) {
-        if (!item?.id) continue;
-        const prev = map.get(item.id);
-        if (!prev) {
-          map.set(item.id, item);
-        } else {
-          const tA = new Date(prev.updatedAt || prev.actualEndedAt || prev.actualStartedAt || prev.createdAt || 0).getTime();
-          const tB = new Date(item.updatedAt || item.actualEndedAt || item.actualStartedAt || item.createdAt || 0).getTime();
-          const rA = rank(prev.status);
-          const rB = rank(item.status);
-          if (rA !== rB && Math.abs(tA - tB) < 10 * 60 * 1000) {
-            map.set(item.id, rA > rB ? { ...item, ...prev } : { ...prev, ...item });
-          } else {
-            map.set(item.id, tB >= tA ? { ...prev, ...item } : { ...item, ...prev });
-          }
-        }
-      }
-      const merged = Array.from(map.values());
-      merged.sort((a, b) => {
-        if (a.status === 'LIVE' && b.status !== 'LIVE') return -1;
-        if (b.status === 'LIVE' && a.status !== 'LIVE') return 1;
-        return new Date(b.scheduledStartAt || b.createdAt || 0).getTime() - new Date(a.scheduledStartAt || a.createdAt || 0).getTime();
-      });
-      return merged;
-    };
+    const mergeLiveLists = (fsList: LiveClass[], srvList: LiveClass[]): LiveClass[] =>
+      mergeLiveClassLists(fsList, srvList);
 
     const syncLiveClassesFromServer = async () => {
       try {
@@ -619,7 +491,13 @@ function MainApp() {
         }
       } catch {}
     };
+
+    void syncDoubtsFromServer();
+    void syncLibraryFromServer();
     void syncLiveClassesFromServer();
+
+    const syncTimer = setInterval(syncDoubtsFromServer, 12000);
+    const libSyncTimer = setInterval(syncLibraryFromServer, 15000);
     const liveSyncTimer = setInterval(syncLiveClassesFromServer, 20000);
 
     const liveUnsub = onSnapshot(
@@ -634,13 +512,130 @@ function MainApp() {
           setLiveClasses(mergeLiveLists(latestFsLive, latestSrvLive));
         }
       },
-      (err) => {
-        console.warn('LiveClasses realtime notice:', err);
+      () => {
         void syncLiveClassesFromServer();
       }
     );
 
-    // 8. Hierarchical Subject & Chapter Folders listeners (merged with server + local cache)
+    return () => {
+      cancelledSync = true;
+      clearInterval(syncTimer);
+      clearInterval(libSyncTimer);
+      clearInterval(liveSyncTimer);
+      liveUnsub();
+    };
+  }, [currentUser?.uid, role, sessionToken, userProfile?.grade, reconnectTick]);
+
+  // Authenticated Firestore Realtime Listeners (ONLY subscribe after Firebase sign-in to prevent permanent PERMISSION_DENIED death for new users)
+  useEffect(() => {
+    if (!currentUser?.uid) return;
+
+    // 1. Doubts listener (never lets stale pending overwrite solved!)
+    const doubtsUnsub = onSnapshot(
+      collection(db, 'doubts'),
+      (snapshot) => {
+        const loaded: Doubt[] = [];
+        snapshot.forEach((docSnap) => {
+          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
+        });
+        setDoubts((prev) => mergeDoubtsByPrecedence(prev, loaded));
+      },
+      () => {}
+    );
+
+    // 2. Solutions listener
+    const solUnsub = onSnapshot(
+      collection(db, 'solutions'),
+      (snapshot) => {
+        const loaded: Solution[] = [];
+        snapshot.forEach((docSnap) => {
+          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
+        });
+        setSolutions((prev) => {
+          const merged = mergeSolutions(prev, loaded);
+          const solvedIds = new Set(merged.map((s) => s.doubtId));
+          if (solvedIds.size > 0) {
+            setDoubts((curr) =>
+              curr.map((d) => (solvedIds.has(d.id) && d.status !== 'solved' ? { ...d, status: 'solved' } : d))
+            );
+          }
+          return merged;
+        });
+      },
+      () => {}
+    );
+
+    // 3. Flashcards listener
+    const fcUnsub = onSnapshot(
+      collection(db, 'flashcards'),
+      (snapshot) => {
+        const loaded: Flashcard[] = [];
+        snapshot.forEach((docSnap) => {
+          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
+        });
+        setFlashcards(loaded);
+      },
+      () => {}
+    );
+
+    // 4. Topics listener
+    const topicsUnsub = onSnapshot(
+      collection(db, 'topics'),
+      (snapshot) => {
+        const loaded: TopicItem[] = [];
+        snapshot.forEach((docSnap) => {
+          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
+        });
+        setTopics(loaded);
+      },
+      () => {}
+    );
+
+    // 5. Materials listener (merged so passcode-auth writes or server items are never wiped)
+    const materialsUnsub = onSnapshot(
+      collection(db, 'materials'),
+      (snapshot) => {
+        const loaded: StudyMaterial[] = [];
+        snapshot.forEach((docSnap) => {
+          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
+        });
+        if (loaded.length > 0) {
+          setMaterials((prev) => mergeLibraryById(prev, loaded, 'edunova_materials_v1', true));
+        }
+      },
+      () => {}
+    );
+
+    // 5b. Quizzes listener
+    const quizzesUnsub = onSnapshot(
+      collection(db, 'quizzes'),
+      (snapshot) => {
+        const loaded: Quiz[] = [];
+        snapshot.forEach((docSnap) => {
+          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
+        });
+        if (loaded.length > 0) {
+          setQuizzes((prev) => mergeLibraryById(prev, loaded, 'edunova_quizzes_v1', true));
+        }
+      },
+      () => {}
+    );
+
+    // 6. Notifications listener
+    const notifUnsub = onSnapshot(
+      collection(db, 'notifications'),
+      (snapshot) => {
+        const loaded: NotificationItem[] = [];
+        snapshot.forEach((docSnap) => {
+          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
+        });
+        loaded.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        setNotifications(applyStoredReadState(loaded));
+      },
+      () => {}
+    );
+
+    // 7. Hierarchical Subject & Chapter Folders listeners (merged with server + local cache)
     const subjFoldersUnsub = onSnapshot(
       collection(db, 'subjectFolders'),
       (snapshot) => {
@@ -654,7 +649,7 @@ function MainApp() {
           );
         }
       },
-      (err) => console.warn('SubjectFolders realtime notice:', err)
+      () => {}
     );
 
     const chapFoldersUnsub = onSnapshot(
@@ -670,14 +665,10 @@ function MainApp() {
           );
         }
       },
-      (err) => console.warn('ChapterFolders realtime notice:', err)
+      () => {}
     );
 
     return () => {
-      cancelledSync = true;
-      clearInterval(syncTimer);
-      clearInterval(libSyncTimer);
-      clearInterval(liveSyncTimer);
       doubtsUnsub();
       solUnsub();
       fcUnsub();
@@ -685,11 +676,10 @@ function MainApp() {
       materialsUnsub();
       quizzesUnsub();
       notifUnsub();
-      liveUnsub();
       subjFoldersUnsub();
       chapFoldersUnsub();
     };
-  }, []);
+  }, [currentUser?.uid]);
 
   // Keep active subject synced with teacher's active verified assignment
   useEffect(() => {
@@ -742,13 +732,15 @@ function MainApp() {
     questionImageUrl: string | null;
   }) => {
     const effectiveStudentId = currentUser?.uid || userProfile?.id || 'student-demo-101';
+    const resolvedClass = data.classLevel || userProfile?.grade || 'Class 11';
     const draftDoubt: Doubt = {
       id: `doubt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       studentId: effectiveStudentId,
       studentName: userProfile?.displayName || currentUser?.displayName || 'Student',
       subjectId: data.subjectId,
       subjectName: data.subjectName,
-      classLevel: data.classLevel || userProfile?.grade || 'Class 11',
+      classLevel: resolvedClass,
+      classLevels: [resolvedClass],
       stream: data.stream || (userProfile?.stream as string) || 'PCM',
       batchId: data.batchId || 'All',
       chapterTitle: data.chapterTitle,
@@ -1117,6 +1109,49 @@ function MainApp() {
     } catch {}
   };
 
+  const executeServerRequest = async (url: string, init: RequestInit): Promise<{ ok: boolean; status?: number; error?: string }> => {
+    try {
+      const res = await fetch(url, init);
+      if (res.ok) return { ok: true, status: res.status };
+      let serverMsg = '';
+      try {
+        const data = await res.json();
+        serverMsg = typeof data?.error === 'string' ? data.error : '';
+      } catch {}
+      if (res.status === 401 || res.status === 403) {
+        return { ok: false, status: res.status, error: serverMsg || 'Session expired — please sign in again to save changes.' };
+      }
+      return { ok: false, status: res.status, error: serverMsg || `Server save failed (${res.status}).` };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Could not reach server.' };
+    }
+  };
+
+  const executeDualLibraryWrite = async (
+    label: string,
+    serverReq: (() => Promise<{ ok: boolean; status?: number; error?: string }>) | null,
+    firestoreOp: () => Promise<void>,
+    onRollback?: () => void
+  ): Promise<boolean> => {
+    const [srvRes, fsRes] = await Promise.allSettled([
+      serverReq ? serverReq() : Promise.resolve({ ok: false, status: 0, error: '' }),
+      firestoreOp(),
+    ]);
+    const srvVal = srvRes.status === 'fulfilled' ? srvRes.value : { ok: false, error: 'Server error' };
+    const fsOk = fsRes.status === 'fulfilled';
+    const srvOk = Boolean(serverReq && srvVal.ok);
+
+    if (!srvOk && !fsOk) {
+      onRollback?.();
+      showSaveNotice(srvVal.error || `Failed to save ${label}. Please check your connection and sign in again.`);
+      return false;
+    }
+    if (serverReq && !srvOk && (srvVal.status === 401 || srvVal.status === 403)) {
+      showSaveNotice(`Saved locally, but server rejected ${label}: ${srvVal.error || 'session expired'}`);
+    }
+    return true;
+  };
+
   // Handler: Add Material
   const handleAddMaterial = async (newMat: Omit<StudyMaterial, 'id' | 'createdAt'>) => {
     const cleanMat = Object.fromEntries(
@@ -1127,21 +1162,30 @@ function MainApp() {
       ...cleanMat,
       createdAt: new Date().toISOString(),
     };
+    const prevSnapshot = materials;
     unrecordLibraryDeleted(full.id);
     setMaterials((prev) => {
       const next = [full, ...prev.filter((m) => m.id !== full.id)];
       persistMaterialsLocal(next);
       return next;
     });
-    const serverTask = fetch('/api/library/materials', {
-      method: 'POST',
-      headers: getLibraryAuthHeaders(),
-      body: JSON.stringify(full),
-    }).catch((err) => console.warn('Server material write notice:', err));
-    const firestoreTask = setDoc(doc(db, 'materials', full.id), full).catch((err) =>
-      console.warn('Firestore material write notice:', err)
+    const savedOk = await executeDualLibraryWrite(
+      'material',
+      () =>
+        executeServerRequest('/api/library/materials', {
+          method: 'POST',
+          headers: getLibraryAuthHeaders(),
+          body: JSON.stringify(full),
+        }),
+      () => setDoc(doc(db, 'materials', full.id), full),
+      () => {
+        setMaterials(prevSnapshot);
+        persistMaterialsLocal(prevSnapshot);
+      }
     );
-    await Promise.allSettled([serverTask, firestoreTask]);
+    if (!savedOk) {
+      throw new Error('Could not save material to the server or database. Please sign in again and retry.');
+    }
   };
 
   // Handler: Update Material (so errors/mistakes can be corrected)
@@ -1149,39 +1193,55 @@ function MainApp() {
     const cleanUpdates = Object.fromEntries(
       Object.entries(updates).filter(([, v]) => v !== undefined)
     ) as Partial<StudyMaterial>;
+    const prevSnapshot = materials;
     unrecordLibraryDeleted(materialId);
     setMaterials((prev) => {
       const next = prev.map((m) => (m.id === materialId ? { ...m, ...cleanUpdates } : m));
       persistMaterialsLocal(next);
       return next;
     });
-    const serverTask = fetch(`/api/library/materials/${encodeURIComponent(materialId)}`, {
-      method: 'PATCH',
-      headers: getLibraryAuthHeaders(),
-      body: JSON.stringify(cleanUpdates),
-    }).catch((err) => console.warn('Server material update notice:', err));
-    const firestoreTask = updateDoc(doc(db, 'materials', materialId), cleanUpdates).catch((err) =>
-      console.warn('Firestore material update notice:', err)
+    const savedOk = await executeDualLibraryWrite(
+      'material update',
+      () =>
+        executeServerRequest(`/api/library/materials/${encodeURIComponent(materialId)}`, {
+          method: 'PATCH',
+          headers: getLibraryAuthHeaders(),
+          body: JSON.stringify(cleanUpdates),
+        }),
+      () => updateDoc(doc(db, 'materials', materialId), cleanUpdates),
+      () => {
+        setMaterials(prevSnapshot);
+        persistMaterialsLocal(prevSnapshot);
+      }
     );
-    await Promise.allSettled([serverTask, firestoreTask]);
+    if (!savedOk) {
+      throw new Error('Could not update material. Please sign in again and retry.');
+    }
   };
 
   // Handler: Delete Material (so mistakes can be deleted)
   const handleDeleteMaterial = async (materialId: string) => {
+    const prevSnapshot = materials;
     recordLibraryDeleted(materialId);
     setMaterials((prev) => {
       const next = prev.filter((m) => m.id !== materialId);
       persistMaterialsLocal(next);
       return next;
     });
-    const serverTask = fetch(`/api/library/materials/${encodeURIComponent(materialId)}`, {
-      method: 'DELETE',
-      headers: getLibraryAuthHeaders(),
-    }).catch((err) => console.warn('Server material delete notice:', err));
-    const firestoreTask = deleteDoc(doc(db, 'materials', materialId)).catch((err) =>
-      console.warn('Firestore material delete notice:', err)
+    await executeDualLibraryWrite(
+      'material deletion',
+      () =>
+        executeServerRequest(`/api/library/materials/${encodeURIComponent(materialId)}`, {
+          method: 'DELETE',
+          headers: getLibraryAuthHeaders(),
+        }),
+      () => deleteDoc(doc(db, 'materials', materialId)),
+      () => {
+        unrecordLibraryDeleted(materialId);
+        setMaterials(prevSnapshot);
+        persistMaterialsLocal(prevSnapshot);
+      }
     );
-    await Promise.allSettled([serverTask, firestoreTask]);
   };
 
   // Handler: Topic Add / Change / Delete (so unused/wrong topics can be removed or corrected)
@@ -1228,23 +1288,29 @@ function MainApp() {
   };
 
   const handleDeleteQuiz = async (quizId: string) => {
+    const prevSnapshot = quizzes;
     recordLibraryDeleted(quizId);
     setQuizzes((prev) => {
       const next = prev.filter((q) => q.id !== quizId);
       persistQuizzesLocal(next);
       return next;
     });
-    const serverTask =
+    await executeDualLibraryWrite(
+      'quiz deletion',
       role === 'teacher' || role === 'admin'
-        ? fetch(`/api/library/quizzes/${encodeURIComponent(quizId)}`, {
-            method: 'DELETE',
-            headers: getLibraryAuthHeaders(),
-          }).catch((err) => console.warn('Server quiz delete notice:', err))
-        : Promise.resolve();
-    const firestoreTask = deleteDoc(doc(db, 'quizzes', quizId)).catch((err) =>
-      console.warn('Firestore quiz delete notice:', err)
+        ? () =>
+            executeServerRequest(`/api/library/quizzes/${encodeURIComponent(quizId)}`, {
+              method: 'DELETE',
+              headers: getLibraryAuthHeaders(),
+            })
+        : null,
+      () => deleteDoc(doc(db, 'quizzes', quizId)),
+      () => {
+        unrecordLibraryDeleted(quizId);
+        setQuizzes(prevSnapshot);
+        persistQuizzesLocal(prevSnapshot);
+      }
     );
-    await Promise.allSettled([serverTask, firestoreTask]);
   };
 
   // Strictly per-user private Bookmarks (scoped by UID in localStorage + Firestore users/{uid}/bookmarks)
@@ -1382,24 +1448,32 @@ function MainApp() {
       ...cleanQuiz,
       createdAt: new Date().toISOString(),
     };
+    const prevSnapshot = quizzes;
     unrecordLibraryDeleted(newQuiz.id);
     setQuizzes((prev) => {
       const next = [newQuiz, ...prev.filter((q) => q.id !== newQuiz.id)];
       persistQuizzesLocal(next);
       return next;
     });
-    const serverTask =
+    const savedOk = await executeDualLibraryWrite(
+      'quiz',
       role === 'teacher' || role === 'admin'
-        ? fetch('/api/library/quizzes', {
-            method: 'POST',
-            headers: getLibraryAuthHeaders(),
-            body: JSON.stringify(newQuiz),
-          }).catch((err) => console.warn('Server quiz write notice:', err))
-        : Promise.resolve();
-    const firestoreTask = setDoc(doc(db, 'quizzes', newQuiz.id), newQuiz).catch((err) =>
-      console.warn('Quiz write notice:', err)
+        ? () =>
+            executeServerRequest('/api/library/quizzes', {
+              method: 'POST',
+              headers: getLibraryAuthHeaders(),
+              body: JSON.stringify(newQuiz),
+            })
+        : null,
+      () => setDoc(doc(db, 'quizzes', newQuiz.id), newQuiz),
+      () => {
+        setQuizzes(prevSnapshot);
+        persistQuizzesLocal(prevSnapshot);
+      }
     );
-    await Promise.allSettled([serverTask, firestoreTask]);
+    if (!savedOk) {
+      throw new Error('Could not save quiz/test. Please sign in again and retry.');
+    }
     return newQuiz;
   };
 
@@ -1422,44 +1496,61 @@ function MainApp() {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
+    const prevSnapshot = subjectFolders;
     unrecordLibraryDeleted(newFolder.id);
     setSubjectFolders((prev) => {
       const next = [...prev.filter((f) => f.id !== newFolder.id), newFolder];
       saveSubjectFoldersLocal(next);
       return next;
     });
-    const serverTask = fetch('/api/library/folders/subject', {
-      method: 'POST',
-      headers: getLibraryAuthHeaders(),
-      body: JSON.stringify(newFolder),
-    }).catch((err) => console.warn('Server SubjectFolder write notice:', err));
-    const firestoreTask = setDoc(doc(db, 'subjectFolders', newFolder.id), newFolder).catch((err) =>
-      console.warn('SubjectFolder write notice:', err)
+    const savedOk = await executeDualLibraryWrite(
+      'subject folder',
+      () =>
+        executeServerRequest('/api/library/folders/subject', {
+          method: 'POST',
+          headers: getLibraryAuthHeaders(),
+          body: JSON.stringify(newFolder),
+        }),
+      () => setDoc(doc(db, 'subjectFolders', newFolder.id), newFolder),
+      () => {
+        setSubjectFolders(prevSnapshot);
+        saveSubjectFoldersLocal(prevSnapshot);
+      }
     );
-    await Promise.allSettled([serverTask, firestoreTask]);
+    if (!savedOk) {
+      throw new Error('Could not save subject folder. Please sign in again and retry.');
+    }
     return newFolder;
   };
 
   const handleUpdateSubjectFolder = async (folderId: string, updates: Partial<SubjectFolder>) => {
     const clean = stripUndefined({ ...updates, updatedAt: new Date().toISOString() });
+    const prevSnapshot = subjectFolders;
     unrecordLibraryDeleted(folderId);
     setSubjectFolders((prev) => {
       const next = prev.map((f) => (f.id === folderId ? { ...f, ...clean } : f));
       saveSubjectFoldersLocal(next);
       return next;
     });
-    const serverTask = fetch(`/api/library/folders/subject/${encodeURIComponent(folderId)}`, {
-      method: 'PATCH',
-      headers: getLibraryAuthHeaders(),
-      body: JSON.stringify(clean),
-    }).catch((err) => console.warn('Server SubjectFolder update notice:', err));
-    const firestoreTask = updateDoc(doc(db, 'subjectFolders', folderId), clean).catch((err) =>
-      console.warn('SubjectFolder update notice:', err)
+    await executeDualLibraryWrite(
+      'subject folder update',
+      () =>
+        executeServerRequest(`/api/library/folders/subject/${encodeURIComponent(folderId)}`, {
+          method: 'PATCH',
+          headers: getLibraryAuthHeaders(),
+          body: JSON.stringify(clean),
+        }),
+      () => updateDoc(doc(db, 'subjectFolders', folderId), clean),
+      () => {
+        setSubjectFolders(prevSnapshot);
+        saveSubjectFoldersLocal(prevSnapshot);
+      }
     );
-    await Promise.allSettled([serverTask, firestoreTask]);
   };
 
   const handleDeleteSubjectFolder = async (folderId: string) => {
+    const prevSubjects = subjectFolders;
+    const prevChapters = chapterFolders;
     recordLibraryDeleted(folderId);
     const childIds = chapterFolders.filter((c) => c.subjectFolderId === folderId).map((c) => c.id);
     childIds.forEach(recordLibraryDeleted);
@@ -1473,14 +1564,23 @@ function MainApp() {
       saveChapterFoldersLocal(next);
       return next;
     });
-    const serverTask = fetch(`/api/library/folders/subject/${encodeURIComponent(folderId)}`, {
-      method: 'DELETE',
-      headers: getLibraryAuthHeaders(),
-    }).catch((err) => console.warn('Server SubjectFolder delete notice:', err));
-    const firestoreTask = deleteDoc(doc(db, 'subjectFolders', folderId)).catch((err) =>
-      console.warn('SubjectFolder delete notice:', err)
+    await executeDualLibraryWrite(
+      'subject folder deletion',
+      () =>
+        executeServerRequest(`/api/library/folders/subject/${encodeURIComponent(folderId)}`, {
+          method: 'DELETE',
+          headers: getLibraryAuthHeaders(),
+        }),
+      () => deleteDoc(doc(db, 'subjectFolders', folderId)),
+      () => {
+        unrecordLibraryDeleted(folderId);
+        childIds.forEach(unrecordLibraryDeleted);
+        setSubjectFolders(prevSubjects);
+        saveSubjectFoldersLocal(prevSubjects);
+        setChapterFolders(prevChapters);
+        saveChapterFoldersLocal(prevChapters);
+      }
     );
-    await Promise.allSettled([serverTask, firestoreTask]);
   };
 
   const handleAddChapterFolder = async (folderData: Omit<ChapterFolder, 'id' | 'createdAt'>): Promise<ChapterFolder> => {
@@ -1490,58 +1590,80 @@ function MainApp() {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
+    const prevSnapshot = chapterFolders;
     unrecordLibraryDeleted(newFolder.id);
     setChapterFolders((prev) => {
       const next = [...prev.filter((c) => c.id !== newFolder.id), newFolder];
       saveChapterFoldersLocal(next);
       return next;
     });
-    const serverTask = fetch('/api/library/folders/chapter', {
-      method: 'POST',
-      headers: getLibraryAuthHeaders(),
-      body: JSON.stringify(newFolder),
-    }).catch((err) => console.warn('Server ChapterFolder write notice:', err));
-    const firestoreTask = setDoc(doc(db, 'chapterFolders', newFolder.id), newFolder).catch((err) =>
-      console.warn('ChapterFolder write notice:', err)
+    const savedOk = await executeDualLibraryWrite(
+      'chapter folder',
+      () =>
+        executeServerRequest('/api/library/folders/chapter', {
+          method: 'POST',
+          headers: getLibraryAuthHeaders(),
+          body: JSON.stringify(newFolder),
+        }),
+      () => setDoc(doc(db, 'chapterFolders', newFolder.id), newFolder),
+      () => {
+        setChapterFolders(prevSnapshot);
+        saveChapterFoldersLocal(prevSnapshot);
+      }
     );
-    await Promise.allSettled([serverTask, firestoreTask]);
+    if (!savedOk) {
+      throw new Error('Could not save chapter folder. Please sign in again and retry.');
+    }
     return newFolder;
   };
 
   const handleUpdateChapterFolder = async (folderId: string, updates: Partial<ChapterFolder>) => {
     const clean = stripUndefined({ ...updates, updatedAt: new Date().toISOString() });
+    const prevSnapshot = chapterFolders;
     unrecordLibraryDeleted(folderId);
     setChapterFolders((prev) => {
       const next = prev.map((c) => (c.id === folderId ? { ...c, ...clean } : c));
       saveChapterFoldersLocal(next);
       return next;
     });
-    const serverTask = fetch(`/api/library/folders/chapter/${encodeURIComponent(folderId)}`, {
-      method: 'PATCH',
-      headers: getLibraryAuthHeaders(),
-      body: JSON.stringify(clean),
-    }).catch((err) => console.warn('Server ChapterFolder update notice:', err));
-    const firestoreTask = updateDoc(doc(db, 'chapterFolders', folderId), clean).catch((err) =>
-      console.warn('ChapterFolder update notice:', err)
+    await executeDualLibraryWrite(
+      'chapter folder update',
+      () =>
+        executeServerRequest(`/api/library/folders/chapter/${encodeURIComponent(folderId)}`, {
+          method: 'PATCH',
+          headers: getLibraryAuthHeaders(),
+          body: JSON.stringify(clean),
+        }),
+      () => updateDoc(doc(db, 'chapterFolders', folderId), clean),
+      () => {
+        setChapterFolders(prevSnapshot);
+        saveChapterFoldersLocal(prevSnapshot);
+      }
     );
-    await Promise.allSettled([serverTask, firestoreTask]);
   };
 
   const handleDeleteChapterFolder = async (folderId: string) => {
+    const prevSnapshot = chapterFolders;
     recordLibraryDeleted(folderId);
     setChapterFolders((prev) => {
       const next = prev.filter((c) => c.id !== folderId);
       saveChapterFoldersLocal(next);
       return next;
     });
-    const serverTask = fetch(`/api/library/folders/chapter/${encodeURIComponent(folderId)}`, {
-      method: 'DELETE',
-      headers: getLibraryAuthHeaders(),
-    }).catch((err) => console.warn('Server ChapterFolder delete notice:', err));
-    const firestoreTask = deleteDoc(doc(db, 'chapterFolders', folderId)).catch((err) =>
-      console.warn('ChapterFolder delete notice:', err)
+    await executeDualLibraryWrite(
+      'chapter folder deletion',
+      () =>
+        executeServerRequest(`/api/library/folders/chapter/${encodeURIComponent(folderId)}`, {
+          method: 'DELETE',
+          headers: getLibraryAuthHeaders(),
+        }),
+      () => deleteDoc(doc(db, 'chapterFolders', folderId)),
+      () => {
+        unrecordLibraryDeleted(folderId);
+        setChapterFolders(prevSnapshot);
+        saveChapterFoldersLocal(prevSnapshot);
+      }
     );
-    await Promise.allSettled([serverTask, firestoreTask]);
   };
 
   const persistMistakesLocal = (next: MistakeItem[]) => {
@@ -1624,13 +1746,89 @@ function MainApp() {
     }
   };
 
+  // Load persisted quiz drafts and attempt history from server + Firestore
+  useEffect(() => {
+    const uid = currentUser?.uid || userProfile?.id;
+    if (!uid) return;
+    let active = true;
+    const authCtx = {
+      userId: uid,
+      userName: userProfile?.displayName || currentUser?.displayName || undefined,
+      userRole: role || 'student',
+      sessionToken,
+    };
+
+    (async () => {
+      const serverState = await fetchQuizState(uid, authCtx);
+      if (!active) return;
+      if (serverState.drafts) {
+        setQuizDrafts(serverState.drafts);
+      }
+      if (Array.isArray(serverState.attempts) && serverState.attempts.length > 0) {
+        setQuizAttempts((prev) => {
+          const map = new Map<string, QuizAttempt>();
+          for (const a of prev) if (a?.id) map.set(a.id, a);
+          for (const a of serverState.attempts) if (a?.id) map.set(a.id, a);
+          return Array.from(map.values()).sort(
+            (x, y) => new Date(y.completedAt || 0).getTime() - new Date(x.completedAt || 0).getTime()
+          );
+        });
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.uid, userProfile?.id, userProfile?.displayName, currentUser?.displayName, role, sessionToken]);
+
+  const handleSaveQuizDraft = (quizId: string, answers: number[], currentIndex: number) => {
+    const uid = currentUser?.uid || userProfile?.id;
+    if (!uid || !quizId) return;
+    const now = new Date().toISOString();
+    setQuizDrafts((prev) => ({
+      ...prev,
+      [quizId]: {
+        userId: uid,
+        quizId,
+        answers,
+        currentIndex,
+        startedAt: prev[quizId]?.startedAt || now,
+        updatedAt: now,
+      },
+    }));
+    void saveQuizDraft(
+      quizId,
+      { userId: uid, answers, currentIndex },
+      {
+        userId: uid,
+        userName: userProfile?.displayName || currentUser?.displayName || undefined,
+        userRole: role || 'student',
+        sessionToken,
+      }
+    );
+  };
+
   const handleSaveQuizAttempt = async (attemptData: Omit<QuizAttempt, 'id' | 'completedAt'>) => {
+    const uid = currentUser?.uid || userProfile?.id || attemptData.userId;
     const newAttempt: QuizAttempt = {
       id: `att-${Date.now()}`,
       ...attemptData,
+      userId: uid,
       completedAt: new Date().toISOString(),
     };
     setQuizAttempts((prev) => [newAttempt, ...prev]);
+    setQuizDrafts((prev) => {
+      if (!prev[newAttempt.quizId]) return prev;
+      const next = { ...prev };
+      delete next[newAttempt.quizId];
+      return next;
+    });
+    void submitQuizStateAttempt(newAttempt, {
+      userId: uid,
+      userName: userProfile?.displayName || currentUser?.displayName || undefined,
+      userRole: role || 'student',
+      sessionToken,
+    });
     try {
       await setDoc(doc(db, 'quizAttempts', newAttempt.id), newAttempt);
     } catch (err) {
@@ -1662,18 +1860,37 @@ function MainApp() {
   const activeClassLevelLower = (activeAssignment?.classLevel || '').toLowerCase();
   const studentGrade = userProfile?.grade || 'Class 11';
 
+  const getDoubtClasses = (d: Doubt): string[] => {
+    if (Array.isArray(d.classLevels) && d.classLevels.length > 0) return d.classLevels;
+    if (d.classLevel && String(d.classLevel).trim()) return [String(d.classLevel).trim()];
+    return [];
+  };
+
+  const subjectFolderById = new Map(subjectFolders.map((f) => [f.id, f]));
+
   const scopedDoubtsForRole =
     role === 'teacher' && activeAssignment
-      ? doubts.filter(
-          (d) =>
-            !d.teacherDeleted &&
-            !d.adminDeleted &&
-            !d.fullyDeletedAt &&
-            (d.subjectId || '').toLowerCase() === activeSubjectIdLower &&
-            (!d.classLevel || normalizeClassLevel(d.classLevel) === normalizeClassLevel(activeClassLevelLower))
-        )
+      ? doubts.filter((d) => {
+          if (d.teacherDeleted || d.adminDeleted || d.fullyDeletedAt) return false;
+          const dSubjId = (d.subjectId || '').toLowerCase();
+          const dSubjName = (d.subjectName || '').toLowerCase();
+          const subjectMatches =
+            dSubjId === activeSubjectIdLower ||
+            (Boolean(activeSubjectNameLower) && dSubjName === activeSubjectNameLower);
+          if (!subjectMatches) return false;
+          return matchesStudentClass(getDoubtClasses(d), activeClassLevelLower, {
+            allowUnscoped: false,
+            requireTargetClass: true,
+          });
+        })
       : role === 'student'
-      ? doubts.filter((d) => !d.studentDeleted && !d.adminDeleted && !d.fullyDeletedAt)
+      ? doubts.filter((d) => {
+          if (d.studentDeleted || d.adminDeleted || d.fullyDeletedAt) return false;
+          return matchesStudentClass(getDoubtClasses(d), studentGrade, {
+            allowUnscoped: false,
+            requireTargetClass: true,
+          });
+        })
       : doubts.filter((d) => !d.adminDeleted && !d.fullyDeletedAt);
 
   const scopedLiveClassesForRole =
@@ -1695,19 +1912,46 @@ function MainApp() {
   const scopedSubjectFoldersForRole =
     role === 'student'
       ? subjectFolders.filter((f) => matchesStudentClass(f.classLevels, studentGrade, { allowUnscoped: false }))
+      : role === 'teacher' && activeAssignment
+      ? subjectFolders.filter((f) =>
+          matchesStudentClass(f.classLevels, activeClassLevelLower, {
+            allowUnscoped: false,
+            requireTargetClass: true,
+          })
+        )
       : subjectFolders;
 
   const scopedSubjectFolderIds = new Set(scopedSubjectFoldersForRole.map((f) => f.id));
   const scopedChapterFoldersForRole =
-    role === 'student'
+    role === 'student' || (role === 'teacher' && activeAssignment)
       ? chapterFolders.filter((c) => scopedSubjectFolderIds.has(c.subjectFolderId))
       : chapterFolders;
 
   const scopedMaterialsForRole =
     role === 'teacher' && activeAssignment
       ? materials.filter((m) => {
-          if (m.subjectFolderId) return true;
-          const mSubj = (m.subject || '').trim().toLowerCase();
+          const folder = m.subjectFolderId ? subjectFolderById.get(m.subjectFolderId) : undefined;
+          if (m.subjectFolderId && scopedSubjectFolderIds.has(m.subjectFolderId)) {
+            const mSubj = (m.subject || folder?.name || '').trim().toLowerCase();
+            if (!mSubj || !activeSubjectNameLower) return true;
+            if (
+              mSubj === activeSubjectNameLower ||
+              mSubj.includes(activeSubjectNameLower) ||
+              activeSubjectNameLower.includes(mSubj)
+            ) {
+              return true;
+            }
+          }
+          const mClasses =
+            Array.isArray(m.classLevels) && m.classLevels.length > 0
+              ? m.classLevels
+              : folder?.classLevels || [];
+          const classOk = matchesStudentClass(mClasses, activeClassLevelLower, {
+            allowUnscoped: false,
+            requireTargetClass: true,
+          });
+          if (!classOk) return false;
+          const mSubj = (m.subject || folder?.name || '').trim().toLowerCase();
           if (!mSubj || !activeSubjectNameLower) return true;
           return (
             mSubj === activeSubjectNameLower ||
@@ -1728,19 +1972,153 @@ function MainApp() {
           if (q.subjectFolderId && scopedSubjectFolderIds.has(q.subjectFolderId)) return true;
           return matchesStudentClass(q.classLevel ? [q.classLevel] : [], studentGrade, { allowUnscoped: false });
         })
+      : role === 'teacher' && activeAssignment
+      ? quizzes.filter((q) => {
+          if (q.subjectFolderId && scopedSubjectFolderIds.has(q.subjectFolderId)) return true;
+          return matchesStudentClass(q.classLevel ? [q.classLevel] : [], activeClassLevelLower, {
+            allowUnscoped: false,
+            requireTargetClass: true,
+          });
+        })
       : quizzes;
 
   const scopedNotificationsForRole =
     role === 'teacher' && activeAssignment
-      ? notifications.filter(
-          (n) =>
-            n.userId === userProfile?.id ||
-            (n.subjectId && n.subjectId.toLowerCase() === activeSubjectIdLower)
-        )
+      ? notifications.filter((n) => {
+          if (n.userId === userProfile?.id) return true;
+          if (!n.subjectId || n.subjectId.toLowerCase() !== activeSubjectIdLower) return false;
+          if (n.relatedId) {
+            const matched = doubts.find((d) => d.id === n.relatedId);
+            if (matched) {
+              return matchesStudentClass(getDoubtClasses(matched), activeClassLevelLower, {
+                allowUnscoped: false,
+                requireTargetClass: true,
+              });
+            }
+          }
+          return true;
+        })
+      : role === 'student'
+      ? notifications.filter((n) => {
+          if (n.userId && userProfile?.id && n.userId === userProfile.id) return true;
+          if (n.relatedId) {
+            const matched = doubts.find((d) => d.id === n.relatedId);
+            if (matched) {
+              return matchesStudentClass(getDoubtClasses(matched), studentGrade, {
+                allowUnscoped: false,
+                requireTargetClass: true,
+              });
+            }
+          }
+          return Boolean(
+            (n as NotificationItem & { classLevel?: string }).classLevel &&
+              matchesStudentClass(
+                [(n as NotificationItem & { classLevel?: string }).classLevel as string],
+                studentGrade,
+                { allowUnscoped: false, requireTargetClass: true }
+              )
+          );
+        })
       : notifications;
 
   const unreadNotificationsCount = scopedNotificationsForRole.filter((n) => !n.read).length;
   const pendingDoubtsCount = scopedDoubtsForRole.filter((d) => d.status === 'pending').length;
+
+  const availableSubjects = Array.from(
+    new Map(
+      [
+        ...subjectFolders.map((f) => ({ id: f.id, name: f.name })),
+        ...SUBJECTS.map((s) => ({ id: s.id, name: s.name })),
+      ].map((s) => [s.name.trim().toLowerCase(), s])
+    ).values()
+  );
+
+  // Admin-only: Edit a doubt's subject & target classes (server + Firestore + rollback)
+  const handleUpdateDoubtSubject = async (
+    doubtId: string,
+    updates: {
+      subjectId: string;
+      subjectName: string;
+      classLevels: string[];
+      chapterTitle?: string;
+    }
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (role !== 'admin') {
+      const error = 'Only admins can edit a doubt subject or change its target classes.';
+      showSaveNotice(error);
+      return { ok: false, error };
+    }
+    const existing = doubts.find((d) => d.id === doubtId);
+    if (!existing) {
+      return { ok: false, error: 'Doubt not found.' };
+    }
+    const cleanClasses = Array.from(new Set(updates.classLevels.map((c) => c.trim()).filter(Boolean)));
+    if (cleanClasses.length === 0) {
+      return { ok: false, error: 'Please select at least one target class.' };
+    }
+
+    const patch: Partial<Doubt> = {
+      subjectId: updates.subjectId,
+      subjectName: updates.subjectName,
+      classLevel: cleanClasses[0],
+      classLevels: cleanClasses,
+      ...(updates.chapterTitle ? { chapterTitle: updates.chapterTitle } : {}),
+    };
+
+    const prevDoubts = doubts;
+    const prevSelected = selectedDoubtDetail;
+    const optimistic: Doubt = { ...existing, ...patch };
+
+    setDoubts((prev) => prev.map((d) => (d.id === doubtId ? optimistic : d)));
+    if (selectedDoubtDetail?.id === doubtId) {
+      setSelectedDoubtDetail(optimistic);
+    }
+
+    let serverError = '';
+    const ok = await executeDualLibraryWrite(
+      'doubt subject',
+      async () => {
+        const res = await fetch(`/api/doubts/${encodeURIComponent(doubtId)}/subject`, {
+          method: 'PATCH',
+          headers: getLibraryAuthHeaders(),
+          body: JSON.stringify({
+            ...patch,
+            doubt: existing,
+          }),
+        });
+        if (res.ok) {
+          try {
+            const data = await res.json();
+            if (data?.doubt) {
+              setDoubts((prev) => prev.map((d) => (d.id === doubtId ? { ...d, ...data.doubt } : d)));
+              setSelectedDoubtDetail((prev) => (prev?.id === doubtId ? { ...prev, ...data.doubt } : prev));
+            }
+          } catch {}
+          return { ok: true, status: res.status };
+        }
+        try {
+          const data = await res.json();
+          serverError = typeof data?.error === 'string' ? data.error : '';
+        } catch {}
+        return {
+          ok: false,
+          status: res.status,
+          error: serverError || `Failed to update doubt subject (${res.status}).`,
+        };
+      },
+      () => updateDoc(doc(db, 'doubts', doubtId), patch),
+      () => {
+        setDoubts(prevDoubts);
+        setSelectedDoubtDetail(prevSelected);
+      }
+    );
+
+    if (!ok) {
+      return { ok: false, error: serverError || 'Failed to update doubt subject.' };
+    }
+    showSaveNotice(`Doubt updated to ${updates.subjectName} (${cleanClasses.join(', ')}).`, 'info');
+    return { ok: true };
+  };
 
   // Open Modals
   const handleOpenAskDoubt = (mode: 'type' | 'upload' = 'type') => {
@@ -1749,7 +2127,18 @@ function MainApp() {
   };
 
   const handleOpenDoubtDetail = (doubt: Doubt) => {
+    setAutoOpenEditSubject(false);
     setSelectedDoubtDetail(doubt);
+    setIsDetailModalOpen(true);
+  };
+
+  const handleOpenEditDoubtSubject = (doubt: Doubt) => {
+    if (role !== 'admin') {
+      handleOpenDoubtDetail(doubt);
+      return;
+    }
+    setSelectedDoubtDetail(doubt);
+    setAutoOpenEditSubject(true);
     setIsDetailModalOpen(true);
   };
 
@@ -1836,6 +2225,7 @@ function MainApp() {
 
   return (
     <div className="min-h-dvh edunova-canvas text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200">
+      <OfflineBanner onReconnect={() => setReconnectTick((t) => t + 1)} />
       <GoToAppBanner />
       {/* 1. Header Navbar (hidden in fullscreen live classroom) */}
       {!hideAppChrome && (
@@ -1864,6 +2254,7 @@ function MainApp() {
               materials={materials}
               topics={topics}
               onOpenDoubt={handleOpenDoubtDetail}
+              onEditDoubtSubject={handleOpenEditDoubtSubject}
               onNavigateTab={(tab) => setCurrentTab(tab)}
               onDeleteDoubt={handleDeleteDoubt}
               onSwitchPersona={() => {}}
@@ -1901,7 +2292,7 @@ function MainApp() {
               onOpenDoubt={handleOpenDoubtDetail}
               onOpenNotifications={() => setIsNotificationsOpen(true)}
               onOpenLiveClass={() => setCurrentTab('live')}
-              doubts={doubts}
+              doubts={scopedDoubtsForRole}
               liveClasses={scopedLiveClassesForRole}
               stats={stats}
             />
@@ -1911,8 +2302,16 @@ function MainApp() {
           <LiveClassesView
             onLiveSessionChange={setIsLiveClassroomOpen}
             onLiveClassesSync={setLiveClasses}
-            subjectFolders={subjectFolders}
-            chapterFolders={chapterFolders}
+            subjectFolders={scopedSubjectFoldersForRole}
+            chapterFolders={scopedChapterFoldersForRole}
+            materials={scopedMaterialsForRole}
+            quizzes={scopedQuizzesForRole}
+            quizAttempts={quizAttempts}
+            quizDrafts={quizDrafts}
+            onSaveAttempt={handleSaveQuizAttempt}
+            onSaveQuizDraft={handleSaveQuizDraft}
+            onRecordMistake={handleRecordMistake}
+            onAddMaterial={handleAddMaterial}
           />
         )}
 
@@ -1936,8 +2335,11 @@ function MainApp() {
             onUpdateChapterFolder={handleUpdateChapterFolder}
             onDeleteChapterFolder={handleDeleteChapterFolder}
             quizzes={scopedQuizzesForRole}
+            quizAttempts={quizAttempts}
+            quizDrafts={quizDrafts}
             onSaveQuiz={handleSaveQuiz}
             onSaveAttempt={handleSaveQuizAttempt}
+            onSaveQuizDraft={handleSaveQuizDraft}
             onRecordMistake={handleRecordMistake}
             onDeleteQuiz={handleDeleteQuiz}
             onFullScreenChange={setIsLibraryFullScreen}
@@ -1966,7 +2368,7 @@ function MainApp() {
             flashcards={flashcards}
             onCreateFlashcard={handleCreateFlashcard}
             onUpdateFlashcardStatus={handleUpdateFlashcardStatus}
-            quizzes={quizzes}
+            quizzes={scopedQuizzesForRole}
             attempts={quizAttempts}
             onSaveQuiz={handleSaveQuiz}
             onSaveAttempt={handleSaveQuizAttempt}
@@ -1989,7 +2391,7 @@ function MainApp() {
             bookmarks={bookmarks}
             onOpenBookmark={(bm) => {
               if (bm.itemType === 'doubt') {
-                const found = doubts.find((d) => d.id === bm.itemId);
+                const found = scopedDoubtsForRole.find((d) => d.id === bm.itemId);
                 if (found) handleOpenDoubtDetail(found);
               } else if (bm.itemType === 'material') {
                 setFocusedMaterialId(bm.itemId);
@@ -2054,11 +2456,15 @@ function MainApp() {
         onClose={() => {
           setIsDetailModalOpen(false);
           setSelectedDoubtDetail(null);
+          setAutoOpenEditSubject(false);
         }}
         onDeleteDoubt={handleDeleteDoubt}
         onMarkHelpful={handleMarkHelpful}
         onToggleBookmark={handleToggleBookmark}
         isBookmarked={bookmarks.some((b) => b.itemId === selectedDoubtDetail?.id)}
+        onUpdateDoubtSubject={role === 'admin' ? handleUpdateDoubtSubject : undefined}
+        availableSubjects={availableSubjects}
+        autoOpenEditSubject={autoOpenEditSubject}
       />
 
       <NotificationsModal
@@ -2074,7 +2480,7 @@ function MainApp() {
           }
           setIsNotificationsOpen(false);
           if (notif.relatedId) {
-            const matchedDoubt = doubts.find((d) => d.id === notif.relatedId);
+            const matchedDoubt = scopedDoubtsForRole.find((d) => d.id === notif.relatedId);
             if (matchedDoubt) {
               if (role === 'teacher' && matchedDoubt.status === 'pending') {
                 handleSolveDoubt(matchedDoubt);
@@ -2085,6 +2491,25 @@ function MainApp() {
           }
         }}
       />
+      {saveNotice && (
+        <div
+          role="alert"
+          className={`fixed bottom-20 left-1/2 -translate-x-1/2 z-[120] max-w-md w-[calc(100%-2rem)] px-4 py-3 rounded-xl shadow-lg border text-sm font-medium flex items-start justify-between gap-3 ${
+            saveNotice.type === 'error'
+              ? 'bg-red-50 dark:bg-red-950/90 border-red-200 dark:border-red-800 text-red-800 dark:text-red-200'
+              : 'bg-sky-50 dark:bg-sky-950/90 border-sky-200 dark:border-sky-800 text-sky-800 dark:text-sky-200'
+          }`}
+        >
+          <span>{saveNotice.message}</span>
+          <button
+            type="button"
+            onClick={() => setSaveNotice(null)}
+            className="text-xs font-bold opacity-75 hover:opacity-100 shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
     </div>
   );
 }

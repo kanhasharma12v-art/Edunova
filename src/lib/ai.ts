@@ -87,11 +87,14 @@ export async function askAITutor(params: TutorRequest, signal?: AbortSignal): Pr
 }
 
 export async function generateAIFlashcards(params: FlashcardGenerationRequest): Promise<GeneratedFlashcard[]> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45_000);
   try {
     const res = await fetch('/api/ai/flashcards', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
+      signal: controller.signal,
     });
 
     if (!res.ok) {
@@ -111,17 +114,25 @@ export async function generateAIFlashcards(params: FlashcardGenerationRequest): 
         : undefined,
     }));
   } catch (error: any) {
+    if (error?.name === 'AbortError') {
+      throw new Error('Flashcard request timed out. Please try again.');
+    }
     console.error('Error generating flashcards:', error);
     throw error;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
 export async function generateAIQuiz(params: QuizGenerationRequest): Promise<GeneratedQuizQuestion[]> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45_000);
   try {
     const res = await fetch('/api/ai/quiz', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
+      signal: controller.signal,
     });
 
     if (!res.ok) {
@@ -138,8 +149,13 @@ export async function generateAIQuiz(params: QuizGenerationRequest): Promise<Gen
       explanation: humanizeAIText(q.explanation),
     }));
   } catch (error: any) {
+    if (error?.name === 'AbortError') {
+      throw new Error('Quiz request timed out. Please try again.');
+    }
     console.error('Error generating quiz:', error);
     throw error;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 

@@ -43,7 +43,19 @@ import { CellViewer3D } from './CellViewer3D';
 import { PdfViewerPage } from './PdfViewerPage';
 import { CreateCustomTestModal } from './CreateCustomTestModal';
 import { TestRunnerPage, TestCompletionResult } from './TestRunnerPage';
-import { PostClassHubModal } from './PostClassHubModal';
+import { ReplayClassPage } from './ReplayClassPage';
+import {
+  LectureCard,
+  QuizResultModal,
+  groupLecturesByDate,
+  matchAssignedQuiz,
+  matchLectureMaterials,
+} from './LectureCard';
+import {
+  fetchAllWatchProgress,
+  type QuizDraftRecord,
+  type WatchProgressRecord,
+} from '../lib/replayClient';
 import { useAuth } from '../context/AuthContext';
 import { useDebounce } from '../hooks/useDebounce';
 import { matchesStudentClass } from '../lib/constants';
@@ -136,8 +148,11 @@ interface MaterialsViewProps {
   onUpdateChapterFolder?: (folderId: string, updates: Partial<ChapterFolder>) => Promise<void> | void;
   onDeleteChapterFolder?: (folderId: string) => Promise<void> | void;
   quizzes?: Quiz[];
+  quizAttempts?: QuizAttempt[];
+  quizDrafts?: Record<string, QuizDraftRecord>;
   onSaveQuiz?: (quiz: Omit<Quiz, 'id' | 'createdAt'>) => Promise<Quiz>;
   onSaveAttempt?: (attempt: Omit<QuizAttempt, 'id' | 'completedAt'>) => Promise<void>;
+  onSaveQuizDraft?: (quizId: string, answers: number[], currentIndex: number) => void;
   onRecordMistake?: (mistake: Omit<MistakeItem, 'id' | 'createdAt'>) => Promise<void>;
   onDeleteQuiz?: (quizId: string) => Promise<void> | void;
   onFullScreenChange?: (active: boolean) => void;
@@ -162,16 +177,22 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   onUpdateChapterFolder,
   onDeleteChapterFolder,
   quizzes = [],
+  quizAttempts = [],
+  quizDrafts = {},
   onSaveQuiz,
   onSaveAttempt,
+  onSaveQuizDraft,
   onRecordMistake,
   onDeleteQuiz,
   onFullScreenChange,
   initialMaterialId,
   onClearInitialMaterial,
 }) => {
-  const { role, userProfile, sessionToken } = useAuth();
-  const isTeacher = role === 'teacher' || role === 'admin';
+  const { role, userProfile, currentUser, sessionToken, activeAssignment } = useAuth();
+  const isAdmin = role === 'admin';
+  const isTeacher = role === 'teacher' || isAdmin;
+  const teacherLockedAssignment = role === 'teacher' ? activeAssignment : null;
+  const currentUid = currentUser?.uid || userProfile?.id || '';
   const studentGrade = userProfile?.grade || 'Class 11';
 
   // Navigation state: Level 1 (Subject Folders) -> Level 2 (Chapter Folders) -> Level 3 (Full-screen Chapter Workspace)
@@ -188,7 +209,34 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   const [viewingPdf, setViewingPdf] = useState<StudyMaterial | null>(null);
   const [viewingLegacyMaterial, setViewingLegacyMaterial] = useState<StudyMaterial | null>(null);
   const [runningQuiz, setRunningQuiz] = useState<Quiz | null>(null);
-  const [selectedHubClass, setSelectedHubClass] = useState<LiveClass | null>(null);
+  const [resultQuiz, setResultQuiz] = useState<Quiz | null>(null);
+  const [selectedReplayClass, setSelectedReplayClass] = useState<LiveClass | null>(null);
+  const [watchProgressMap, setWatchProgressMap] = useState<Record<string, WatchProgressRecord>>({});
+
+  // Load persistent per-student Watch Progress across reloads & devices
+  useEffect(() => {
+    if (!currentUid) return;
+    let active = true;
+    void fetchAllWatchProgress(currentUid, {
+      userId: currentUid,
+      userName: userProfile?.displayName || currentUser?.displayName || undefined,
+      userRole: role || 'student',
+      sessionToken,
+    }).then((map) => {
+      if (active) setWatchProgressMap(map);
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentUid, userProfile?.displayName, currentUser?.displayName, role, sessionToken]);
+
+  const handleWatchProgressUpdated = (record: WatchProgressRecord) => {
+    if (!record?.classId) return;
+    setWatchProgressMap((prev) => ({
+      ...prev,
+      [record.classId]: record,
+    }));
+  };
 
   // Sync student grade default once loaded
   useEffect(() => {
@@ -202,7 +250,8 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
     Boolean(selectedChapterFolderId) ||
     Boolean(viewingPdf) ||
     Boolean(viewingLegacyMaterial) ||
-    Boolean(runningQuiz);
+    Boolean(runningQuiz) ||
+    Boolean(selectedReplayClass);
 
   useEffect(() => {
     onFullScreenChange?.(isFullScreenActive);
@@ -211,18 +260,41 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
     };
   }, [isFullScreenActive, onFullScreenChange]);
 
-  // Strict class scoping: students ONLY see subject folders, chapters, and materials assigned to their own class
-  const effectiveClassFilter = isTeacher ? classFilter : studentGrade;
+  // Strict class & subject scoping:
+  // - Admin sees all folders
+  // - Teachers see ONLY their assigned subject AND classLevel (e.g., Class 11 Maths != Class 12 Maths != Class 11 Physics)
+  // - Students see folders assigned to their own class
+  const effectiveClassFilter = teacherLockedAssignment?.classLevel
+    ? teacherLockedAssignment.classLevel
+    : isTeacher
+      ? classFilter
+      : studentGrade;
 
   // Only show explicit Subject Folders created by Teachers or Admins (never auto-generate from AI quizzes/flashcards)
   const mergedSubjectFolders = useMemo<SubjectFolder[]>(() => {
-    const scoped = isTeacher
+    const scoped = isAdmin
       ? subjectFolders
-      : subjectFolders.filter((f) => isClassVisible(f.classLevels, studentGrade, true));
+      : teacherLockedAssignment
+        ? subjectFolders.filter((f) => {
+            const nameNorm = (f.name || '').trim().toLowerCase();
+            const subNorm = (teacherLockedAssignment.subjectName || teacherLockedAssignment.subjectId || '').trim().toLowerCase();
+            const subIdNorm = (teacherLockedAssignment.subjectId || '').trim().toLowerCase();
+            const matchesSubject =
+              nameNorm === subNorm ||
+              nameNorm === subIdNorm ||
+              nameNorm.includes(subNorm) ||
+              (subIdNorm === 'mathematics' && (nameNorm.includes('math')));
+            const matchesClass =
+              !Array.isArray(f.classLevels) ||
+              f.classLevels.length === 0 ||
+              isClassVisible(f.classLevels, teacherLockedAssignment.classLevel, false);
+            return matchesSubject && matchesClass;
+          })
+        : subjectFolders.filter((f) => isClassVisible(f.classLevels, studentGrade, true));
     return [...scoped].sort(
       (a, b) => (a.order ?? 999) - (b.order ?? 999) || a.name.localeCompare(b.name)
     );
-  }, [subjectFolders, isTeacher, studentGrade]);
+  }, [subjectFolders, isAdmin, teacherLockedAssignment, studentGrade]);
 
   const selectedSubjectFolder = useMemo(
     () => mergedSubjectFolders.find((f) => f.id === selectedSubjectFolderId) || null,
@@ -267,6 +339,23 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
       );
     });
   }, [materials, mergedSubjectFolders, effectiveClassFilter, isTeacher, debouncedSearch]);
+
+  // Unassigned saved quizzes/tests (no matching explicit Subject Folder) — never silently hide them!
+  const unassignedQuizzes = useMemo<Quiz[]>(() => {
+    const validSubjectIds = new Set(mergedSubjectFolders.map((f) => f.id));
+    const q = normalizeKey(debouncedSearch);
+    return quizzes.filter((quiz) => {
+      if (quiz.subjectFolderId && validSubjectIds.has(quiz.subjectFolderId)) return false;
+      if (!quiz.subjectFolderId && mergedSubjectFolders.some((f) => matchesSubject(quiz.subject, f))) return false;
+      if (!isClassVisible(quiz.classLevel ? [quiz.classLevel] : [], effectiveClassFilter, !isTeacher)) return false;
+      if (!q) return true;
+      return (
+        normalizeKey(quiz.title).includes(q) ||
+        normalizeKey(quiz.subject).includes(q) ||
+        normalizeKey(quiz.chapter).includes(q)
+      );
+    });
+  }, [quizzes, mergedSubjectFolders, effectiveClassFilter, isTeacher, debouncedSearch]);
 
   // Materials inside the selected Subject Folder that don't match an explicit Chapter Folder
   const unassignedChapterMaterials = useMemo<StudyMaterial[]>(() => {
@@ -874,8 +963,36 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
     return (
       <TestRunnerPage
         quiz={runningQuiz}
+        initialAnswers={quizDrafts[runningQuiz.id]?.answers}
+        initialIndex={quizDrafts[runningQuiz.id]?.currentIndex}
+        onDraftChange={
+          onSaveQuizDraft
+            ? (answers, idx) => onSaveQuizDraft(runningQuiz.id, answers, idx)
+            : undefined
+        }
         onClose={() => setRunningQuiz(null)}
         onComplete={handleTestComplete}
+      />
+    );
+  }
+
+  if (selectedReplayClass) {
+    const matchedQuiz = matchAssignedQuiz(selectedReplayClass, quizzes);
+    return (
+      <ReplayClassPage
+        liveClass={selectedReplayClass}
+        relatedMaterials={matchLectureMaterials(selectedReplayClass, materials)}
+        assignedQuiz={matchedQuiz}
+        quizAttempts={matchedQuiz ? quizAttempts.filter((a) => a.quizId === matchedQuiz.id) : []}
+        quizDraft={matchedQuiz ? quizDrafts[matchedQuiz.id] || null : null}
+        onStartQuiz={(quiz) => setRunningQuiz(quiz)}
+        onViewQuizResult={(quiz) => setResultQuiz(quiz)}
+        onOpenMaterial={(mat) => {
+          if (mat.fileUrl) setViewingPdf(mat);
+          else setViewingLegacyMaterial(mat);
+        }}
+        onWatchProgressUpdated={handleWatchProgressUpdated}
+        onClose={() => setSelectedReplayClass(null)}
       />
     );
   }
@@ -1276,7 +1393,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
 
           {/* LECTURES TAB */}
           {activeChapterTab === 'lectures' && (
-            <div className="space-y-3">
+            <div className="space-y-5">
               {chapterData.lectureClasses.length === 0 && chapterData.lectureEntries.length === 0 ? (
                 <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center">
                   <Video className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
@@ -1287,39 +1404,56 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                 </div>
               ) : (
                 <>
-                  {chapterData.lectureClasses.map((lc) => (
-                    <div
-                      key={lc.id}
-                      className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:border-blue-300 dark:hover:border-blue-700/70 transition-colors"
-                    >
-                      <div className="flex items-start gap-3.5 min-w-0">
-                        <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
-                          <Video className="w-5 h-5" />
-                        </div>
-                        <div className="min-w-0">
-                          <h3 className="text-sm sm:text-[15px] font-bold text-slate-900 dark:text-white truncate">
-                            {lc.title}
-                          </h3>
-                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
-                            <span>{lc.teacherName}</span>
-                            <span>·</span>
-                            <span className="tabular-nums">{lc.scheduledDate}</span>
-                            <span>·</span>
-                            <span>{lc.recordingUrl ? 'Recording ready' : lc.status}</span>
-                          </p>
-                        </div>
+                  {groupLecturesByDate(chapterData.lectureClasses).map((group) => (
+                    <section key={group.dateKey} className="space-y-3">
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          {group.label}
+                        </h3>
+                        <span className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                        <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
+                          {group.items.length} {group.items.length === 1 ? 'lecture' : 'lectures'}
+                        </span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedHubClass(lc)}
-                        className="h-9 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        <Play className="w-3.5 h-3.5" />
-                        <span>Open Lecture</span>
-                      </button>
-                    </div>
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                        {group.items.map((lc) => {
+                          const matchedMats = matchLectureMaterials(lc, materials);
+                          const matchedQuiz = matchAssignedQuiz(lc, quizzes);
+                          const matchedAttempts = matchedQuiz
+                            ? quizAttempts.filter((a) => a.quizId === matchedQuiz.id)
+                            : [];
+                          const matchedDraft = matchedQuiz ? quizDrafts[matchedQuiz.id] || null : null;
+                          return (
+                            <LectureCard
+                              key={lc.id}
+                              liveClass={lc}
+                              watchProgress={watchProgressMap[lc.id] || null}
+                              materials={matchedMats}
+                              assignedQuiz={matchedQuiz}
+                              quizAttempts={matchedAttempts}
+                              quizDraft={matchedDraft}
+                              onWatch={(target) => setSelectedReplayClass(target)}
+                              onOpenMaterial={(mat) => {
+                                if (mat.fileUrl) setViewingPdf(mat);
+                                else setViewingLegacyMaterial(mat);
+                              }}
+                              onStartQuiz={(quiz) => setRunningQuiz(quiz)}
+                              onViewQuizResult={(quiz) => setResultQuiz(quiz)}
+                              isTeacher={isTeacher}
+                            />
+                          );
+                        })}
+                      </div>
+                    </section>
                   ))}
-                  {chapterData.lectureEntries.map(renderMaterialCard)}
+                  {chapterData.lectureEntries.length > 0 && (
+                    <div className="space-y-3">
+                      <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        Uploaded Lecture Resources
+                      </h3>
+                      {chapterData.lectureEntries.map(renderMaterialCard)}
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -1419,11 +1553,12 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
         {/* Modals inside Level 3 */}
         {renderResourceUploadModal()}
         {renderConfirmDeleteModal()}
-        {selectedHubClass && (
-          <PostClassHubModal
-            isOpen={Boolean(selectedHubClass)}
-            liveClass={selectedHubClass}
-            onClose={() => setSelectedHubClass(null)}
+        {resultQuiz && (
+          <QuizResultModal
+            quiz={resultQuiz}
+            attempts={quizAttempts.filter((a) => a.quizId === resultQuiz.id)}
+            onClose={() => setResultQuiz(null)}
+            onReattempt={() => setRunningQuiz(resultQuiz)}
           />
         )}
         {customTestCategory && onSaveQuiz && (
@@ -2304,6 +2439,37 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
           </h2>
           <div className="space-y-3">
             {unassignedMaterials.map(renderMaterialCard)}
+          </div>
+        </section>
+      )}
+
+      {unassignedQuizzes.length > 0 && (
+        <section className="space-y-3 pt-2">
+          <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Other Saved Quizzes & Tests
+          </h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {unassignedQuizzes.map((quiz) => (
+              <div
+                key={quiz.id}
+                className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white truncate">{quiz.title}</h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                    {quiz.subject} · {quiz.chapter} · {quiz.questions.length} Qs
+                    {quiz.classLevel ? ` · ${quiz.classLevel}` : ''}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRunningQuiz(quiz)}
+                  className="shrink-0 px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+                >
+                  Start
+                </button>
+              </div>
+            ))}
           </div>
         </section>
       )}

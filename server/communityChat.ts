@@ -49,6 +49,7 @@ interface CommunityMessageRecord {
   replyToId?: string | null;
   replyToName?: string | null;
   replyToText?: string | null;
+  classLevel?: string;
   createdAt: string;
 }
 
@@ -82,6 +83,7 @@ interface CommunityPostRecord {
   views?: number;
   comments?: CommunityCommentRecord[];
   reportedBy?: string[];
+  classLevel?: string;
   createdAt: string;
 }
 
@@ -95,6 +97,7 @@ interface CommunityTimetableRecord {
   endTime: string;
   subject: string;
   topic: string;
+  classLevel?: string;
   createdAt: string;
 }
 
@@ -116,6 +119,9 @@ interface CommunityStore {
   posts: Record<string, CommunityPostRecord[]>;
   timetable: Record<string, CommunityTimetableRecord[]>;
   violations: Record<string, CommunityViolationRecord[]>;
+  deletedGroupIds?: string[];
+  deletedPostIds?: string[];
+  deletedTimetableIds?: string[];
 }
 
 const DEFAULT_ABUSIVE_PATTERNS: Array<{ label: string; regex: RegExp }> = [
@@ -176,12 +182,35 @@ function detectViolation(text: string, customKeywords: string[]): string | null 
   return null;
 }
 
+function normalizeCommunityClass(raw: unknown): string {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'all' || s === 'all classes' || s === 'all class') return 'all';
+  const m = s.match(/(?:class|grade|std)?\s*(\d{1,2})(?:st|nd|rd|th)?/i);
+  if (m && m[1]) return `class ${m[1]}`;
+  const romanMatch = s.match(/\b(?:class|grade|std)?\s*(xii|xi|ix|x|viii|vii|vi)\b/i);
+  if (romanMatch && romanMatch[1]) {
+    const map: Record<string, string> = { vi: '6', vii: '7', viii: '8', ix: '9', x: '10', xi: '11', xii: '12' };
+    return `class ${map[romanMatch[1].toLowerCase()]}`;
+  }
+  return s.replace(/\s+/g, ' ');
+}
+
+function formatCommunityClassLabel(raw: unknown): string {
+  const norm = normalizeCommunityClass(raw);
+  if (!norm || norm === 'all') return 'All Classes';
+  const m = norm.match(/^class (\d{1,2})$/);
+  if (m) return `Class ${m[1]}`;
+  return cleanText(String(raw || ''), 40) || 'All Classes';
+}
+
 export function registerCommunityChatRoutes(deps: {
   app: Express;
   dataDir: string;
   resolveRequesterRole: (req: Request) => ResolvedActor;
+  resolveRequesterClassLevel?: (req: Request) => string;
 }) {
-  const { app, dataDir, resolveRequesterRole } = deps;
+  const { app, dataDir, resolveRequesterRole, resolveRequesterClassLevel } = deps;
   const storeFile = path.join(dataDir, 'community_store.json');
 
   const createInitialStore = (): CommunityStore => {
@@ -242,26 +271,50 @@ export function registerCommunityChatRoutes(deps: {
       },
       timetable: { [defaultId]: [] },
       violations: { [defaultId]: [] },
+      deletedGroupIds: [],
+      deletedPostIds: [],
+      deletedTimetableIds: [],
     };
   };
 
   let store: CommunityStore = createInitialStore();
+  const bakFile = `${storeFile}.bak`;
+
+  const applyParsedStore = (parsed: Partial<CommunityStore>) => {
+    store = {
+      groups: Array.isArray(parsed.groups) ? parsed.groups : [],
+      messages: parsed.messages && typeof parsed.messages === 'object' ? parsed.messages : {},
+      posts: parsed.posts && typeof parsed.posts === 'object' ? parsed.posts : {},
+      timetable: parsed.timetable && typeof parsed.timetable === 'object' ? parsed.timetable : {},
+      violations: parsed.violations && typeof parsed.violations === 'object' ? parsed.violations : {},
+      deletedGroupIds: Array.isArray(parsed.deletedGroupIds) ? parsed.deletedGroupIds : [],
+      deletedPostIds: Array.isArray(parsed.deletedPostIds) ? parsed.deletedPostIds : [],
+      deletedTimetableIds: Array.isArray(parsed.deletedTimetableIds) ? parsed.deletedTimetableIds : [],
+    };
+  };
 
   const loadStore = () => {
     try {
       if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
       if (fs.existsSync(storeFile)) {
-        const raw = fs.readFileSync(storeFile, 'utf8');
-        const parsed = JSON.parse(raw) as Partial<CommunityStore>;
-        if (parsed && Array.isArray(parsed.groups)) {
-          store = {
-            groups: parsed.groups,
-            messages: parsed.messages && typeof parsed.messages === 'object' ? parsed.messages : {},
-            posts: parsed.posts && typeof parsed.posts === 'object' ? parsed.posts : {},
-            timetable: parsed.timetable && typeof parsed.timetable === 'object' ? parsed.timetable : {},
-            violations: parsed.violations && typeof parsed.violations === 'object' ? parsed.violations : {},
-          };
-          return;
+        try {
+          const raw = fs.readFileSync(storeFile, 'utf8');
+          const parsed = JSON.parse(raw) as Partial<CommunityStore>;
+          if (parsed && Array.isArray(parsed.groups)) {
+            applyParsedStore(parsed);
+            return;
+          }
+        } catch (parseErr) {
+          console.warn('Community store corrupt, trying backup:', parseErr);
+          if (fs.existsSync(bakFile)) {
+            const bakRaw = fs.readFileSync(bakFile, 'utf8');
+            const bakParsed = JSON.parse(bakRaw) as Partial<CommunityStore>;
+            if (bakParsed && Array.isArray(bakParsed.groups)) {
+              applyParsedStore(bakParsed);
+              saveStore();
+              return;
+            }
+          }
         }
       }
       saveStore();
@@ -273,11 +326,26 @@ export function registerCommunityChatRoutes(deps: {
   const saveStore = () => {
     try {
       if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+      const serialized = JSON.stringify(store, null, 2);
       const tmpFile = `${storeFile}.tmp`;
-      fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf8');
+      fs.writeFileSync(tmpFile, serialized, 'utf8');
+      if (fs.existsSync(storeFile)) {
+        try {
+          fs.copyFileSync(storeFile, bakFile);
+        } catch {}
+      }
       fs.renameSync(tmpFile, storeFile);
     } catch (err) {
       console.warn('Community store save warning:', err);
+    }
+  };
+
+  const addTombstone = (bucket: 'deletedGroupIds' | 'deletedPostIds' | 'deletedTimetableIds', id: string) => {
+    if (!id) return;
+    if (!Array.isArray(store[bucket])) store[bucket] = [];
+    if (!store[bucket]!.includes(id)) {
+      store[bucket]!.push(id);
+      if (store[bucket]!.length > 1000) store[bucket] = store[bucket]!.slice(-1000);
     }
   };
 
@@ -285,6 +353,40 @@ export function registerCommunityChatRoutes(deps: {
 
   const isPrivileged = (actor: ResolvedActor) => actor.role === 'admin' || actor.role === 'teacher';
   const getGroup = (groupId: string) => store.groups.find((g) => g.id === groupId) || null;
+
+  const getActorClass = (req: Request, actor: ResolvedActor): string => {
+    if (actor.role === 'admin') return 'all';
+    const fromSession = resolveRequesterClassLevel ? resolveRequesterClassLevel(req) : '';
+    if (fromSession) return normalizeCommunityClass(fromSession);
+    const fromParam = cleanText(req.query?.classLevel ?? req.body?.classLevel, 40);
+    return normalizeCommunityClass(fromParam);
+  };
+
+  const canAccessGroup = (group: CommunityGroupRecord, actor: ResolvedActor, actorClass: string): boolean => {
+    if (actor.role === 'admin') return true;
+    const gClass = normalizeCommunityClass(group.classLevel);
+    if (!gClass || gClass === 'all') return true;
+    if (!actorClass) return false;
+    return gClass === actorClass;
+  };
+
+  const isItemVisibleToClass = (
+    itemClass: string | undefined,
+    itemUserId: string,
+    groupClass: string,
+    actor: ResolvedActor,
+    actorClass: string
+  ): boolean => {
+    if (actor.role === 'admin') return true;
+    if (itemUserId === 'system') return true;
+    const iClass = normalizeCommunityClass(itemClass);
+    const gClass = normalizeCommunityClass(groupClass);
+    if (iClass === 'all') return true;
+    if (iClass) return Boolean(actorClass && iClass === actorClass);
+    // Legacy items without classLevel inherit group class; inside All Classes groups hide from other classes
+    if (gClass && gClass !== 'all') return Boolean(actorClass && gClass === actorClass);
+    return false;
+  };
 
   const formatGroupForUser = (g: CommunityGroupRecord, userId: string) => {
     const blocked = g.blockedMembers.find((b) => b.userId === userId);
@@ -366,27 +468,179 @@ export function registerCommunityChatRoutes(deps: {
     saveStore();
   };
 
-  // List groups
+  // List groups (strictly scoped by classLevel; class-specific groups sorted FIRST)
   app.get('/api/community/groups', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const reqUid = safeUserId(req.query.userId, actor.uid);
+    const deletedGroupIds = Array.isArray(store.deletedGroupIds) ? store.deletedGroupIds : [];
     const groups = store.groups
+      .filter((g) => !deletedGroupIds.includes(g.id) && canAccessGroup(g, actor, actorClass))
       .slice()
-      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+      .sort((a, b) => {
+        if (actor.role !== 'admin' && actorClass && actorClass !== 'all') {
+          const aExact = normalizeCommunityClass(a.classLevel) === actorClass ? 1 : 0;
+          const bExact = normalizeCommunityClass(b.classLevel) === actorClass ? 1 : 0;
+          if (aExact !== bExact) return bExact - aExact;
+        }
+        return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+      })
       .map((g) => {
         const dto = formatGroupForUser(g, reqUid);
+        const visiblePostCount = (store.posts[g.id] || []).filter((p) =>
+          isItemVisibleToClass(p.classLevel, p.userId, g.classLevel, actor, actorClass)
+        ).length;
+        const visibleMsgCount = (store.messages[g.id] || []).filter((m) =>
+          isItemVisibleToClass(m.classLevel, m.userId, g.classLevel, actor, actorClass)
+        ).length;
+        const visibleTtCount = (store.timetable[g.id] || []).filter((t) =>
+          isItemVisibleToClass(t.classLevel, t.userId, g.classLevel, actor, actorClass)
+        ).length;
         if (!isPrivileged(actor)) {
           return {
             ...dto,
+            postCount: visiblePostCount,
+            messageCount: visibleMsgCount,
+            timetableCount: visibleTtCount,
             blockedMembers: dto.blockedMembers.filter((b) => b.userId === reqUid),
           };
         }
-        return dto;
+        return {
+          ...dto,
+          postCount: visiblePostCount,
+          messageCount: visibleMsgCount,
+          timetableCount: visibleTtCount,
+        };
       });
-    return res.json({ groups });
+    return res.json({ groups, deletedGroupIds });
   });
 
-  // Create group (Admin / Teacher only)
+  // Hydrate server store from durable Firestore backup (Admin / Teacher only; respects tombstones)
+  app.post('/api/community/sync', (req: Request, res: Response) => {
+    const actor = resolveRequesterRole(req);
+    if (!isPrivileged(actor)) {
+      return res.status(403).json({ error: 'Only admins and teachers can sync community backups.' });
+    }
+    const actorClass = getActorClass(req, actor);
+    const deletedGroups = new Set(store.deletedGroupIds || []);
+    const deletedPosts = new Set(store.deletedPostIds || []);
+    const deletedTt = new Set(store.deletedTimetableIds || []);
+    let changed = false;
+
+    const incomingGroups = Array.isArray(req.body?.groups) ? (req.body.groups as Partial<CommunityGroupRecord>[]) : [];
+    for (const g of incomingGroups.slice(0, 100)) {
+      const id = typeof g?.id === 'string' && SAFE_ID_RE.test(g.id) ? g.id : '';
+      const name = cleanText(g?.name, 80);
+      if (!id || !name || deletedGroups.has(id)) continue;
+      const gClass = formatCommunityClassLabel(g?.classLevel || 'All Classes');
+      if (actor.role === 'teacher' && actorClass && actorClass !== 'all' && normalizeCommunityClass(gClass) !== actorClass) {
+        continue;
+      }
+      const existing = getGroup(id);
+      if (!existing) {
+        const now = new Date().toISOString();
+        store.groups.push({
+          id,
+          name,
+          description: cleanText(g?.description, 320),
+          classLevel: gClass,
+          termsAndConditions: cleanText(g?.termsAndConditions, 2500) || DEFAULT_TERMS,
+          chatEnabled: g?.chatEnabled !== false,
+          repliesEnabled: g?.repliesEnabled !== false,
+          bannedKeywords: Array.isArray(g?.bannedKeywords)
+            ? g.bannedKeywords.map((k) => cleanText(k, 40).toLowerCase()).filter(Boolean).slice(0, 50)
+            : [],
+          createdBy: cleanText(g?.createdBy, 128) || actor.uid,
+          createdByName: cleanText(g?.createdByName, 80) || actor.name || 'Admin',
+          createdAt: cleanText(g?.createdAt, 64) || now,
+          updatedAt: cleanText(g?.updatedAt, 64) || now,
+          blockedMembers: Array.isArray(g?.blockedMembers) ? g.blockedMembers.slice(0, 300) : [],
+          acceptedTermsBy: Array.isArray(g?.acceptedTermsBy) ? g.acceptedTermsBy.slice(0, 2000) : [],
+        });
+        if (!Array.isArray(store.posts[id])) store.posts[id] = [];
+        if (!Array.isArray(store.messages[id])) store.messages[id] = [];
+        if (!Array.isArray(store.timetable[id])) store.timetable[id] = [];
+        if (!Array.isArray(store.violations[id])) store.violations[id] = [];
+        changed = true;
+      }
+    }
+
+    const incomingPosts = Array.isArray(req.body?.posts) ? (req.body.posts as Partial<CommunityPostRecord>[]) : [];
+    for (const p of incomingPosts.slice(0, 200)) {
+      const id = typeof p?.id === 'string' && SAFE_ID_RE.test(p.id) ? p.id : '';
+      const groupId = typeof p?.groupId === 'string' && SAFE_ID_RE.test(p.groupId) ? p.groupId : '';
+      if (!id || !groupId || deletedPosts.has(id) || deletedGroups.has(groupId)) continue;
+      const grp = getGroup(groupId);
+      if (!grp || !canAccessGroup(grp, actor, actorClass)) continue;
+      if (!Array.isArray(store.posts[groupId])) store.posts[groupId] = [];
+      if (!store.posts[groupId].some((x) => x.id === id)) {
+        store.posts[groupId].push({
+          id,
+          groupId,
+          userId: cleanText(p.userId, 128) || 'student',
+          userName: cleanText(p.userName, 80) || 'Member',
+          userRole: p.userRole === 'admin' || p.userRole === 'teacher' ? p.userRole : 'student',
+          userPhoto: safeImageUrl(p.userPhoto),
+          subject: cleanText(p.subject, 60) || 'Discussion',
+          studyingNow: cleanText(p.studyingNow, 180),
+          details: cleanText(p.details, 2000),
+          fontStyle: ALLOWED_FONT_STYLES.has(p.fontStyle as CommunityFontStyle) ? (p.fontStyle as CommunityFontStyle) : 'normal',
+          photos: Array.isArray(p.photos) ? p.photos.map(safeImageUrl).filter((u): u is string => Boolean(u)).slice(0, 5) : [],
+          reactions: p.reactions && typeof p.reactions === 'object' ? p.reactions : {},
+          views: typeof p.views === 'number' ? p.views : 1,
+          comments: Array.isArray(p.comments) ? p.comments.slice(0, 200) : [],
+          reportedBy: Array.isArray(p.reportedBy) ? p.reportedBy.slice(0, 100) : [],
+          classLevel: formatCommunityClassLabel(p.classLevel || grp.classLevel),
+          createdAt: cleanText(p.createdAt, 64) || new Date().toISOString(),
+        });
+        store.posts[groupId].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        changed = true;
+      }
+    }
+
+    const incomingTt = Array.isArray(req.body?.timetable) ? (req.body.timetable as Partial<CommunityTimetableRecord>[]) : [];
+    for (const t of incomingTt.slice(0, 200)) {
+      const id = typeof t?.id === 'string' && SAFE_ID_RE.test(t.id) ? t.id : '';
+      const groupId = typeof t?.groupId === 'string' && SAFE_ID_RE.test(t.groupId) ? t.groupId : '';
+      if (!id || !groupId || deletedTt.has(id) || deletedGroups.has(groupId)) continue;
+      const grp = getGroup(groupId);
+      if (!grp || !canAccessGroup(grp, actor, actorClass)) continue;
+      if (!Array.isArray(store.timetable[groupId])) store.timetable[groupId] = [];
+      if (!store.timetable[groupId].some((x) => x.id === id)) {
+        const day = cleanText(t.day, 16);
+        const startTime = cleanText(t.startTime, 10);
+        const endTime = cleanText(t.endTime, 10);
+        const subject = cleanText(t.subject, 60);
+        if (!DAYS_ALLOWED.has(day) || !TIME_RE.test(startTime) || !TIME_RE.test(endTime) || !subject) continue;
+        store.timetable[groupId].push({
+          id,
+          groupId,
+          userId: cleanText(t.userId, 128) || 'student',
+          userName: cleanText(t.userName, 80) || 'Member',
+          day,
+          startTime,
+          endTime,
+          subject,
+          topic: cleanText(t.topic, 140),
+          classLevel: formatCommunityClassLabel(t.classLevel || grp.classLevel),
+          createdAt: cleanText(t.createdAt, 64) || new Date().toISOString(),
+        });
+        changed = true;
+      }
+    }
+
+    if (changed) saveStore();
+    return res.json({
+      ok: true,
+      synced: changed,
+      deletedGroupIds: store.deletedGroupIds || [],
+      deletedPostIds: store.deletedPostIds || [],
+      deletedTimetableIds: store.deletedTimetableIds || [],
+    });
+  });
+
+  // Create group (Admin / Teacher only; teachers locked to their assigned class)
   app.post('/api/community/groups', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
     if (!isPrivileged(actor)) {
@@ -397,7 +651,11 @@ export function registerCommunityChatRoutes(deps: {
       return res.status(400).json({ error: 'Group name must be at least 2 characters.' });
     }
     const description = cleanText(req.body?.description, 320);
-    const classLevel = cleanText(req.body?.classLevel, 40) || 'All Classes';
+    const teacherClass = actor.role === 'teacher' ? getActorClass(req, actor) : '';
+    const classLevel =
+      actor.role === 'teacher' && teacherClass && teacherClass !== 'all'
+        ? formatCommunityClassLabel(teacherClass)
+        : formatCommunityClassLabel(req.body?.classLevel || 'All Classes');
     const termsAndConditions = cleanText(req.body?.termsAndConditions, 2500) || DEFAULT_TERMS;
     const chatEnabled = req.body?.chatEnabled !== false;
     const repliesEnabled = req.body?.repliesEnabled !== false;
@@ -438,6 +696,7 @@ export function registerCommunityChatRoutes(deps: {
         userId: actor.uid,
         userName: group.createdByName,
         userRole: actor.role,
+        classLevel,
         text: `Group "${name}" created. Please review and accept the Terms & Conditions before participating.`,
         createdAt: now,
       },
@@ -449,7 +708,7 @@ export function registerCommunityChatRoutes(deps: {
     return res.status(201).json({ group: formatGroupForUser(group, actor.uid) });
   });
 
-  // Update group controls (Admin / Teacher only)
+  // Update group controls (Admin / Teacher only; only admin can change target class)
   app.patch('/api/community/groups/:id', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
     if (!isPrivileged(actor)) {
@@ -457,6 +716,10 @@ export function registerCommunityChatRoutes(deps: {
     }
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    const actorClass = getActorClass(req, actor);
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
 
     if (typeof req.body?.name === 'string') {
       const n = cleanText(req.body.name, 80);
@@ -465,8 +728,8 @@ export function registerCommunityChatRoutes(deps: {
     if (typeof req.body?.description === 'string') {
       group.description = cleanText(req.body.description, 320);
     }
-    if (typeof req.body?.classLevel === 'string') {
-      group.classLevel = cleanText(req.body.classLevel, 40) || 'All Classes';
+    if (typeof req.body?.classLevel === 'string' && actor.role === 'admin') {
+      group.classLevel = formatCommunityClassLabel(req.body.classLevel);
     }
     if (typeof req.body?.termsAndConditions === 'string') {
       const t = cleanText(req.body.termsAndConditions, 2500);
@@ -494,7 +757,7 @@ export function registerCommunityChatRoutes(deps: {
     return res.json({ group: formatGroupForUser(group, actor.uid) });
   });
 
-  // Delete group (Admin only)
+  // Delete group (Admin only; records tombstone so deleted groups stay deleted forever)
   app.delete('/api/community/groups/:id', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
     if (actor.role !== 'admin') {
@@ -502,51 +765,73 @@ export function registerCommunityChatRoutes(deps: {
     }
     const id = String(req.params.id || '');
     const idx = store.groups.findIndex((g) => g.id === id);
-    if (idx === -1) return res.status(404).json({ error: 'Group not found.' });
-    store.groups.splice(idx, 1);
+    if (idx !== -1) {
+      store.groups.splice(idx, 1);
+    }
     delete store.messages[id];
     delete store.posts[id];
     delete store.timetable[id];
     delete store.violations[id];
+    addTombstone('deletedGroupIds', id);
     saveStore();
-    return res.json({ ok: true });
+    return res.json({ ok: true, deletedId: id });
   });
 
-  // Fetch full group workspace data
+  // Fetch full group workspace data (strictly filtered by class)
   app.get('/api/community/groups/:id/data', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const id = String(req.params.id || '');
     const group = getGroup(id);
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const reqUid = safeUserId(req.query.userId, actor.uid);
     const privileged = isPrivileged(actor);
     const dto = formatGroupForUser(group, reqUid);
     if (!privileged) {
       dto.blockedMembers = dto.blockedMembers.filter((b) => b.userId === reqUid);
     }
-    const normalizedPosts = (store.posts[id] || []).slice(0, 150).map((p) => ({
-      ...p,
-      photos: Array.isArray(p.photos) ? p.photos : [],
-      reactions: p.reactions && typeof p.reactions === 'object' ? p.reactions : {},
-      views: typeof p.views === 'number' ? p.views : 1,
-      comments: Array.isArray(p.comments) ? p.comments : [],
-      reportedBy: Array.isArray(p.reportedBy) ? p.reportedBy : [],
-      fontStyle: p.fontStyle || 'normal',
-    }));
+    const normalizedPosts = (store.posts[id] || [])
+      .filter((p) => isItemVisibleToClass(p.classLevel, p.userId, group.classLevel, actor, actorClass))
+      .slice(0, 150)
+      .map((p) => ({
+        ...p,
+        photos: Array.isArray(p.photos) ? p.photos : [],
+        reactions: p.reactions && typeof p.reactions === 'object' ? p.reactions : {},
+        views: typeof p.views === 'number' ? p.views : 1,
+        comments: Array.isArray(p.comments) ? p.comments : [],
+        reportedBy: Array.isArray(p.reportedBy) ? p.reportedBy : [],
+        fontStyle: p.fontStyle || 'normal',
+      }));
+    const visibleMessages = (store.messages[id] || [])
+      .filter((m) => isItemVisibleToClass(m.classLevel, m.userId, group.classLevel, actor, actorClass))
+      .slice(-300);
+    const visibleTimetable = (store.timetable[id] || [])
+      .filter((t) => isItemVisibleToClass(t.classLevel, t.userId, group.classLevel, actor, actorClass))
+      .slice(0, 200);
     return res.json({
       group: dto,
-      messages: (store.messages[id] || []).slice(-300),
+      messages: visibleMessages,
       posts: normalizedPosts,
-      timetable: (store.timetable[id] || []).slice(0, 200),
+      timetable: visibleTimetable,
       violations: privileged ? (store.violations[id] || []).slice(0, 200) : [],
+      deletedPostIds: store.deletedPostIds || [],
+      deletedTimetableIds: store.deletedTimetableIds || [],
     });
   });
 
   // Accept group Terms & Conditions
   app.post('/api/community/groups/:id/accept-terms', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const userId = actor.role === 'student' ? safeUserId(req.body?.userId, actor.uid) : actor.uid;
     if (!userId || userId === 'anonymous') {
       return res.status(400).json({ error: 'Valid user account is required to accept group terms.' });
@@ -561,8 +846,12 @@ export function registerCommunityChatRoutes(deps: {
   // Send a chat message
   app.post('/api/community/groups/:id/messages', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
 
     const privileged = isPrivileged(actor);
     const userId = privileged ? actor.uid : safeUserId(req.body?.userId, actor.uid);
@@ -616,6 +905,12 @@ export function registerCommunityChatRoutes(deps: {
       }
     }
 
+    const msgClass =
+      normalizeCommunityClass(group.classLevel) !== 'all'
+        ? formatCommunityClassLabel(group.classLevel)
+        : actor.role === 'admin'
+          ? formatCommunityClassLabel(req.body?.classLevel || 'All Classes')
+          : formatCommunityClassLabel(actorClass || 'All Classes');
     const msg: CommunityMessageRecord = {
       id: `cmsg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       groupId: group.id,
@@ -627,6 +922,7 @@ export function registerCommunityChatRoutes(deps: {
       replyToId,
       replyToName,
       replyToText,
+      classLevel: msgClass,
       createdAt: new Date().toISOString(),
     };
     if (!Array.isArray(store.messages[group.id])) store.messages[group.id] = [];
@@ -655,11 +951,15 @@ export function registerCommunityChatRoutes(deps: {
     return res.json({ ok: true });
   });
 
-  // Create Community Post (up to 5 photos + font style + auto moderation!)
+  // Create Community Post (up to 5 photos + font style + auto moderation + class scoping!)
   app.post('/api/community/groups/:id/posts', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const privileged = isPrivileged(actor);
     const userId = privileged ? actor.uid : safeUserId(req.body?.userId, actor.uid);
     const userName = cleanText(privileged ? actor.name || req.body?.userName : req.body?.userName, 60) || actor.name || 'Student';
@@ -701,6 +1001,12 @@ export function registerCommunityChatRoutes(deps: {
       }
     }
 
+    const postClass =
+      normalizeCommunityClass(group.classLevel) !== 'all'
+        ? formatCommunityClassLabel(group.classLevel)
+        : actor.role === 'admin'
+          ? formatCommunityClassLabel(req.body?.classLevel || 'All Classes')
+          : formatCommunityClassLabel(actorClass || 'All Classes');
     const post: CommunityPostRecord = {
       id: `cpost_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       groupId: group.id,
@@ -717,6 +1023,7 @@ export function registerCommunityChatRoutes(deps: {
       views: 1,
       comments: [],
       reportedBy: [],
+      classLevel: postClass,
       createdAt: new Date().toISOString(),
     };
     if (!Array.isArray(store.posts[group.id])) store.posts[group.id] = [];
@@ -730,10 +1037,17 @@ export function registerCommunityChatRoutes(deps: {
   // React to a post (toggle emoji)
   app.post('/api/community/groups/:id/posts/:postId/react', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const post = (store.posts[group.id] || []).find((p) => p.id === String(req.params.postId || ''));
     if (!post) return res.status(404).json({ error: 'Post not found.' });
+    if (!isItemVisibleToClass(post.classLevel, post.userId, group.classLevel, actor, actorClass)) {
+      return res.status(403).json({ error: 'This post belongs to another class.' });
+    }
     const emoji = String(req.body?.emoji || '').trim();
     if (!ALLOWED_REACTIONS.has(emoji)) return res.status(400).json({ error: 'Unsupported reaction.' });
     const userId = isPrivileged(actor) ? actor.uid : safeUserId(req.body?.userId, actor.uid);
@@ -752,10 +1066,18 @@ export function registerCommunityChatRoutes(deps: {
 
   // Increment post view count
   app.post('/api/community/groups/:id/posts/:postId/view', (req: Request, res: Response) => {
+    const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const post = (store.posts[group.id] || []).find((p) => p.id === String(req.params.postId || ''));
     if (!post) return res.status(404).json({ error: 'Post not found.' });
+    if (!isItemVisibleToClass(post.classLevel, post.userId, group.classLevel, actor, actorClass)) {
+      return res.status(403).json({ error: 'This post belongs to another class.' });
+    }
     post.views = (typeof post.views === 'number' ? post.views : 0) + 1;
     saveStore();
     return res.json({ views: post.views });
@@ -764,10 +1086,17 @@ export function registerCommunityChatRoutes(deps: {
   // Report a post
   app.post('/api/community/groups/:id/posts/:postId/report', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const post = (store.posts[group.id] || []).find((p) => p.id === String(req.params.postId || ''));
     if (!post) return res.status(404).json({ error: 'Post not found.' });
+    if (!isItemVisibleToClass(post.classLevel, post.userId, group.classLevel, actor, actorClass)) {
+      return res.status(403).json({ error: 'This post belongs to another class.' });
+    }
     const userId = isPrivileged(actor) ? actor.uid : safeUserId(req.body?.userId, actor.uid);
     const reporterName = cleanText(req.body?.userName || actor.name, 60) || 'Member';
     if (!Array.isArray(post.reportedBy)) post.reportedBy = [];
@@ -781,10 +1110,17 @@ export function registerCommunityChatRoutes(deps: {
   // Add comment to a post
   app.post('/api/community/groups/:id/posts/:postId/comments', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const post = (store.posts[group.id] || []).find((p) => p.id === String(req.params.postId || ''));
     if (!post) return res.status(404).json({ error: 'Post not found.' });
+    if (!isItemVisibleToClass(post.classLevel, post.userId, group.classLevel, actor, actorClass)) {
+      return res.status(403).json({ error: 'This post belongs to another class.' });
+    }
 
     const privileged = isPrivileged(actor);
     const userId = privileged ? actor.uid : safeUserId(req.body?.userId, actor.uid);
@@ -837,10 +1173,17 @@ export function registerCommunityChatRoutes(deps: {
   // Like/unlike comment
   app.post('/api/community/groups/:id/posts/:postId/comments/:commentId/like', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const post = (store.posts[group.id] || []).find((p) => p.id === String(req.params.postId || ''));
     if (!post) return res.status(404).json({ error: 'Post not found.' });
+    if (!isItemVisibleToClass(post.classLevel, post.userId, group.classLevel, actor, actorClass)) {
+      return res.status(403).json({ error: 'This post belongs to another class.' });
+    }
     const comment = (post.comments || []).find((c) => c.id === String(req.params.commentId || ''));
     if (!comment) return res.status(404).json({ error: 'Comment not found.' });
     const userId = isPrivileged(actor) ? actor.uid : safeUserId(req.body?.userId, actor.uid);
@@ -855,10 +1198,17 @@ export function registerCommunityChatRoutes(deps: {
   // Report comment
   app.post('/api/community/groups/:id/posts/:postId/comments/:commentId/report', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const post = (store.posts[group.id] || []).find((p) => p.id === String(req.params.postId || ''));
     if (!post) return res.status(404).json({ error: 'Post not found.' });
+    if (!isItemVisibleToClass(post.classLevel, post.userId, group.classLevel, actor, actorClass)) {
+      return res.status(403).json({ error: 'This post belongs to another class.' });
+    }
     const comment = (post.comments || []).find((c) => c.id === String(req.params.commentId || ''));
     if (!comment) return res.status(404).json({ error: 'Comment not found.' });
     const userId = isPrivileged(actor) ? actor.uid : safeUserId(req.body?.userId, actor.uid);
@@ -874,10 +1224,17 @@ export function registerCommunityChatRoutes(deps: {
   // Delete comment
   app.delete('/api/community/groups/:id/posts/:postId/comments/:commentId', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const post = (store.posts[group.id] || []).find((p) => p.id === String(req.params.postId || ''));
     if (!post) return res.status(404).json({ error: 'Post not found.' });
+    if (!isItemVisibleToClass(post.classLevel, post.userId, group.classLevel, actor, actorClass)) {
+      return res.status(403).json({ error: 'This post belongs to another class.' });
+    }
     const list = post.comments || [];
     const idx = list.findIndex((c) => c.id === String(req.params.commentId || ''));
     if (idx === -1) return res.status(404).json({ error: 'Comment not found.' });
@@ -892,25 +1249,37 @@ export function registerCommunityChatRoutes(deps: {
 
   app.delete('/api/community/groups/:id/posts/:postId', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const list = store.posts[group.id] || [];
     const idx = list.findIndex((p) => p.id === String(req.params.postId || ''));
     if (idx === -1) return res.status(404).json({ error: 'Post not found.' });
+    if (!isItemVisibleToClass(list[idx].classLevel, list[idx].userId, group.classLevel, actor, actorClass)) {
+      return res.status(403).json({ error: 'This post belongs to another class.' });
+    }
     const reqUid = safeUserId(req.body?.userId ?? req.query.userId, actor.uid);
     if (!isPrivileged(actor) && list[idx].userId !== reqUid) {
       return res.status(403).json({ error: 'You can only delete your own posts.' });
     }
-    list.splice(idx, 1);
+    const removed = list.splice(idx, 1)[0];
+    if (removed?.id) addTombstone('deletedPostIds', removed.id);
     saveStore();
     return res.json({ ok: true });
   });
 
-  // Add timetable slot
+  // Add timetable slot (scoped by class)
   app.post('/api/community/groups/:id/timetable', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const privileged = isPrivileged(actor);
     const userId = privileged ? actor.uid : safeUserId(req.body?.userId, actor.uid);
     const userName = cleanText(privileged ? actor.name || req.body?.userName : req.body?.userName, 60) || actor.name || 'Student';
@@ -937,6 +1306,12 @@ export function registerCommunityChatRoutes(deps: {
         return res.status(403).json({ error: `Account blocked for violating Terms & Conditions (${violationTerm}).`, terminated: true });
       }
     }
+    const ttClass =
+      normalizeCommunityClass(group.classLevel) !== 'all'
+        ? formatCommunityClassLabel(group.classLevel)
+        : actor.role === 'admin'
+          ? formatCommunityClassLabel(req.body?.classLevel || 'All Classes')
+          : formatCommunityClassLabel(actorClass || 'All Classes');
     const entry: CommunityTimetableRecord = {
       id: `ctt_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       groupId: group.id,
@@ -947,6 +1322,7 @@ export function registerCommunityChatRoutes(deps: {
       endTime,
       subject,
       topic,
+      classLevel: ttClass,
       createdAt: new Date().toISOString(),
     };
     if (!Array.isArray(store.timetable[group.id])) store.timetable[group.id] = [];
@@ -958,16 +1334,24 @@ export function registerCommunityChatRoutes(deps: {
 
   app.delete('/api/community/groups/:id/timetable/:entryId', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const list = store.timetable[group.id] || [];
     const idx = list.findIndex((e) => e.id === String(req.params.entryId || ''));
     if (idx === -1) return res.status(404).json({ error: 'Timetable entry not found.' });
+    if (!isItemVisibleToClass(list[idx].classLevel, list[idx].userId, group.classLevel, actor, actorClass)) {
+      return res.status(403).json({ error: 'This timetable entry belongs to another class.' });
+    }
     const reqUid = safeUserId(req.body?.userId ?? req.query.userId, actor.uid);
     if (!isPrivileged(actor) && list[idx].userId !== reqUid) {
       return res.status(403).json({ error: 'You can only delete your own timetable slots.' });
     }
-    list.splice(idx, 1);
+    const removed = list.splice(idx, 1)[0];
+    if (removed?.id) addTombstone('deletedTimetableIds', removed.id);
     saveStore();
     return res.json({ ok: true });
   });
@@ -975,11 +1359,15 @@ export function registerCommunityChatRoutes(deps: {
   // Admin/Teacher manual block
   app.post('/api/community/groups/:id/block', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     if (!isPrivileged(actor)) {
       return res.status(403).json({ error: 'Only admins and teachers can block members.' });
     }
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const targetUserId = safeUserId(req.body?.targetUserId, '');
     const targetUserName = cleanText(req.body?.targetUserName, 60) || 'Member';
     const reason = cleanText(req.body?.reason, 200) || 'Blocked by administrator for policy violation';
@@ -1002,11 +1390,15 @@ export function registerCommunityChatRoutes(deps: {
   // Admin/Teacher unblock
   app.post('/api/community/groups/:id/unblock', (req: Request, res: Response) => {
     const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
     if (!isPrivileged(actor)) {
       return res.status(403).json({ error: 'Only admins and teachers can unblock members.' });
     }
     const group = getGroup(String(req.params.id || ''));
     if (!group) return res.status(404).json({ error: 'Group not found.' });
+    if (!canAccessGroup(group, actor, actorClass)) {
+      return res.status(403).json({ error: 'This community group belongs to another class.' });
+    }
     const targetUserId = safeUserId(req.body?.targetUserId, '');
     if (!targetUserId) return res.status(400).json({ error: 'Target user ID is required.' });
     group.blockedMembers = group.blockedMembers.filter((b) => b.userId !== targetUserId);

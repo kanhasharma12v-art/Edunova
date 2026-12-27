@@ -305,5 +305,68 @@ service cloud.firestore {
       allow read: if isSignedIn();
       allow write: if isValidId(settingId) && isAdmin();
     }
+
+    // Class-isolated community groups & subcollections (permanent cloud storage until admin deletes)
+    match /communityGroups/{groupId} {
+      allow get: if isValidId(groupId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(groupId) && isTeacher() &&
+        request.resource.data.keys().hasAll(['id', 'name', 'classLevel', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidShortString(request.resource.data.id, 128) &&
+        isValidShortString(request.resource.data.name, 80) &&
+        isValidShortString(request.resource.data.classLevel, 40) &&
+        isValidShortString(request.resource.data.createdBy, 128) &&
+        isValidShortString(request.resource.data.createdAt, 64) &&
+        isValidShortString(request.resource.data.updatedAt, 64);
+      allow update: if isValidId(groupId) && isSignedIn() && (
+        isAdmin() ||
+        (isTeacher() && request.resource.data.classLevel == resource.data.classLevel) ||
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['acceptedTermsBy', 'updatedAt'])
+      );
+      allow delete: if isValidId(groupId) && isAdmin();
+
+      match /posts/{postId} {
+        allow get: if isValidId(groupId) && isValidId(postId) && isSignedIn();
+        allow list: if isSignedIn();
+        allow create: if isValidId(groupId) && isValidId(postId) && isSignedIn() &&
+          exists(/databases/$(database)/documents/communityGroups/$(groupId)) &&
+          request.resource.data.keys().hasAll(['id', 'groupId', 'userId', 'userName', 'classLevel', 'createdAt']) &&
+          request.resource.data.groupId == groupId &&
+          request.resource.data.userId == request.auth.uid &&
+          isValidShortString(request.resource.data.id, 128) &&
+          isValidShortString(request.resource.data.userName, 80) &&
+          isValidShortString(request.resource.data.classLevel, 40) &&
+          isValidShortString(request.resource.data.createdAt, 64);
+        allow update: if isValidId(groupId) && isValidId(postId) && isSignedIn() &&
+          exists(/databases/$(database)/documents/communityGroups/$(groupId)) && (
+            isTeacher() ||
+            resource.data.userId == request.auth.uid ||
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'views', 'comments', 'reportedBy'])
+          );
+        allow delete: if isValidId(groupId) && isValidId(postId) && isSignedIn() && (
+          isTeacher() || resource.data.userId == request.auth.uid
+        );
+      }
+
+      match /timetable/{entryId} {
+        allow get: if isValidId(groupId) && isValidId(entryId) && isSignedIn();
+        allow list: if isSignedIn();
+        allow create: if isValidId(groupId) && isValidId(entryId) && isSignedIn() &&
+          exists(/databases/$(database)/documents/communityGroups/$(groupId)) &&
+          request.resource.data.keys().hasAll(['id', 'groupId', 'userId', 'day', 'startTime', 'endTime', 'subject', 'classLevel', 'createdAt']) &&
+          request.resource.data.groupId == groupId &&
+          request.resource.data.userId == request.auth.uid &&
+          isValidShortString(request.resource.data.id, 128) &&
+          isValidShortString(request.resource.data.day, 16) &&
+          isValidShortString(request.resource.data.startTime, 10) &&
+          isValidShortString(request.resource.data.endTime, 10) &&
+          isValidShortString(request.resource.data.subject, 60) &&
+          isValidShortString(request.resource.data.classLevel, 40) &&
+          isValidShortString(request.resource.data.createdAt, 64);
+        allow update, delete: if isValidId(groupId) && isValidId(entryId) && isSignedIn() && (
+          isTeacher() || resource.data.userId == request.auth.uid
+        );
+      }
+    }
   }
 }

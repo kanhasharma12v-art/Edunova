@@ -215,7 +215,16 @@ function matchesDoubtScope(assignment: StoredTeacherAssignment, doubt: Doubt): b
   if (normalizeSubjectId(assignment.subjectId) !== normalizeSubjectId(doubt.subjectId)) {
     return false;
   }
-  if (doubt.classLevel && normalizeClassLevel(doubt.classLevel) !== normalizeClassLevel(assignment.classLevel)) {
+  const targetClasses = Array.isArray(doubt.classLevels) && doubt.classLevels.length > 0
+    ? doubt.classLevels.map((c) => normalizeClassLevel(c).toLowerCase())
+    : doubt.classLevel
+      ? [normalizeClassLevel(doubt.classLevel).toLowerCase()]
+      : [];
+  if (targetClasses.length === 0) {
+    return false;
+  }
+  const assignClass = normalizeClassLevel(assignment.classLevel).toLowerCase();
+  if (!targetClasses.includes('all') && !targetClasses.includes('all classes') && !targetClasses.includes(assignClass)) {
     return false;
   }
   if (doubt.batchId && doubt.batchId.trim() && assignment.batchId.trim()) {
@@ -308,6 +317,7 @@ export interface RegisterTeacherAssignmentDeps {
   serverLiveClasses: LiveClass[];
   sessionTtlMs: number;
   onLiveClassesMutated?: () => void;
+  onSessionsMutated?: () => void;
 }
 
 export interface TeacherAssignmentService {
@@ -326,7 +336,7 @@ export interface TeacherAssignmentService {
 }
 
 export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentDeps): TeacherAssignmentService {
-  const { app, dataDir, activeSessions, serverLiveClasses, sessionTtlMs, onLiveClassesMutated } = deps;
+  const { app, dataDir, activeSessions, serverLiveClasses, sessionTtlMs, onLiveClassesMutated, onSessionsMutated } = deps;
 
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -1442,6 +1452,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
     if (prevToken && prevToken !== newToken) {
       activeSessions.delete(prevToken);
     }
+    onSessionsMutated?.();
 
     addAudit({
       action: 'code_verified',
@@ -1531,6 +1542,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
     }
 
     sess.activeAssignmentId = check.assignment.id;
+    onSessionsMutated?.();
     return res.json({
       success: true,
       activeAssignment: stripSecrets(check.assignment),
@@ -1710,6 +1722,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
 
   // GET /api/doubts/sync — authoritative doubt status, deletion flags & solutions overlay
   app.get('/api/doubts/sync', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const deletedDoubtIds = store.doubts
       .filter((d) => Boolean(d.adminDeleted || d.fullyDeletedAt))
       .map((d) => d.id);
@@ -1823,6 +1836,116 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
     }
     saveStore();
     return res.json({ ok: true, id: doubtId, doubt });
+  });
+
+  // PATCH /api/doubts/:doubtId/subject — strictly ADMIN-ONLY editor for doubt subject & target classes
+  app.patch('/api/doubts/:doubtId/subject', (req: Request, res: Response) => {
+    const sess = requireTeacherOrAdmin(req, res);
+    if (!sess) return;
+    if (sess.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        error: 'Only admins can edit a doubt subject or change its target classes.',
+      });
+    }
+
+    const doubtId = String(req.params.doubtId || '').trim();
+    if (!doubtId || !/^[a-zA-Z0-9_\-:.]{1,128}$/.test(doubtId)) {
+      return res.status(400).json({ success: false, error: 'Invalid doubt ID.' });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawSubjectName = typeof body.subjectName === 'string' ? body.subjectName.trim().slice(0, 60) : '';
+    const rawSubjectId = typeof body.subjectId === 'string' ? body.subjectId.trim().slice(0, 60) : '';
+    const subjectId = normalizeSubjectId(rawSubjectId || rawSubjectName);
+    const subjectName = rawSubjectName || normalizeSubjectName(subjectId);
+    if (!subjectId || !subjectName) {
+      return res.status(400).json({ success: false, error: 'Subject name is required.' });
+    }
+
+    const rawClassesInput: string[] = Array.isArray(body.classLevels) && body.classLevels.length > 0
+      ? body.classLevels.map((c: unknown) => String(c || '').trim())
+      : typeof body.classLevel === 'string' && body.classLevel.trim()
+        ? [body.classLevel.trim()]
+        : [];
+    const normalizedClasses = Array.from(
+      new Set(
+        rawClassesInput
+          .map((c) => {
+            const norm = normalizeClassLevel(c);
+            const m = norm.toLowerCase().match(/(?:class|grade|std)?\s*(\d{1,2})(?:st|nd|rd|th)?/i);
+            if (m && m[1]) return `Class ${m[1]}`;
+            return norm.toLowerCase() === 'all' || norm.toLowerCase() === 'all classes' ? 'All Classes' : norm;
+          })
+          .filter(Boolean)
+      )
+    );
+    if (normalizedClasses.length === 0) {
+      return res.status(400).json({ success: false, error: 'Please select at least one target class.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const chapterTitle =
+      typeof body.chapterTitle === 'string' && body.chapterTitle.trim()
+        ? body.chapterTitle.trim().slice(0, 120)
+        : undefined;
+
+    let doubt = store.doubts.find((d) => d.id === doubtId);
+    if (!doubt) {
+      const snap = body.doubt && typeof body.doubt === 'object' ? (body.doubt as Partial<Doubt>) : {};
+      doubt = {
+        id: doubtId,
+        studentId: String(snap.studentId || 'student'),
+        studentName: String(snap.studentName || 'Student'),
+        subjectId,
+        subjectName,
+        classLevel: normalizedClasses[0],
+        classLevels: normalizedClasses,
+        stream: snap.stream || null,
+        batchId: String(snap.batchId || 'All'),
+        chapterTitle: chapterTitle || String(snap.chapterTitle || 'General'),
+        topicTitle: String(snap.topicTitle || ''),
+        questionText: String(snap.questionText || ''),
+        questionImageUrl: snap.questionImageUrl || null,
+        status: (snap.status as Doubt['status']) || 'pending',
+        createdAt: String(snap.createdAt || nowIso),
+      };
+      store.doubts.unshift(doubt);
+    } else {
+      doubt.subjectId = subjectId;
+      doubt.subjectName = subjectName;
+      doubt.classLevel = normalizedClasses[0];
+      doubt.classLevels = normalizedClasses;
+      if (chapterTitle) doubt.chapterTitle = chapterTitle;
+    }
+
+    // Re-route to matching active teachers for the updated subject & classes
+    const matchedTeacherIds = Array.from(
+      new Set(
+        store.assignments
+          .filter((a) => matchesDoubtScope(a, doubt!))
+          .map((a) => a.teacherId)
+      )
+    );
+    doubt.assignedTeacherIds = matchedTeacherIds;
+    doubt.assignmentStatus = matchedTeacherIds.length > 0 ? 'assigned' : 'unassigned_queue';
+
+    addAudit({
+      action: 'subject_changed',
+      actorId: sess.uid,
+      actorName: sess.displayName,
+      actorRole: 'admin',
+      subjectName: doubt.subjectName,
+      classLevel: normalizedClasses.join(', '),
+      details: `Admin updated doubt "${doubt.id}" to ${doubt.subjectName} for ${normalizedClasses.join(', ')}${chapterTitle ? ` (${chapterTitle})` : ''}.`,
+    });
+
+    saveStore();
+    return res.json({
+      success: true,
+      doubt,
+      routedToTeacherCount: matchedTeacherIds.length,
+    });
   });
 
   // POST /api/teacher/doubts/:doubtId/action — accept/solve/reply with zero-trust check + persistent upsert

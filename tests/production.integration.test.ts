@@ -18,6 +18,7 @@ import {
 import { BackupManager, readJsonWithRollback, writeJsonAtomic } from '../server/ops/backup.ts';
 import { paginateArray, parsePagination } from '../server/ops/pagination.ts';
 import { latencyTracker, parseOrCreateTraceContext } from '../server/ops/telemetry.ts';
+import { matchesStudentClass, mergeLiveClassLists, normalizeClassLevel } from '../src/lib/constants.ts';
 
 test('CacheService supports TTL, hits/misses, and prefix invalidation in memory mode', async () => {
   const cache = new CacheService(10);
@@ -208,3 +209,57 @@ test('Brotli compression shrinks repetitive JSON payloads', () => {
   const compressed = zlib.brotliCompressSync(sample);
   assert.ok(compressed.length < sample.length * 0.25);
 });
+
+test('mergeLiveClassLists never lets stale LIVE overwrite ENDED/AVAILABLE even across hours of skew', () => {
+  type LiveStub = {
+    id: string;
+    status?: string;
+    updatedAt?: string;
+    actualEndedAt?: string;
+    recordingUrl?: string;
+  };
+  const fsStaleLive: LiveStub[] = [
+    {
+      id: 'electro-1',
+      status: 'LIVE',
+      updatedAt: '2026-12-27T16:00:00.000Z',
+    },
+    {
+      id: 'limits-1',
+      status: 'LIVE',
+      updatedAt: '2026-12-27T15:30:00.000Z',
+    },
+  ];
+  const srvEnded: LiveStub[] = [
+    {
+      id: 'electro-1',
+      status: 'ENDED',
+      actualEndedAt: '2026-12-27T13:44:34.393Z',
+      updatedAt: '2026-12-27T13:44:34.393Z',
+    },
+    {
+      id: 'limits-1',
+      status: 'ENDED',
+      recordingUrl: '/uploads/live_recordings/test.webm',
+      actualEndedAt: '2026-12-27T14:17:33.826Z',
+      updatedAt: '2026-12-27T14:17:35.560Z',
+    },
+  ];
+
+  const merged = mergeLiveClassLists(fsStaleLive, srvEnded);
+  const electro = merged.find((c) => c.id === 'electro-1');
+  const limits = merged.find((c) => c.id === 'limits-1');
+  assert.equal(electro?.status, 'ENDED');
+  assert.equal(limits?.status, 'AVAILABLE');
+  assert.equal(limits?.recordingUrl, '/uploads/live_recordings/test.webm');
+});
+
+test('normalizeClassLevel and matchesStudentClass isolate Class 11 from Class 12', () => {
+  assert.equal(normalizeClassLevel('11th'), 'class 11');
+  assert.equal(normalizeClassLevel('Class 11'), 'class 11');
+  assert.equal(normalizeClassLevel('11'), 'class 11');
+  assert.equal(matchesStudentClass(['Class 11'], '11th', { allowUnscoped: false }), true);
+  assert.equal(matchesStudentClass(['Class 12'], 'Class 11', { allowUnscoped: false }), false);
+  assert.equal(matchesStudentClass(['All Classes'], 'Class 11', { allowUnscoped: false }), true);
+});
+

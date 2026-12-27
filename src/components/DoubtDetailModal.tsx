@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   CheckCircle,
@@ -16,9 +16,21 @@ import {
   Share2,
   Trash2,
   AlertTriangle,
+  Pencil,
+  Check,
 } from 'lucide-react';
 import { Doubt, Solution } from '../types';
 import { useAuth } from '../context/AuthContext';
+import { normalizeClassLevel } from '../lib/constants';
+
+const CLASS_OPTIONS = ['Class 9', 'Class 10', 'Class 11', 'Class 12'];
+
+function toCanonicalClassOption(value: string): string {
+  const norm = normalizeClassLevel(value);
+  const m = norm.match(/^class (\d{1,2})$/);
+  if (m && m[1]) return `Class ${m[1]}`;
+  return norm === 'all' ? 'All Classes' : value.trim();
+}
 
 interface DoubtDetailModalProps {
   doubt: Doubt | null;
@@ -29,6 +41,17 @@ interface DoubtDetailModalProps {
   onMarkHelpful?: (doubtId: string, helpful: boolean) => Promise<void>;
   onToggleBookmark?: (doubt: Doubt) => void;
   isBookmarked?: boolean;
+  onUpdateDoubtSubject?: (
+    doubtId: string,
+    updates: {
+      subjectId: string;
+      subjectName: string;
+      classLevels: string[];
+      chapterTitle?: string;
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  availableSubjects?: Array<{ id: string; name: string }>;
+  autoOpenEditSubject?: boolean;
 }
 
 export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
@@ -40,6 +63,9 @@ export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
   onMarkHelpful,
   onToggleBookmark,
   isBookmarked = false,
+  onUpdateDoubtSubject,
+  availableSubjects = [],
+  autoOpenEditSubject = false,
 }) => {
   const { role, userProfile } = useAuth();
   const [feedbackGiven, setFeedbackGiven] = useState<boolean | null>(doubt?.helpful ?? null);
@@ -47,7 +73,113 @@ export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
+  // Admin-only subject & class editor state
+  const [isEditingSubject, setIsEditingSubject] = useState(false);
+  const [selectedSubjectValue, setSelectedSubjectValue] = useState('');
+  const [customSubjectName, setCustomSubjectName] = useState('');
+  const [selectedClasses, setSelectedClasses] = useState<string[]>([]);
+  const [editChapterTitle, setEditChapterTitle] = useState('');
+  const [editError, setEditError] = useState('');
+  const [isSavingSubject, setIsSavingSubject] = useState(false);
+
+  useEffect(() => {
+    setFeedbackGiven(doubt?.helpful ?? null);
+    setShowDeleteConfirm(false);
+    setEditError('');
+    if (!isOpen || !doubt) {
+      setIsEditingSubject(false);
+      return;
+    }
+    const initialClasses = Array.from(
+      new Set(
+        (doubt.classLevels && doubt.classLevels.length > 0
+          ? doubt.classLevels
+          : doubt.classLevel
+          ? [doubt.classLevel]
+          : []
+        )
+          .map(toCanonicalClassOption)
+          .filter(Boolean)
+      )
+    );
+    setSelectedClasses(initialClasses);
+    setEditChapterTitle(doubt.chapterTitle || '');
+
+    const matched = availableSubjects.find(
+      (s) =>
+        s.id.toLowerCase() === (doubt.subjectId || '').toLowerCase() ||
+        s.name.toLowerCase() === (doubt.subjectName || '').toLowerCase()
+    );
+    if (matched) {
+      setSelectedSubjectValue(matched.id);
+      setCustomSubjectName('');
+    } else if (doubt.subjectName) {
+      setSelectedSubjectValue('__custom__');
+      setCustomSubjectName(doubt.subjectName);
+    } else {
+      setSelectedSubjectValue(availableSubjects[0]?.id || '__custom__');
+      setCustomSubjectName('');
+    }
+
+    setIsEditingSubject(Boolean(role === 'admin' && onUpdateDoubtSubject && autoOpenEditSubject));
+  }, [isOpen, doubt?.id, autoOpenEditSubject, role]);
+
   if (!isOpen || !doubt) return null;
+
+  const canEditSubject = role === 'admin' && Boolean(onUpdateDoubtSubject);
+  const displayClasses =
+    doubt.classLevels && doubt.classLevels.length > 0
+      ? doubt.classLevels.join(', ')
+      : doubt.classLevel || 'Unassigned';
+
+  const toggleClassOption = (cls: string) => {
+    setSelectedClasses((prev) =>
+      prev.includes(cls) ? prev.filter((c) => c !== cls) : [...prev, cls]
+    );
+  };
+
+  const handleSaveSubjectEdit = async () => {
+    if (!canEditSubject || !onUpdateDoubtSubject) return;
+    setEditError('');
+
+    const isCustom = selectedSubjectValue === '__custom__';
+    const picked = !isCustom
+      ? availableSubjects.find((s) => s.id === selectedSubjectValue)
+      : undefined;
+    const subjectName = (isCustom ? customSubjectName : picked?.name || '').trim();
+    if (!subjectName) {
+      setEditError('Please choose a subject or enter a custom subject name.');
+      return;
+    }
+    const subjectId =
+      picked?.id ||
+      subjectName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+
+    if (selectedClasses.length === 0) {
+      setEditError('Please select at least one target class.');
+      return;
+    }
+
+    try {
+      setIsSavingSubject(true);
+      const res = await onUpdateDoubtSubject(doubt.id, {
+        subjectId,
+        subjectName,
+        classLevels: selectedClasses,
+        chapterTitle: editChapterTitle.trim() || undefined,
+      });
+      if (!res.ok) {
+        setEditError(res.error || 'Could not update doubt subject.');
+        return;
+      }
+      setIsEditingSubject(false);
+    } finally {
+      setIsSavingSubject(false);
+    }
+  };
 
   const handleFeedback = async (helpful: boolean) => {
     if (!onMarkHelpful) return;
@@ -68,8 +200,8 @@ export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm animate-in fade-in">
       <div className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-2xl max-h-[92vh] overflow-y-auto shadow-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-7 space-y-5">
         {/* Header with status and actions */}
-        <div className="flex items-center justify-between pb-3.5 border-b border-slate-100 dark:border-slate-800">
-          <div className="flex items-center space-x-2.5">
+        <div className="flex items-start sm:items-center justify-between gap-2 pb-3.5 border-b border-slate-100 dark:border-slate-800">
+          <div className="flex items-center flex-wrap gap-2">
             <span
               className={`text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-md ${
                 doubt.status === 'solved'
@@ -81,12 +213,33 @@ export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
             >
               {doubt.status}
             </span>
-            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+            <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
               {doubt.subjectName} · {doubt.chapterTitle}
+            </span>
+            <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+              {displayClasses}
             </span>
           </div>
 
-          <div className="flex items-center space-x-1.5">
+          <div className="flex items-center space-x-1.5 shrink-0">
+            {canEditSubject && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEditError('');
+                  setIsEditingSubject((prev) => !prev);
+                }}
+                className={`px-2.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                  isEditingSubject
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800'
+                }`}
+                title="Edit doubt subject and target classes"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Edit Subject</span>
+              </button>
+            )}
             {onDeleteDoubt && (
               role === 'admin' ||
               role === 'teacher' ||
@@ -121,6 +274,118 @@ export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Admin-Only Inline Subject & Target Classes Editor */}
+        {canEditSubject && isEditingSubject && (
+          <div className="bg-indigo-50/70 dark:bg-indigo-950/35 border border-indigo-200 dark:border-indigo-800 rounded-2xl p-4 space-y-3.5 animate-in fade-in">
+            <div className="flex items-center justify-between">
+              <div>
+                <h4 className="text-xs font-extrabold uppercase tracking-wider text-indigo-900 dark:text-indigo-200">
+                  Edit Subject & Target Classes (Admin Only)
+                </h4>
+                <p className="text-[11px] text-indigo-700 dark:text-indigo-300 mt-0.5">
+                  This doubt will only be visible to students and teachers of the selected classes.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-[11px] font-bold text-slate-700 dark:text-slate-300">Subject</label>
+                <select
+                  value={selectedSubjectValue}
+                  onChange={(e) => setSelectedSubjectValue(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  {availableSubjects.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                  <option value="__custom__">Custom subject name...</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] font-bold text-slate-700 dark:text-slate-300">Chapter (optional)</label>
+                <input
+                  type="text"
+                  value={editChapterTitle}
+                  onChange={(e) => setEditChapterTitle(e.target.value)}
+                  placeholder="e.g., Electrostatics"
+                  maxLength={120}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+            </div>
+
+            {selectedSubjectValue === '__custom__' && (
+              <div className="space-y-1">
+                <label className="text-[11px] font-bold text-slate-700 dark:text-slate-300">Custom Subject Name</label>
+                <input
+                  type="text"
+                  value={customSubjectName}
+                  onChange={(e) => setCustomSubjectName(e.target.value)}
+                  placeholder="Enter subject name"
+                  maxLength={60}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label className="text-[11px] font-bold text-slate-700 dark:text-slate-300 block">
+                Visible To Classes
+              </label>
+              <div className="flex flex-wrap gap-2">
+                {CLASS_OPTIONS.map((cls) => {
+                  const checked = selectedClasses.includes(cls);
+                  return (
+                    <button
+                      key={cls}
+                      type="button"
+                      onClick={() => toggleClassOption(cls)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition flex items-center gap-1.5 cursor-pointer ${
+                        checked
+                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {checked && <Check className="w-3.5 h-3.5" />}
+                      <span>{cls}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {editError && (
+              <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">{editError}</p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-indigo-200/60 dark:border-indigo-800/60">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditError('');
+                  setIsEditingSubject(false);
+                }}
+                disabled={isSavingSubject}
+                className="px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveSubjectEdit}
+                disabled={isSavingSubject}
+                className="px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition shadow-sm cursor-pointer disabled:opacity-50"
+              >
+                {isSavingSubject ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Delete Confirmation Alert Banner */}
         {showDeleteConfirm && (

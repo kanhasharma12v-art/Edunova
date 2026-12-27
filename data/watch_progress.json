@@ -1,0 +1,113 @@
+{
+  "edunova-admin-master::class_1798378014558_x3sc": {
+    "userId": "edunova-admin-master",
+    "classId": "class_1798378014558_x3sc",
+    "status": "in_progress",
+    "positionSec": 0,
+    "durationSec": 49.2,
+    "watchedRanges": [
+      [
+        0.5,
+        5.6
+      ],
+      [
+        7.2,
+        13
+      ],
+      [
+        15.4,
+        17.4
+      ],
+      [
+        21.4,
+        23.7
+      ],
+      [
+        25.4,
+        28.7
+      ],
+      [
+        31.1,
+        36.6
+      ],
+      [
+        41.4,
+        44.6
+      ],
+      [
+        47,
+        47.2
+      ]
+    ],
+    "uniqueWatchedSec": 27.4,
+    "progressPct": 56,
+    "completedAt": null,
+    "updatedAt": "2026-12-27T13:30:44.897Z"
+  },
+  "teacher_amit_sir_f784::live_1798380985725_6rawjcn": {
+    "userId": "teacher_amit_sir_f784",
+    "classId": "live_1798380985725_6rawjcn",
+    "status": "in_progress",
+    "positionSec": 15.5,
+    "durationSec": 15.5,
+    "watchedRanges": [
+      [
+        5.6,
+        5.8
+      ]
+    ],
+    "uniqueWatchedSec": 0.2,
+    "progressPct": 1,
+    "completedAt": null,
+    "updatedAt": "2026-12-27T14:18:59.445Z"
+  },
+  "edunova-admin-master::class_1798382043675_jw9v": {
+    "userId": "edunova-admin-master",
+    "classId": "class_1798382043675_jw9v",
+    "status": "in_progress",
+    "positionSec": 59.9,
+    "durationSec": 0,
+    "watchedRanges": [
+      [
+        4.9,
+        5.1
+      ],
+      [
+        7.5,
+        9.1
+      ],
+      [
+        12.6,
+        12.9
+      ],
+      [
+        26.4,
+        28
+      ],
+      [
+        30.4,
+        30.6
+      ],
+      [
+        33.1,
+        33.4
+      ],
+      [
+        43.5,
+        45.1
+      ],
+      [
+        48.8,
+        49.1
+      ],
+      [
+        56.3,
+        56.6
+      ]
+    ],
+    "uniqueWatchedSec": 6.4,
+    "progressPct": 0,
+    "completedAt": null,
+    "updatedAt": "2026-12-27T14:38:18.924Z"
+  }
+}

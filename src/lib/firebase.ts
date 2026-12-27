@@ -40,19 +40,19 @@ export function ensureAuthPersistence(): Promise<void> {
     try {
       await setPersistence(auth, browserLocalPersistence);
       return;
-    } catch (localErr) {
-      console.warn('Local auth persistence unavailable, falling back to session:', localErr);
+    } catch {
+      // fallback silently for restricted iframes/WebViews
     }
     try {
       await setPersistence(auth, browserSessionPersistence);
       return;
-    } catch (sessionErr) {
-      console.warn('Session auth persistence unavailable, falling back to memory:', sessionErr);
+    } catch {
+      // fallback silently to memory persistence
     }
     try {
       await setPersistence(auth, inMemoryPersistence);
-    } catch (memErr) {
-      console.warn('In-memory auth persistence fallback notice:', memErr);
+    } catch {
+      // ignore
     }
   })();
 
@@ -152,17 +152,18 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   throw new Error(JSON.stringify(errInfo));
 }
 
-// Test connection on boot per Firebase skill guidelines
-export async function testConnection() {
+// Optional on-demand server connectivity check (does NOT probe on boot or log offline warnings)
+export async function testConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('Firestore is running in offline/cached mode.');
-    }
+    return true;
+  } catch {
+    return false;
   }
 }
-testConnection();
 
 export function formatGoogleAuthError(err: any): {
   code: string;
@@ -282,8 +283,7 @@ export async function checkGoogleRedirectResult(): Promise<User | null> {
       return result.user;
     }
     return null;
-  } catch (err) {
-    console.warn('Redirect sign-in result check notice:', err);
+  } catch {
     return null;
   } finally {
     if (timer) clearTimeout(timer);

@@ -78,3 +78,85 @@ export function matchesStudentClass(
     return norm === 'all' || norm === target;
   });
 }
+
+export const LIVE_CLASS_STATUS_RANK: Record<string, number> = {
+  SCHEDULED: 1,
+  LIVE: 2,
+  PROCESSING: 3,
+  ENDED: 4,
+  AVAILABLE: 5,
+  CANCELLED: 6,
+};
+
+/**
+ * Merges live class lists from Firestore and the persisted server store.
+ * Terminal statuses (PROCESSING/ENDED/AVAILABLE/CANCELLED) strictly win over
+ * non-terminal statuses (SCHEDULED/LIVE) regardless of clock skew or age so an
+ * ended class can never silently resurrect on refresh.
+ */
+export function mergeLiveClassLists<
+  T extends {
+    id: string;
+    status?: string;
+    updatedAt?: string;
+    actualEndedAt?: string;
+    actualStartedAt?: string;
+    scheduledStartAt?: string;
+    createdAt?: string;
+    recordingUrl?: string;
+  }
+>(firestoreList: T[], serverList: T[]): T[] {
+  const rank = (s?: string) => LIVE_CLASS_STATUS_RANK[String(s || 'SCHEDULED')] || 1;
+  const pickWinner = (a: T, b: T): T => {
+    const rA = rank(a.status);
+    const rB = rank(b.status);
+    const aTerminal = rA >= 3;
+    const bTerminal = rB >= 3;
+
+    // Terminal ALWAYS beats non-terminal (never let a stale LIVE overwrite ENDED/AVAILABLE/CANCELLED)
+    if (aTerminal && !bTerminal) {
+      return { ...b, ...a, status: a.recordingUrl || b.recordingUrl ? (a.status === 'ENDED' ? 'AVAILABLE' : a.status) : a.status };
+    }
+    if (bTerminal && !aTerminal) {
+      return { ...a, ...b, status: a.recordingUrl || b.recordingUrl ? (b.status === 'ENDED' ? 'AVAILABLE' : b.status) : b.status };
+    }
+
+    // Both terminal: highest terminal rank wins (CANCELLED > AVAILABLE > ENDED > PROCESSING)
+    if (aTerminal && bTerminal && rA !== rB) {
+      return rA > rB ? { ...b, ...a } : { ...a, ...b };
+    }
+
+    // Both non-terminal: LIVE beats SCHEDULED, otherwise newer timestamp wins
+    if (!aTerminal && !bTerminal && rA !== rB) {
+      return rA > rB ? { ...b, ...a } : { ...a, ...b };
+    }
+
+    const tA = new Date(a.updatedAt || a.actualEndedAt || a.actualStartedAt || a.createdAt || 0).getTime();
+    const tB = new Date(b.updatedAt || b.actualEndedAt || b.actualStartedAt || b.createdAt || 0).getTime();
+    const merged = tB >= tA ? { ...a, ...b } : { ...b, ...a };
+    if (!merged.recordingUrl && (a.recordingUrl || b.recordingUrl)) {
+      merged.recordingUrl = a.recordingUrl || b.recordingUrl;
+    }
+    return merged;
+  };
+
+  const map = new Map<string, T>();
+  for (const item of serverList) {
+    if (item?.id) map.set(item.id, item);
+  }
+  for (const item of firestoreList) {
+    if (!item?.id) continue;
+    const prev = map.get(item.id);
+    map.set(item.id, prev ? pickWinner(prev, item) : item);
+  }
+  const merged = Array.from(map.values());
+  merged.sort((a, b) => {
+    if (a.status === 'LIVE' && b.status !== 'LIVE') return -1;
+    if (b.status === 'LIVE' && a.status !== 'LIVE') return 1;
+    return (
+      new Date(b.scheduledStartAt || b.createdAt || 0).getTime() -
+      new Date(a.scheduledStartAt || a.createdAt || 0).getTime()
+    );
+  });
+  return merged;
+}

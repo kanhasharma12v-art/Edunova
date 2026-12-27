@@ -49,6 +49,9 @@ interface TestRunnerPageProps {
   ) => Promise<string>;
   onConvertToFlashcard?: (questionIndex: number, question: QuizQuestion) => Promise<void>;
   onOpenMistakesTab?: () => void;
+  initialAnswers?: number[];
+  initialIndex?: number;
+  onDraftChange?: (answers: number[], currentIndex: number) => void;
 }
 
 function formatClock(totalSeconds: number): string {
@@ -69,12 +72,27 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
   onDiagnoseMistake,
   onConvertToFlashcard,
   onOpenMistakesTab,
+  initialAnswers,
+  initialIndex = 0,
+  onDraftChange,
 }) => {
   const totalQuestions = quiz.questions.length;
   const totalDurationSec = Math.max(60, (quiz.durationMinutes || Math.max(5, totalQuestions * 2)) * 60);
 
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [answers, setAnswers] = useState<Record<number, number>>({});
+  const [currentIndex, setCurrentIndex] = useState(() =>
+    Math.max(0, Math.min(Math.max(0, totalQuestions - 1), initialIndex || 0))
+  );
+  const [answers, setAnswers] = useState<Record<number, number>>(() => {
+    const map: Record<number, number> = {};
+    if (Array.isArray(initialAnswers)) {
+      initialAnswers.forEach((v, idx) => {
+        if (typeof v === 'number' && v >= 0 && idx < totalQuestions) {
+          map[idx] = v;
+        }
+      });
+    }
+    return map;
+  });
   const [markedForReview, setMarkedForReview] = useState<Record<number, boolean>>({});
   const [secondsLeft, setSecondsLeft] = useState(totalDurationSec);
   const [submitted, setSubmitted] = useState(false);
@@ -100,6 +118,23 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
       document.body.style.overflow = prev;
     };
   }, []);
+
+  // Persist draft answers & question position so "Continue Quiz" resumes seamlessly
+  const hasMountedDraftRef = useRef(false);
+  useEffect(() => {
+    if (!onDraftChange || submitted) return;
+    if (!hasMountedDraftRef.current) {
+      hasMountedDraftRef.current = true;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const arr = Array.from({ length: totalQuestions }, (_, idx) =>
+        answers[idx] !== undefined ? answers[idx] : -1
+      );
+      onDraftChange(arr, currentIndex);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [answers, currentIndex, submitted, onDraftChange, totalQuestions]);
 
   const handleSubmitTest = async () => {
     if (submitted || submitting) return;

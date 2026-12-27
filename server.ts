@@ -10,6 +10,8 @@ import { GoogleGenAI } from '@google/genai';
 import { humanizeAIText } from './src/lib/humanizeText.ts';
 import { registerTeacherAssignmentSystem } from './server/teacherAssignments.ts';
 import { registerCommunityChatRoutes } from './server/communityChat.ts';
+import { registerLiveDvrRoutes, resizeFrameForQuality } from './server/liveDvr.ts';
+import { registerReplayStoreRoutes } from './server/replayStore.ts';
 import { getSupabaseHealth, uploadBufferToSupabaseStorage } from './server/supabase.ts';
 
 import crypto from 'crypto';
@@ -62,7 +64,7 @@ const globalApiLimiter = createRateLimiter({
   maxRequests: 240,
   skip: (req) => {
     const p = req.path || '';
-    return p.startsWith('/live/relay/') || p.startsWith('/health');
+    return p.startsWith('/live/relay/') || p.startsWith('/live/dvr/') || p.startsWith('/health');
   },
 });
 const aiApiLimiter = createRateLimiter({
@@ -78,6 +80,36 @@ const authApiLimiter = createRateLimiter({
 app.use('/api', globalApiLimiter);
 app.use('/api/ai', aiApiLimiter);
 app.use('/api/auth', authApiLimiter);
+
+// Prevent browser/proxy caching of auth payloads & enforce same-origin check on cookie-authenticated mutations
+app.use('/api/auth', (_req: Request, res: Response, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  next();
+});
+app.use('/api', (req: Request, res: Response, next) => {
+  const method = req.method.toUpperCase();
+  if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+    const hasAuthHeader = Boolean(req.headers.authorization);
+    const hasSessionCookie =
+      typeof req.headers.cookie === 'string' && req.headers.cookie.includes('edunova_session=');
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (hasSessionCookie && !hasAuthHeader && originHeader) {
+      try {
+        const originHost = new URL(originHeader).host.toLowerCase();
+        const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+          .split(',')[0]
+          .trim()
+          .toLowerCase();
+        if (reqHost && originHost && originHost !== reqHost) {
+          return res.status(403).json({ error: 'Cross-origin state-changing request rejected.' });
+        }
+      } catch {
+        return res.status(403).json({ error: 'Invalid request origin.' });
+      }
+    }
+  }
+  next();
+});
 
 // Middleware with large limits for media + NoSQL/prototype injection guard
 app.use(express.json({ limit: '75mb' }));
@@ -187,6 +219,12 @@ interface StudentHandoffSession {
   displayName: string;
   email: string;
   photoURL?: string;
+  grade?: string;
+  stream?: string;
+  bio?: string;
+  onboarded?: boolean;
+  nameChangeDates?: string[];
+  classChangeDates?: string[];
   uid: string;
   createdAt: number;
   expiresAt: number;
@@ -196,7 +234,61 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const serverLiveClasses: any[] = [];
 const DATA_DIR = path.resolve(__dirname, 'data');
 const LIVE_CLASSES_FILE = path.join(DATA_DIR, 'live_classes_store.json');
+const SESSIONS_FILE = path.join(DATA_DIR, 'sessions_store.json');
 const backupManager = new BackupManager(DATA_DIR, 12);
+
+interface PersistedSessionsPayload {
+  activeSessions: ServerSession[];
+  studentHandoffSessions: StudentHandoffSession[];
+}
+
+function loadPersistedSessions() {
+  try {
+    const now = Date.now();
+    const parsed = readJsonWithRollback<Partial<PersistedSessionsPayload>>(SESSIONS_FILE, {});
+    if (Array.isArray(parsed?.activeSessions)) {
+      for (const s of parsed.activeSessions) {
+        if (
+          s &&
+          typeof s.token === 'string' &&
+          s.token.length >= 16 &&
+          (s.role === 'teacher' || s.role === 'admin') &&
+          typeof s.expiresAt === 'number' &&
+          s.expiresAt > now
+        ) {
+          activeSessions.set(s.token, s);
+        }
+      }
+    }
+    if (Array.isArray(parsed?.studentHandoffSessions)) {
+      for (const s of parsed.studentHandoffSessions) {
+        if (
+          s &&
+          typeof s.token === 'string' &&
+          s.token.length >= 16 &&
+          s.role === 'student' &&
+          typeof s.expiresAt === 'number' &&
+          s.expiresAt > now
+        ) {
+          studentHandoffSessions.set(s.token, s);
+        }
+      }
+    }
+  } catch (err) {
+    logger.warn('sessions_load_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+function savePersistedSessions() {
+  try {
+    const now = Date.now();
+    const activeList = Array.from(activeSessions.values()).filter((s) => s.expiresAt > now);
+    const studentList = Array.from(studentHandoffSessions.values()).filter((s) => s.expiresAt > now);
+    writeJsonAtomic(SESSIONS_FILE, { activeSessions: activeList, studentHandoffSessions: studentList }, 0o600);
+  } catch (err) {
+    logger.warn('sessions_persist_failed', { error: String((err as Error)?.message || err) });
+  }
+}
 
 function loadPersistedLiveClasses() {
   try {
@@ -216,6 +308,42 @@ function savePersistedLiveClasses() {
     void cacheService.invalidatePrefix('live:classes');
   } catch (err) {
     logger.warn('live_classes_persist_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+const LIVE_TERMINAL_STATUS_RANK: Record<string, number> = {
+  SCHEDULED: 1,
+  LIVE: 2,
+  PROCESSING: 3,
+  ENDED: 4,
+  AVAILABLE: 5,
+  CANCELLED: 6,
+};
+
+function isTerminalClassStatus(status?: string): boolean {
+  return status === 'ENDED' || status === 'AVAILABLE' || status === 'CANCELLED' || status === 'PROCESSING';
+}
+
+function reconcileLiveClassesWithLifecycle(lifecycleMap: Map<string, { status: string; endTime?: string; startTime?: string; updatedAt?: string }>) {
+  let changed = false;
+  for (const cls of serverLiveClasses) {
+    if (!cls?.id) continue;
+    const lc = lifecycleMap.get(String(cls.id));
+    if (!lc) continue;
+    const clsRank = LIVE_TERMINAL_STATUS_RANK[String(cls.status || 'SCHEDULED')] || 1;
+    const lcRank = LIVE_TERMINAL_STATUS_RANK[String(lc.status || 'SCHEDULED')] || 1;
+    if (isTerminalClassStatus(lc.status) && lcRank > clsRank) {
+      cls.status = lc.status === 'ENDED' && cls.recordingUrl ? 'AVAILABLE' : lc.status;
+      if (lc.endTime && !cls.actualEndedAt) cls.actualEndedAt = lc.endTime;
+      const lcTs = new Date(lc.updatedAt || lc.endTime || 0).getTime();
+      const clsTs = new Date(cls.updatedAt || 0).getTime();
+      if (lcTs > clsTs && lc.updatedAt) cls.updatedAt = lc.updatedAt;
+      changed = true;
+    }
+  }
+  if (changed) {
+    savePersistedLiveClasses();
+    logger.info('live_classes_reconciled_with_lifecycle', { count: serverLiveClasses.length });
   }
 }
 
@@ -246,6 +374,7 @@ function upsertServerLiveClass(classId: string, patch: Record<string, any>) {
 }
 
 loadPersistedLiveClasses();
+loadPersistedSessions();
 
 const teacherAssignmentService = registerTeacherAssignmentSystem({
   app,
@@ -254,12 +383,31 @@ const teacherAssignmentService = registerTeacherAssignmentSystem({
   serverLiveClasses,
   sessionTtlMs: SESSION_TTL_MS,
   onLiveClassesMutated: savePersistedLiveClasses,
+  onSessionsMutated: savePersistedSessions,
 });
 
 registerCommunityChatRoutes({
   app,
   dataDir: DATA_DIR,
   resolveRequesterRole,
+  resolveRequesterClassLevel,
+});
+
+const liveDvrEngine = registerLiveDvrRoutes(app, {
+  uploadsDir: UPLOADS_DIR,
+  dataDir: DATA_DIR,
+  resolveActor: resolveRequesterRole,
+});
+
+registerReplayStoreRoutes(app, {
+  dataDir: DATA_DIR,
+  resolveActor: (req) => {
+    const base = resolveRequesterRole(req);
+    return {
+      ...base,
+      photoURL: typeof req.headers['x-edunova-photo'] === 'string' ? req.headers['x-edunova-photo'] : null,
+    };
+  },
 });
 
 // Admin Credential Management:
@@ -353,6 +501,7 @@ function createAdminSessionResponse(res: Response, message: string) {
     expiresAt: now + SESSION_TTL_MS,
   };
   activeSessions.set(token, sessionData);
+  savePersistedSessions();
   setSecureSessionCookie(res, token, Math.floor(SESSION_TTL_MS / 1000));
 
   return res.json({
@@ -572,6 +721,7 @@ app.post('/api/auth/verify-session', (req: Request, res: Response) => {
     }
     if (studentSession.expiresAt < Date.now()) {
       studentHandoffSessions.delete(token);
+      savePersistedSessions();
       return res.status(401).json({ valid: false, error: 'Session has expired. Please log in again.' });
     }
     return res.json({
@@ -586,15 +736,21 @@ app.post('/api/auth/verify-session', (req: Request, res: Response) => {
         email: studentSession.email,
         displayName: studentSession.displayName,
         photoURL: studentSession.photoURL || '',
+        ...(studentSession.grade ? { grade: studentSession.grade } : {}),
+        ...(studentSession.stream ? { stream: studentSession.stream } : {}),
+        ...(studentSession.bio ? { bio: studentSession.bio } : {}),
+        ...(Array.isArray(studentSession.nameChangeDates) ? { nameChangeDates: studentSession.nameChangeDates } : {}),
+        ...(Array.isArray(studentSession.classChangeDates) ? { classChangeDates: studentSession.classChangeDates } : {}),
         role: 'student',
         createdAt: new Date(studentSession.createdAt).toISOString(),
-        onboarded: true,
+        onboarded: Boolean(studentSession.onboarded && studentSession.grade),
       },
     });
   }
 
   if (session.expiresAt < Date.now()) {
     activeSessions.delete(token);
+    savePersistedSessions();
     return res.status(401).json({ valid: false, error: 'Session has expired. Please log in again.' });
   }
 
@@ -644,6 +800,7 @@ app.post('/api/auth/logout', (req: Request, res: Response) => {
   if (token) {
     activeSessions.delete(token);
     studentHandoffSessions.delete(token);
+    savePersistedSessions();
   }
   clearSecureSessionCookie(res);
 
@@ -657,6 +814,9 @@ interface AppHandoffRecord {
   email: string;
   displayName: string;
   photoURL?: string;
+  grade?: string;
+  stream?: string;
+  onboarded?: boolean;
   role: 'student' | 'teacher' | 'admin';
   expiresAt: number;
 }
@@ -680,6 +840,13 @@ app.post('/api/auth/app-handoff', async (req: Request, res: Response) => {
     let email = '';
     let displayName = 'Student';
     let photoURL: string | undefined;
+    let grade: string | undefined =
+      typeof req.body?.grade === 'string' && req.body.grade.trim() ? req.body.grade.trim().slice(0, 40) : undefined;
+    let stream: string | undefined =
+      typeof req.body?.stream === 'string' && ['PCM', 'PCB', 'PCMB'].includes(req.body.stream.trim().toUpperCase())
+        ? req.body.stream.trim().toUpperCase()
+        : undefined;
+    let onboarded: boolean | undefined = typeof req.body?.onboarded === 'boolean' ? req.body.onboarded : undefined;
     let role: 'student' | 'teacher' | 'admin' = 'student';
 
     if (idToken) {
@@ -702,6 +869,7 @@ app.post('/api/auth/app-handoff', async (req: Request, res: Response) => {
       const sess = activeSessions.get(token)!;
       if (sess.expiresAt <= Date.now()) {
         activeSessions.delete(token);
+        savePersistedSessions();
         return res.status(401).json({ error: 'Session expired.' });
       }
       uid = sess.uid;
@@ -712,12 +880,16 @@ app.post('/api/auth/app-handoff', async (req: Request, res: Response) => {
       const sess = studentHandoffSessions.get(token)!;
       if (sess.expiresAt <= Date.now()) {
         studentHandoffSessions.delete(token);
+        savePersistedSessions();
         return res.status(401).json({ error: 'Session expired.' });
       }
       uid = sess.uid;
       email = sess.email;
       displayName = sess.displayName || 'Student';
       photoURL = sess.photoURL;
+      grade = grade || sess.grade;
+      stream = stream || sess.stream;
+      onboarded = onboarded ?? sess.onboarded;
       role = 'student';
     } else {
       return res.status(401).json({ error: 'Please sign in first to generate an app sync code.' });
@@ -734,7 +906,7 @@ app.post('/api/auth/app-handoff', async (req: Request, res: Response) => {
     if (!code) code = String(crypto.randomInt(100000, 1000000));
 
     const expiresAt = Date.now() + APP_HANDOFF_TTL_MS;
-    appHandoffCodes.set(code, { code, uid, email, displayName, photoURL, role, expiresAt });
+    appHandoffCodes.set(code, { code, uid, email, displayName, photoURL, grade, stream, onboarded, role, expiresAt });
     return res.json({ code, expiresAt, expiresInSeconds: Math.round(APP_HANDOFF_TTL_MS / 1000) });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Could not create app sync code.' });
@@ -772,12 +944,16 @@ app.post('/api/auth/app-handoff/redeem', (req: Request, res: Response) => {
       uid: rec.uid,
       email: rec.email,
       photoURL: rec.photoURL,
+      ...(rec.grade ? { grade: rec.grade } : {}),
+      ...(rec.stream ? { stream: rec.stream } : {}),
+      onboarded: Boolean(rec.onboarded && rec.grade),
       role: 'student',
       displayName: rec.displayName,
       createdAt: now,
       expiresAt: now + SESSION_TTL_MS,
     });
   }
+  savePersistedSessions();
   setSecureSessionCookie(res, newToken);
 
   return res.json({
@@ -788,7 +964,98 @@ app.post('/api/auth/app-handoff/redeem', (req: Request, res: Response) => {
       email: rec.email,
       displayName: rec.displayName,
       photoURL: rec.photoURL || '',
+      ...(rec.grade ? { grade: rec.grade } : {}),
+      ...(rec.stream ? { stream: rec.stream } : {}),
+      onboarded: Boolean(rec.onboarded && rec.grade),
       role: rec.role,
+    },
+  });
+});
+
+// POST: Save student onboarding / profile edits for handoff-session students (persists across restarts)
+app.post('/api/auth/student-profile', (req: Request, res: Response) => {
+  const { token } = extractSessionToken(req);
+  if (!token || !studentHandoffSessions.has(token)) {
+    return res.status(401).json({ success: false, error: 'Valid student session required.' });
+  }
+  const sess = studentHandoffSessions.get(token)!;
+  if (sess.expiresAt <= Date.now()) {
+    studentHandoffSessions.delete(token);
+    savePersistedSessions();
+    return res.status(401).json({ success: false, error: 'Session expired. Please sign in again.' });
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const nextDisplayName =
+    typeof body.displayName === 'string' && body.displayName.trim()
+      ? body.displayName.trim().slice(0, 60)
+      : sess.displayName;
+  const nextGrade =
+    typeof body.grade === 'string' && body.grade.trim()
+      ? body.grade.trim().slice(0, 40)
+      : sess.grade;
+  const nextStream =
+    typeof body.stream === 'string' && ['PCM', 'PCB', 'PCMB'].includes(body.stream.trim().toUpperCase())
+      ? body.stream.trim().toUpperCase()
+      : sess.stream;
+  const nextBio = typeof body.bio === 'string' ? body.bio.trim().slice(0, 300) : sess.bio;
+  const nextPhoto =
+    typeof body.photoURL === 'string'
+      ? (body.photoURL.startsWith('/uploads/') && !body.photoURL.includes('..')
+          ? body.photoURL.slice(0, 300)
+          : /^https?:\/\//i.test(body.photoURL)
+            ? body.photoURL.slice(0, 400)
+            : /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(body.photoURL) && body.photoURL.length < 3_500_000
+              ? body.photoURL
+              : sess.photoURL)
+      : sess.photoURL;
+
+  const yearAgo = Date.now() - 365 * 24 * 60 * 60 * 1000;
+  const pruneYear = (dates?: string[]) =>
+    Array.isArray(dates) ? dates.filter((d) => { const t = Date.parse(d); return !Number.isNaN(t) && t >= yearAgo; }) : [];
+  let nameDates = pruneYear(sess.nameChangeDates);
+  let classDates = pruneYear(sess.classChangeDates);
+  const nowIso = new Date().toISOString();
+
+  const isOnboarding = body.onboarded === true && !sess.onboarded;
+  if (!isOnboarding && nextDisplayName !== sess.displayName) {
+    if (nameDates.length >= 2) {
+      return res.status(400).json({ success: false, error: 'You can only change your name up to 2 times per year.' });
+    }
+    nameDates = [...nameDates, nowIso];
+  }
+  if (!isOnboarding && sess.grade && nextGrade && nextGrade !== sess.grade) {
+    if (classDates.length >= 2) {
+      return res.status(400).json({ success: false, error: 'You can only change your class up to 2 times per year.' });
+    }
+    classDates = [...classDates, nowIso];
+  }
+
+  sess.displayName = nextDisplayName;
+  sess.grade = nextGrade;
+  sess.stream = nextStream;
+  sess.bio = nextBio;
+  sess.photoURL = nextPhoto;
+  sess.nameChangeDates = nameDates;
+  sess.classChangeDates = classDates;
+  if (nextGrade) sess.onboarded = true;
+  savePersistedSessions();
+
+  return res.json({
+    success: true,
+    userProfile: {
+      id: sess.uid,
+      email: sess.email,
+      displayName: sess.displayName,
+      photoURL: sess.photoURL || '',
+      ...(sess.grade ? { grade: sess.grade } : {}),
+      ...(sess.stream ? { stream: sess.stream } : {}),
+      ...(sess.bio ? { bio: sess.bio } : {}),
+      nameChangeDates: sess.nameChangeDates,
+      classChangeDates: sess.classChangeDates,
+      role: 'student',
+      createdAt: new Date(sess.createdAt).toISOString(),
+      onboarded: Boolean(sess.onboarded && sess.grade),
     },
   });
 });
@@ -2301,6 +2568,39 @@ function formatGeminiServerError(err: any): { status: number; message: string; i
   };
 }
 
+// AI response cache + in-flight request deduplication (instant repeat requests, zero duplicate billing)
+const aiInFlightMap = new Map<string, Promise<any>>();
+function buildAiCacheKey(scope: string, payload: Record<string, unknown>): string {
+  const hash = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 24);
+  return `ai:${scope}:${hash}`;
+}
+async function runCachedAiTask<T>(
+  key: string,
+  ttlSeconds: number,
+  worker: () => Promise<T>
+): Promise<{ data: T; hit: boolean }> {
+  const cached = await cacheService.get<T>(key);
+  if (cached !== null && cached !== undefined) {
+    return { data: cached, hit: true };
+  }
+  const existing = aiInFlightMap.get(key);
+  if (existing) {
+    const data = (await existing) as T;
+    return { data, hit: true };
+  }
+  const promise = worker()
+    .then(async (result) => {
+      await cacheService.set(key, result, ttlSeconds);
+      return result;
+    })
+    .finally(() => {
+      aiInFlightMap.delete(key);
+    });
+  aiInFlightMap.set(key, promise);
+  const data = await promise;
+  return { data, hit: false };
+}
+
 async function callGeminiInteraction(params: {
   input: string | GeminiInputBlock[];
   systemInstruction?: string;
@@ -2311,6 +2611,7 @@ async function callGeminiInteraction(params: {
   };
   thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
   fastFirst?: boolean;
+  timeoutMs?: number;
 }): Promise<string> {
   if (!isGeminiConfigured()) {
     const err: any = new Error(
@@ -2320,7 +2621,10 @@ async function callGeminiInteraction(params: {
     throw err;
   }
 
-  const candidateModels = params.fastFirst ? GEMINI_FAST_MODELS : GEMINI_CANDIDATE_MODELS;
+  // Prefer gemini-3.5-flash-lite for structured JSON calls (fast ~2-5s vs gemini-helium hangs on JSON schemas)
+  const useFastFirst = Boolean(params.fastFirst || params.responseFormat?.mime_type === 'application/json');
+  const candidateModels = useFastFirst ? GEMINI_FAST_MODELS : GEMINI_CANDIDATE_MODELS;
+  const perModelTimeoutMs = params.timeoutMs || (useFastFirst ? 12_000 : 22_000);
   let lastErr: any = null;
   for (const model of candidateModels) {
     try {
@@ -2339,7 +2643,11 @@ async function callGeminiInteraction(params: {
         requestBody.generation_config = { thinking_level: params.thinkingLevel };
       }
 
-      const interaction = await getAiClient().interactions.create(requestBody as any);
+      const interaction = await withTimeout(
+        () => getAiClient().interactions.create(requestBody as any),
+        perModelTimeoutMs,
+        `gemini_${model}`
+      );
       const outputText = interaction.output_text?.trim();
       if (outputText) {
         return outputText;
@@ -2353,14 +2661,14 @@ async function callGeminiInteraction(params: {
         cleanErr.status = formatted.status;
         throw cleanErr;
       }
-      console.warn(`Gemini model ${model} failed, trying fallback:`, formatted.message);
+      logger.info('gemini_model_fallback', { model, reason: formatted.message });
       lastErr = err;
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 80));
     }
   }
   const finalFormatted = formatGeminiServerError(lastErr);
   const finalErr: any = new Error(finalFormatted.message);
-  finalErr.status = finalFormatted.status;
+  finalErr.status = lastErr?.name === 'TimeoutError' ? 504 : finalFormatted.status;
   throw finalErr;
 }
 
@@ -2566,204 +2874,250 @@ app.post('/api/ai/tutor', async (req: Request, res: Response) => {
       thinkingLevel: isFastMode ? 'minimal' : mode === 'detailed' || mode === 'calculation' || mode === 'human_calc' ? 'medium' : 'low',
     });
 
+    if (res.headersSent) return;
     return res.json({
       text: humanizeAIText(rawText || 'No response generated.'),
     });
   } catch (error: any) {
     console.error('AI Tutor error:', error);
+    if (res.headersSent) return;
     return res.status(error?.status || 500).json({
       error: error?.message || 'Failed to generate tutor explanation.',
     });
   }
 });
 
-// 2. AI Flashcard Generator Endpoint (Supports Human-Style Calculation Flashcards)
+// 2. AI Flashcard Generator Endpoint (Supports Human-Style Calculation Flashcards, Cached & Deduplicated)
 app.post('/api/ai/flashcards', async (req: Request, res: Response) => {
   try {
-    const { topic, subject, chapter, count = 5, notesText, type = 'concept', isCalculation } = req.body;
-
-    const isCalcMode = isCalculation || type === 'calculation';
-
-    let prompt = '';
-    let systemInstruction = '';
-
-    if (isCalcMode) {
-      prompt = `Generate ${count} HUMAN-STYLE CALCULATION FLASHCARDS (मानव शैली गणना फ्लैशकार्ड्स) for:
-Subject: ${subject || 'Physics/Math'}
-Chapter: ${chapter || 'Numerical Applications'}
-Topic: ${topic || 'Formulas & Problem Solving'}
-${notesText ? `Reference Material:\n${notesText}` : ''}
-
-CRITICAL RULES FOR CALCULATION FLASHCARDS:
-1. Each card's 'question' must be a realistic numerical problem with specific given values and units (e.g. "A 5 kg block is accelerated from 2 m/s to 8 m/s over 3 seconds. Find the net force acting on it.").
-2. The 'answer' must be a complete HUMAN-STYLE STEP-BY-STEP CALCULATION:
-   - Given values & S.I. conversions
-   - Formula used
-   - Human scratchpad arithmetic breakdown (substitutions, reductions, operations)
-   - Final answer with units: Final Answer: [Value] [Units]
-3. The 'concept' must name the underlying law/formula in human symbols.
-4. 'stepByStepCalculation' must be an array of 3-5 concise arithmetic step strings illustrating the human pen-and-paper working using real human symbols (×, ÷, ², ³, √, π, θ, →, H₂O) and zero LaTeX/Markdown.`;
-
-      systemInstruction = `You are an elite academic instructor creating practical, high-impact numerical calculation flashcards with clear step-by-step human calculation workings.${HUMAN_OUTPUT_RULES}`;
-    } else {
-      prompt = `Generate ${count} high-yield revision flashcards for:
-Subject: ${subject || 'General'}
-Chapter: ${chapter || 'Core Concepts'}
-Topic: ${topic || 'Key Principles'}
-${notesText ? `Reference Material:\n${notesText}` : ''}
-
-Each flashcard must test a single core definition, formula, rule, or mechanism. Write in simple human language with textbook symbols (no LaTeX or Markdown).`;
-
-      systemInstruction = `You generate high-retention educational flashcards. Keep questions punchy and answers clear, concise, and focused.${HUMAN_OUTPUT_RULES}`;
-    }
-
-    const rawText = await callGeminiInteraction({
-      systemInstruction,
-      input: prompt,
-      thinkingLevel: 'low',
-      responseFormat: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            flashcards: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  question: { type: 'string' },
-                  answer: { type: 'string' },
-                  concept: { type: 'string' },
-                  difficulty: { type: 'string', enum: ['Easy', 'Medium', 'Hard'] },
-                  stepByStepCalculation: {
-                    type: 'array',
-                    items: { type: 'string' },
-                  },
-                },
-                required: ['question', 'answer', 'concept', 'difficulty'],
-              },
-            },
-          },
-          required: ['flashcards'],
-        },
-      },
+    const rawTopic = typeof req.body?.topic === 'string' ? req.body.topic.trim().slice(0, 200) : '';
+    const rawSubject = typeof req.body?.subject === 'string' ? req.body.subject.trim().slice(0, 120) : '';
+    const rawChapter = typeof req.body?.chapter === 'string' ? req.body.chapter.trim().slice(0, 160) : '';
+    const count = Math.max(1, Math.min(15, Number(req.body?.count) || 5));
+    const trimmedNotes = typeof req.body?.notesText === 'string' && req.body.notesText.trim()
+      ? req.body.notesText.trim().slice(0, 1800)
+      : '';
+    const isCalcMode = Boolean(req.body?.isCalculation || req.body?.type === 'calculation');
+    const cacheKey = buildAiCacheKey('flashcards', {
+      topic: rawTopic,
+      subject: rawSubject,
+      chapter: rawChapter,
+      count,
+      isCalcMode,
+      notes: trimmedNotes,
     });
 
-    const parsedContainer = parseJsonSafely<any>(rawText, []);
-    const parsedRaw = Array.isArray(parsedContainer)
-      ? parsedContainer
-      : Array.isArray(parsedContainer?.flashcards)
-      ? parsedContainer.flashcards
-      : [];
-    const parsed = Array.isArray(parsedRaw)
-      ? parsedRaw.map((card) => ({
-          ...card,
-          question: humanizeAIText(card?.question),
-          answer: humanizeAIText(card?.answer),
-          concept: humanizeAIText(card?.concept),
-          stepByStepCalculation: Array.isArray(card?.stepByStepCalculation)
-            ? card.stepByStepCalculation.map((s: any) => humanizeAIText(String(s || '')))
-            : undefined,
-        }))
-      : [];
+    const { data: parsed, hit } = await runCachedAiTask(cacheKey, 600, async () => {
+      let prompt = '';
+      let systemInstruction = '';
+
+      if (isCalcMode) {
+        prompt = `Generate ${count} HUMAN-STYLE CALCULATION FLASHCARDS (मानव शैली गणना फ्लैशकार्ड्स) for:
+Subject: ${rawSubject || 'Physics/Math'}
+Chapter: ${rawChapter || 'Numerical Applications'}
+Topic: ${rawTopic || 'Formulas & Problem Solving'}
+${trimmedNotes ? `Reference Material:\n${trimmedNotes}` : ''}
+
+CRITICAL RULES:
+1. 'question': realistic short numerical problem with given values and units.
+2. 'answer': concise step-by-step calculation (Given, Formula, arithmetic steps, Final Answer with units).
+3. 'concept': underlying law/formula name.
+4. 'stepByStepCalculation': 3-4 short arithmetic step strings using plain symbols (×, ÷, ², ³, √, π, θ, →) and zero LaTeX/Markdown.`;
+
+        systemInstruction = `You are an elite academic instructor creating fast, crisp, accurate numerical calculation flashcards.${HUMAN_OUTPUT_RULES}`;
+      } else {
+        prompt = `Generate ${count} high-yield revision flashcards for:
+Subject: ${rawSubject || 'General'}
+Chapter: ${rawChapter || 'Core Concepts'}
+Topic: ${rawTopic || 'Key Principles'}
+${trimmedNotes ? `Reference Material:\n${trimmedNotes}` : ''}
+
+Each card tests one core definition, formula, rule, or mechanism. Keep questions punchy and answers concise (1-3 crisp lines) using plain textbook symbols (no LaTeX or Markdown).`;
+
+        systemInstruction = `You generate fast, high-retention educational flashcards. Keep every answer concise and clear.${HUMAN_OUTPUT_RULES}`;
+      }
+
+      const rawText = await callGeminiInteraction({
+        systemInstruction,
+        input: prompt,
+        fastFirst: true,
+        timeoutMs: 12_000,
+        thinkingLevel: 'minimal',
+        responseFormat: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              flashcards: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    question: { type: 'string' },
+                    answer: { type: 'string' },
+                    concept: { type: 'string' },
+                    difficulty: { type: 'string', enum: ['Easy', 'Medium', 'Hard'] },
+                    stepByStepCalculation: {
+                      type: 'array',
+                      items: { type: 'string' },
+                    },
+                  },
+                  required: ['question', 'answer', 'concept', 'difficulty'],
+                },
+              },
+            },
+            required: ['flashcards'],
+          },
+        },
+      });
+
+      const parsedContainer = parseJsonSafely<any>(rawText, []);
+      const parsedRaw = Array.isArray(parsedContainer)
+        ? parsedContainer
+        : Array.isArray(parsedContainer?.flashcards)
+        ? parsedContainer.flashcards
+        : [];
+      return Array.isArray(parsedRaw)
+        ? parsedRaw.map((card) => ({
+            ...card,
+            question: humanizeAIText(card?.question),
+            answer: humanizeAIText(card?.answer),
+            concept: humanizeAIText(card?.concept),
+            stepByStepCalculation: Array.isArray(card?.stepByStepCalculation)
+              ? card.stepByStepCalculation.map((s: any) => humanizeAIText(String(s || '')))
+              : undefined,
+          }))
+        : [];
+    });
+
+    if (res.headersSent) return;
+    res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
     return res.json({ flashcards: parsed });
   } catch (error: any) {
-    console.error('AI Flashcards error:', error);
+    logger.error('ai_flashcards_error', { message: error?.message || String(error) });
+    if (res.headersSent) return;
     return res.status(error?.status || 500).json({
       error: error?.message || 'Failed to generate flashcards.',
     });
   }
 });
 
-// 3. AI Quiz Generator Endpoint (Supports Human-Style Calculation Quizzes)
+// 3. AI Quiz Generator Endpoint (Supports Human-Style Calculation Quizzes, Cached & Deduplicated)
 app.post('/api/ai/quiz', async (req: Request, res: Response) => {
   try {
-    const { topic, subject, chapter, count = 5, notesText, type = 'concept', isCalculation } = req.body;
-
-    const isCalcMode = isCalculation || type === 'calculation';
-    const refNotes = typeof notesText === 'string' && notesText.trim() ? `\nReference Explanation / Source Notes:\n${notesText.trim().slice(0, 2200)}\n` : '';
-
-    let prompt = '';
-    let systemInstruction = '';
-
-    if (isCalcMode) {
-      prompt = `Generate a ${count}-question HUMAN-STYLE CALCULATION QUIZ (संख्यात्मक गणना परीक्षा) for:
-Subject: ${subject || 'Physics / Chemistry / Mathematics'}
-Chapter: ${chapter || 'Core Problem Solving'}
-Topic: ${topic || 'Numerical Calculations'}${refNotes}
-
-CRITICAL RULES FOR CALCULATION QUIZZES:
-1. Every question must be a quantitative numerical problem with concrete numbers and units.
-2. Provide exactly 4 options with appropriate units (include 1 correct option and 3 plausible calculation traps such as forgotten unit conversion, sign error, or skipped factor).
-3. The 'explanation' MUST be a complete HUMAN-STYLE STEP-BY-STEP CALCULATION:
-   - 📌 Given values & S.I. conversions
-   - 📐 Formula used
-   - ✍️ Step-by-step arithmetic working (substitutions, reductions, calculation)
-   - 🎯 Final Answer
-   - 💡 Why common calculation trap options fail.`;
-
-      systemInstruction = `You are an educational assessment expert creating accurate, realistic quantitative calculation MCQ exams with rigorous human step-by-step solution breakdowns.${HUMAN_OUTPUT_RULES}`;
-    } else {
-      prompt = `Generate a ${count}-question multiple choice quiz (MCQ) for:
-Subject: ${subject || 'General Science'}
-Chapter: ${chapter || 'Core Syllabus'}
-Topic: ${topic || 'Concepts'}${refNotes}
-
-Each question must have exactly 4 plausible options, one correct option index (0, 1, 2, or 3), and a thorough explanation explaining why the correct choice is right and others are incorrect. Write in simple human language with textbook symbols (no LaTeX or Markdown).`;
-
-      systemInstruction = `You are an educational assessment expert creating accurate, fair, high-school and college prep MCQ questions.${HUMAN_OUTPUT_RULES}`;
-    }
-
-    const rawText = await callGeminiInteraction({
-      systemInstruction,
-      input: prompt,
-      thinkingLevel: 'low',
-      responseFormat: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            questions: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  question: { type: 'string' },
-                  options: {
-                    type: 'array',
-                    items: { type: 'string' },
-                  },
-                  correctOption: { type: 'integer' },
-                  explanation: { type: 'string' },
-                },
-                required: ['question', 'options', 'correctOption', 'explanation'],
-              },
-            },
-          },
-          required: ['questions'],
-        },
-      },
+    const rawTopic = typeof req.body?.topic === 'string' ? req.body.topic.trim().slice(0, 200) : '';
+    const rawSubject = typeof req.body?.subject === 'string' ? req.body.subject.trim().slice(0, 120) : '';
+    const rawChapter = typeof req.body?.chapter === 'string' ? req.body.chapter.trim().slice(0, 160) : '';
+    const count = Math.max(1, Math.min(20, Number(req.body?.count) || 5));
+    const isCalcMode = Boolean(req.body?.isCalculation || req.body?.type === 'calculation');
+    const trimmedNotes = typeof req.body?.notesText === 'string' && req.body.notesText.trim()
+      ? req.body.notesText.trim().slice(0, 1800)
+      : '';
+    const cacheKey = buildAiCacheKey('quiz', {
+      topic: rawTopic,
+      subject: rawSubject,
+      chapter: rawChapter,
+      count,
+      isCalcMode,
+      notes: trimmedNotes,
     });
 
-    const parsedContainer = parseJsonSafely<any>(rawText, []);
-    const parsedRaw = Array.isArray(parsedContainer)
-      ? parsedContainer
-      : Array.isArray(parsedContainer?.questions)
-      ? parsedContainer.questions
-      : [];
-    const parsed = Array.isArray(parsedRaw)
-      ? parsedRaw.map((q) => ({
-          ...q,
-          question: humanizeAIText(q?.question),
-          options: Array.isArray(q?.options) ? q.options.map((o: any) => humanizeAIText(String(o || ''))) : [],
-          explanation: humanizeAIText(q?.explanation),
-        }))
-      : [];
+    const { data: parsed, hit } = await runCachedAiTask(cacheKey, 600, async () => {
+      const refNotes = trimmedNotes ? `\nReference Notes:\n${trimmedNotes}\n` : '';
+      let prompt = '';
+      let systemInstruction = '';
+
+      if (isCalcMode) {
+        prompt = `Generate a ${count}-question HUMAN-STYLE CALCULATION QUIZ for:
+Subject: ${rawSubject || 'Physics / Chemistry / Mathematics'}
+Chapter: ${rawChapter || 'Core Problem Solving'}
+Topic: ${rawTopic || 'Numerical Calculations'}${refNotes}
+
+RULES:
+1. Quantitative numerical MCQs with concrete numbers and units.
+2. Exactly 4 options with units (1 correct + 3 plausible trap options).
+3. Concise step-by-step 'explanation': Given, Formula, arithmetic steps, Final Answer.`;
+
+        systemInstruction = `You are an assessment expert creating fast, accurate quantitative calculation MCQs with concise human step-by-step solutions.${HUMAN_OUTPUT_RULES}`;
+      } else {
+        prompt = `Generate a ${count}-question multiple choice quiz (MCQ) for:
+Subject: ${rawSubject || 'General Science'}
+Chapter: ${rawChapter || 'Core Syllabus'}
+Topic: ${rawTopic || 'Concepts'}${refNotes}
+
+Each question must have exactly 4 plausible options, one correct option index (0, 1, 2, or 3), and a brief 1-2 sentence explanation. Use plain textbook symbols (no LaTeX or Markdown).`;
+
+        systemInstruction = `You are an assessment expert creating fast, accurate, high-school and college prep MCQ questions.${HUMAN_OUTPUT_RULES}`;
+      }
+
+      const rawText = await callGeminiInteraction({
+        systemInstruction,
+        input: prompt,
+        fastFirst: true,
+        timeoutMs: 12_000,
+        thinkingLevel: 'minimal',
+        responseFormat: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              questions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    question: { type: 'string' },
+                    options: {
+                      type: 'array',
+                      items: { type: 'string' },
+                    },
+                    correctOption: { type: 'integer' },
+                    explanation: { type: 'string' },
+                  },
+                  required: ['question', 'options', 'correctOption', 'explanation'],
+                },
+              },
+            },
+            required: ['questions'],
+          },
+        },
+      });
+
+      const parsedContainer = parseJsonSafely<any>(rawText, []);
+      const parsedRaw = Array.isArray(parsedContainer)
+        ? parsedContainer
+        : Array.isArray(parsedContainer?.questions)
+        ? parsedContainer.questions
+        : [];
+      return Array.isArray(parsedRaw)
+        ? parsedRaw
+            .map((q) => {
+              const options = Array.isArray(q?.options)
+                ? q.options.map((o: any) => humanizeAIText(String(o || ''))).filter(Boolean)
+                : [];
+              const rawIdx = Number(q?.correctOption);
+              const correctOption =
+                Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < options.length ? rawIdx : 0;
+              return {
+                ...q,
+                question: humanizeAIText(q?.question),
+                options,
+                correctOption,
+                explanation: humanizeAIText(q?.explanation),
+              };
+            })
+            .filter((q) => q.question && q.options.length >= 2)
+        : [];
+    });
+
+    if (res.headersSent) return;
+    res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
     return res.json({ questions: parsed });
   } catch (error: any) {
-    console.error('AI Quiz error:', error);
+    logger.error('ai_quiz_error', { message: error?.message || String(error) });
+    if (res.headersSent) return;
     return res.status(error?.status || 500).json({
       error: error?.message || 'Failed to generate quiz.',
     });
@@ -2799,10 +3153,12 @@ app.post('/api/ai/transcribe', async (req: Request, res: Response) => {
       ],
       store: false,
     });
+    if (res.headersSent) return;
     return res.json({ transcription: interaction.output_text?.trim() || '' });
   } catch (error: any) {
     const formatted = formatGeminiServerError(error);
     console.error('Gemini transcribe error:', formatted.message);
+    if (res.headersSent) return;
     return res.status(formatted.status).json({
       error: formatted.message,
     });
@@ -2850,6 +3206,7 @@ app.post('/api/ai/tts', async (req: Request, res: Response) => {
       },
       store: false,
     });
+    if (res.headersSent) return;
     const audio = interaction.output_audio;
     if (!audio?.data) {
       return res.status(502).json({ error: 'Gemini TTS returned no audio.', fallback: 'browser' });
@@ -2858,6 +3215,7 @@ app.post('/api/ai/tts', async (req: Request, res: Response) => {
   } catch (error: any) {
     const formatted = formatGeminiServerError(error);
     console.error('Gemini TTS error:', formatted.message);
+    if (res.headersSent) return;
     return res.status(formatted.status).json({
       error: formatted.message,
       fallback: 'browser',
@@ -2905,12 +3263,81 @@ interface ServerAuditLog {
   createdAt: string;
 }
 
+const LIFECYCLE_STORE_FILE = path.join(DATA_DIR, 'lifecycle_store.json');
 const classLifecycleMap = new Map<string, ServerClassLifecycle>();
 const classEventsLog: ServerLiveEvent[] = [];
 const generatedNotesCache = new Map<string, any>();
 const notificationDedupSet = new Set<string>();
 const serverAuditLogs: ServerAuditLog[] = [];
 const recordingMetaMap = new Map<string, { id: string; status: string; updatedAt: string }>();
+
+let lifecycleFlushTimer: NodeJS.Timeout | null = null;
+function scheduleLifecyclePersist() {
+  if (lifecycleFlushTimer) return;
+  lifecycleFlushTimer = setTimeout(() => {
+    lifecycleFlushTimer = null;
+    persistLifecycleStore();
+  }, 500);
+  lifecycleFlushTimer.unref?.();
+}
+
+function loadPersistedLifecycleStore() {
+  try {
+    const parsed = readJsonWithRollback<any>(LIFECYCLE_STORE_FILE, null);
+    if (!parsed || typeof parsed !== 'object') return;
+    if (Array.isArray(parsed.lifecycles)) {
+      for (const lc of parsed.lifecycles) {
+        if (!lc || !lc.classId) continue;
+        classLifecycleMap.set(String(lc.classId), {
+          ...lc,
+          activeParticipants: new Set<string>([]),
+          attendance: lc.attendance && typeof lc.attendance === 'object' ? lc.attendance : {},
+        });
+      }
+    }
+    if (Array.isArray(parsed.recordings)) {
+      for (const r of parsed.recordings) {
+        if (r && r.id) recordingMetaMap.set(String(r.id), r);
+      }
+    }
+    if (Array.isArray(parsed.notes)) {
+      for (const [k, v] of parsed.notes) {
+        if (k && v) generatedNotesCache.set(String(k), v);
+      }
+    }
+    if (Array.isArray(parsed.auditLogs)) {
+      serverAuditLogs.length = 0;
+      serverAuditLogs.push(...parsed.auditLogs.slice(0, 300));
+    }
+    if (Array.isArray(parsed.events)) {
+      classEventsLog.length = 0;
+      classEventsLog.push(...parsed.events.slice(-500));
+    }
+  } catch (err) {
+    logger.warn('lifecycle_store_load_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+function persistLifecycleStore() {
+  try {
+    const payload = {
+      lifecycles: Array.from(classLifecycleMap.values()).map((lc) => ({
+        ...lc,
+        activeParticipants: undefined,
+      })),
+      recordings: Array.from(recordingMetaMap.values()),
+      notes: Array.from(generatedNotesCache.entries()),
+      auditLogs: serverAuditLogs.slice(0, 300),
+      events: classEventsLog.slice(-500),
+    };
+    writeJsonAtomic(LIFECYCLE_STORE_FILE, payload);
+  } catch (err) {
+    logger.warn('lifecycle_store_persist_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+loadPersistedLifecycleStore();
+reconcileLiveClassesWithLifecycle(classLifecycleMap);
 
 function emitClassEvent(event: string, classId: string, actorId?: string, payload?: any): ServerLiveEvent {
   const rec: ServerLiveEvent = {
@@ -2923,6 +3350,7 @@ function emitClassEvent(event: string, classId: string, actorId?: string, payloa
   };
   classEventsLog.push(rec);
   if (classEventsLog.length > 500) classEventsLog.splice(0, classEventsLog.length - 500);
+  scheduleLifecyclePersist();
   return rec;
 }
 
@@ -2934,6 +3362,7 @@ function recordAudit(entry: Omit<ServerAuditLog, 'id' | 'createdAt'>): ServerAud
   };
   serverAuditLogs.unshift(rec);
   if (serverAuditLogs.length > 300) serverAuditLogs.pop();
+  scheduleLifecyclePersist();
   return rec;
 }
 
@@ -2962,6 +3391,7 @@ function resolveRequesterRole(req: Request): { role: 'admin' | 'teacher' | 'stud
       return { role: sess.role, uid: sess.uid, name: sess.displayName };
     }
     activeSessions.delete(token);
+    savePersistedSessions();
   }
   if (token && studentHandoffSessions.has(token)) {
     const sess = studentHandoffSessions.get(token)!;
@@ -2969,6 +3399,7 @@ function resolveRequesterRole(req: Request): { role: 'admin' | 'teacher' | 'stud
       return { role: 'student', uid: sess.uid, name: sess.displayName };
     }
     studentHandoffSessions.delete(token);
+    savePersistedSessions();
   }
   // Never trust client-supplied role headers or body fields for privilege elevation
   return {
@@ -2978,6 +3409,27 @@ function resolveRequesterRole(req: Request): { role: 'admin' | 'teacher' | 'stud
       : 'anonymous',
     name: typeof req.body?.userName === 'string' ? req.body.userName.slice(0, 60) : 'Student',
   };
+}
+
+function resolveRequesterClassLevel(req: Request): string {
+  const { token } = extractSessionToken(req);
+  if (token && studentHandoffSessions.has(token)) {
+    const sess = studentHandoffSessions.get(token)!;
+    if (sess.expiresAt > Date.now() && sess.grade) {
+      return sess.grade;
+    }
+  }
+  if (token && activeSessions.has(token)) {
+    const sess = activeSessions.get(token)!;
+    if (sess.expiresAt > Date.now() && sess.role === 'teacher') {
+      const snap = teacherAssignmentService.getTeacherPermissionSnapshot(sess.uid);
+      const active =
+        (sess.activeAssignmentId && snap.assignments.find((a) => a.id === sess.activeAssignmentId)) ||
+        snap.assignments[0];
+      if (active?.classLevel) return active.classLevel;
+    }
+  }
+  return '';
 }
 
 // 1. System Health, Readiness & Observability Probes
@@ -3111,6 +3563,7 @@ app.post('/api/ops/backups/restore', (req: Request, res: Response) => {
   try {
     const result = backupManager.restoreSnapshot(snapshotId);
     loadPersistedLiveClasses();
+    reconcileLiveClassesWithLifecycle(classLifecycleMap);
     void cacheService.invalidatePrefix('live:classes');
     return res.json({ success: true, ...result });
   } catch (err: any) {
@@ -3156,6 +3609,23 @@ app.post('/api/classes/:id/start', (req: Request, res: Response) => {
   const item = getOrCreateLifecycle(classId);
   const nowIso = new Date().toISOString();
   const existingServer = serverLiveClasses.find((c) => c.id === classId);
+
+  // Terminal-state guard: never allow an already-ended or cancelled class to flip back to LIVE
+  const effectiveStatus = isTerminalClassStatus(existingServer?.status)
+    ? existingServer.status
+    : isTerminalClassStatus(item.status)
+    ? item.status
+    : null;
+  if (effectiveStatus) {
+    return res.json({
+      success: true,
+      alreadyEnded: true,
+      status: effectiveStatus,
+      classId,
+      liveClass: existingServer,
+    });
+  }
+
   const patch: Record<string, any> = {
     status: 'LIVE',
     actualStartedAt: existingServer?.actualStartedAt || nowIso,
@@ -3163,7 +3633,12 @@ app.post('/api/classes/:id/start', (req: Request, res: Response) => {
   };
   if (req.body?.title) patch.title = String(req.body.title);
   if (req.body?.subjectName) patch.subjectName = String(req.body.subjectName);
+  if (req.body?.subjectId) patch.subjectId = String(req.body.subjectId);
+  if (req.body?.subjectFolderId) patch.subjectFolderId = String(req.body.subjectFolderId);
+  if (req.body?.chapterFolderId) patch.chapterFolderId = String(req.body.chapterFolderId);
+  if (req.body?.chapterTitle) patch.chapterTitle = String(req.body.chapterTitle);
   if (req.body?.classLevel) patch.classLevel = String(req.body.classLevel);
+  if (req.body?.batchId) patch.batchId = String(req.body.batchId);
   if (req.body?.userName) patch.teacherName = String(req.body.userName);
   upsertServerLiveClass(classId, patch);
 
@@ -3173,6 +3648,7 @@ app.post('/api/classes/:id/start', (req: Request, res: Response) => {
   item.status = 'LIVE';
   item.startTime = nowIso;
   item.updatedAt = nowIso;
+  persistLifecycleStore();
   const ev = emitClassEvent('class.started', classId, actor.uid, { startedAt: item.startTime });
   recordAudit({
     action: 'class.started',
@@ -3235,16 +3711,20 @@ app.post('/api/classes/:id/end', (req: Request, res: Response) => {
   }
   const classId = String(req.params.id);
   const item = getOrCreateLifecycle(classId);
+  const existingServer = serverLiveClasses.find((c) => c.id === classId);
   const nowIso = new Date().toISOString();
-  item.status = 'ENDED';
-  item.endTime = nowIso;
+  const nextStatus = existingServer?.recordingUrl ? 'AVAILABLE' : 'ENDED';
+  item.status = nextStatus;
+  item.endTime = item.endTime || nowIso;
   item.updatedAt = nowIso;
   item.activeParticipants.clear();
   upsertServerLiveClass(classId, {
-    status: 'ENDED',
-    actualEndedAt: nowIso,
+    status: nextStatus,
+    actualEndedAt: existingServer?.actualEndedAt || nowIso,
     updatedAt: nowIso,
   });
+  liveDvrEngine.markEnded(classId, nextStatus);
+  persistLifecycleStore();
   const ev = emitClassEvent('class.ended', classId, actor.uid, { endedAt: item.endTime });
   recordAudit({
     action: 'class.ended',
@@ -3254,7 +3734,66 @@ app.post('/api/classes/:id/end', (req: Request, res: Response) => {
     targetType: 'liveClass',
     targetId: classId,
   });
-  return res.json({ success: true, status: 'ENDED', event: ev });
+  return res.json({
+    success: true,
+    status: nextStatus,
+    event: ev,
+    liveClass: serverLiveClasses.find((c) => c.id === classId),
+  });
+});
+
+app.patch('/api/classes/:id', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'teacher' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Only teachers or admins can edit or reschedule classes.' });
+  }
+  const classId = String(req.params.id || '').trim();
+  if (!classId) return res.status(400).json({ error: 'Invalid classId.' });
+  const allowed = ['title', 'description', 'scheduledDate', 'scheduledStartAt', 'scheduledEndAt', 'expectedDurationMinutes', 'chapterTitle', 'classType', 'status', 'recordingStatus', 'stageLayout', 'stageLocked', 'dvrEnabled'];
+  const patch: Record<string, any> = { updatedAt: new Date().toISOString() };
+  for (const key of allowed) {
+    if (req.body?.[key] !== undefined) patch[key] = req.body[key];
+  }
+  upsertServerLiveClass(classId, patch);
+  const lc = getOrCreateLifecycle(classId);
+  if (patch.title) lc.title = String(patch.title).slice(0, 140);
+  if (patch.status) lc.status = String(patch.status);
+  lc.updatedAt = patch.updatedAt;
+  scheduleLifecyclePersist();
+  recordAudit({
+    action: 'class.updated',
+    actorId: actor.uid,
+    actorName: actor.name,
+    actorRole: actor.role,
+    targetType: 'liveClass',
+    targetId: classId,
+    details: patch.title || patch.status || 'Updated class metadata',
+  });
+  return res.json({ success: true, liveClass: serverLiveClasses.find((c) => c.id === classId) });
+});
+
+app.post('/api/classes/:id/cancel', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'teacher' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Only teachers or admins can cancel classes.' });
+  }
+  const classId = String(req.params.id || '').trim();
+  const nowIso = new Date().toISOString();
+  upsertServerLiveClass(classId, { status: 'CANCELLED', updatedAt: nowIso });
+  const lc = getOrCreateLifecycle(classId);
+  lc.status = 'CANCELLED';
+  lc.updatedAt = nowIso;
+  scheduleLifecyclePersist();
+  const ev = emitClassEvent('class.cancelled', classId, actor.uid, { reason: String(req.body?.reason || '').slice(0, 200) });
+  recordAudit({
+    action: 'class.cancelled',
+    actorId: actor.uid,
+    actorName: actor.name,
+    actorRole: actor.role,
+    targetType: 'liveClass',
+    targetId: classId,
+  });
+  return res.json({ success: true, status: 'CANCELLED', event: ev, liveClass: serverLiveClasses.find((c) => c.id === classId) });
 });
 
 // Persist recording metadata (status, URL, duration, published status) on server store
@@ -3271,6 +3810,12 @@ app.post('/api/classes/:id/recording', (req: Request, res: Response) => {
     patch.recordingDurationSeconds = req.body.recordingDurationSeconds;
   }
   if (req.body?.status) patch.status = String(req.body.status);
+  else if (patch.recordingStatus === 'READY' && patch.recordingUrl) {
+    const existing = serverLiveClasses.find((c) => c.id === classId);
+    if (existing && (existing.status === 'ENDED' || existing.status === 'PROCESSING')) {
+      patch.status = 'AVAILABLE';
+    }
+  }
   if (req.body?.publishedAt) patch.publishedAt = String(req.body.publishedAt);
   upsertServerLiveClass(classId, patch);
   return res.json({ success: true, liveClass: serverLiveClasses.find((c) => c.id === classId) });
@@ -3485,7 +4030,7 @@ app.post('/api/notes/generate', async (req: Request, res: Response) => {
     }
 
     const prompt = [
-      `Create comprehensive, accurate academic lecture notes that reflect the ENTIRE live class for Indian Class 9-12 / JEE / NEET students.`,
+      `Create crisp, accurate, structured academic lecture notes reflecting this live class for Indian Class 9-12 / JEE / NEET students.`,
       `Lecture Title: ${String(title).slice(0, 140)}`,
       `Subject: ${String(subject || 'Science').slice(0, 60)}`,
       chapter ? `Chapter: ${String(chapter).slice(0, 100)}` : '',
@@ -3494,23 +4039,25 @@ app.post('/api/notes/generate', async (req: Request, res: Response) => {
         ? `Session Length: ~${Math.max(1, Math.round(Number(recordingDurationSeconds) / 60))} minutes`
         : '',
       transcript
-        ? `Spoken Live Lecture Transcript (captured during class):\n${String(transcript).slice(0, 8000)}`
+        ? `Spoken Live Lecture Transcript:\n${String(transcript).slice(0, 5000)}`
         : '',
       boardSummary
-        ? `Teacher Written Whiteboard Notes (all pages):\n${String(boardSummary).slice(0, 5000)}`
+        ? `Teacher Whiteboard Notes:\n${String(boardSummary).slice(0, 3500)}`
         : '',
-      qaList ? `Student Q&A / Doubts Raised:\n${String(qaList).slice(0, 2500)}` : '',
-      pollsSummary ? `Live Polls & Class Understanding:\n${String(pollsSummary).slice(0, 1500)}` : '',
-      chatHighlights ? `Key Class Chat Messages:\n${String(chatHighlights).slice(0, 2000)}` : '',
-      `Integrate everything actually taught in the transcript, whiteboard, Q&A, and polls. Do NOT invent fake timestamps or contradict what the teacher explained. Keep formulas crystal clear.`,
+      qaList ? `Student Q&A / Doubts:\n${String(qaList).slice(0, 1800)}` : '',
+      pollsSummary ? `Live Polls:\n${String(pollsSummary).slice(0, 1000)}` : '',
+      chatHighlights ? `Key Class Chat Messages:\n${String(chatHighlights).slice(0, 1200)}` : '',
+      `Integrate what was actually taught. Keep each bullet concise and formulas crystal clear. Do NOT invent fake timestamps.`,
     ]
       .filter(Boolean)
       .join('\n\n');
 
     const rawText = await callGeminiInteraction({
-      systemInstruction: `You are an expert NCERT / JEE / NEET teacher preparing clear, accurate post-class lecture notes.${HUMAN_OUTPUT_RULES}`,
+      systemInstruction: `You are an expert NCERT / JEE / NEET teacher preparing clear, concise, accurate post-class lecture notes.${HUMAN_OUTPUT_RULES}`,
       input: prompt,
-      thinkingLevel: 'medium',
+      fastFirst: true,
+      timeoutMs: 22_000,
+      thinkingLevel: 'minimal',
       responseFormat: {
         type: 'text',
         mime_type: 'application/json',
@@ -3541,6 +4088,7 @@ app.post('/api/notes/generate', async (req: Request, res: Response) => {
       },
     });
 
+    if (res.headersSent) return;
     if (!rawText) {
       return res.status(502).json({ error: 'AI service returned empty notes output.' });
     }
@@ -3572,10 +4120,12 @@ app.post('/api/notes/generate', async (req: Request, res: Response) => {
     };
     generatedNotesCache.set(String(classId), record);
     emitClassEvent('notes.completed', String(classId), actor.uid, { noteId: record.id });
+    if (res.headersSent) return;
     return res.json({ success: true, notes: record });
   } catch (err: any) {
     const formatted = formatGeminiServerError(err);
     console.error('AI lecture notes error:', formatted.message);
+    if (res.headersSent) return;
     return res.status(formatted.status).json({ error: formatted.message });
   }
 });
@@ -3596,8 +4146,11 @@ app.post('/api/notes/smart-board', async (req: Request, res: Response) => {
     const suggestionRaw = await callGeminiInteraction({
       systemInstruction: `You are an AI smart whiteboard assistant for a live teacher. Return concise, accurate plain human notes for teacher review before publishing to students.${HUMAN_OUTPUT_RULES}`,
       input: `Subject: ${String(subject || 'Science')}\nBoard Page: ${String(pageTitle || 'Page')}\n\nWhiteboard Content:\n${String(boardText).slice(0, 4000)}\n\nPlease:\n1. Clean and organize the key equations/formulas.\n2. Summarize the concept in 3-4 crisp revision bullets.\n3. Suggest 2 quick practice questions for students.`,
-      thinkingLevel: 'low',
+      fastFirst: true,
+      timeoutMs: 18_000,
+      thinkingLevel: 'minimal',
     });
+    if (res.headersSent) return;
     return res.json({
       success: true,
       suggestion: humanizeAIText(suggestionRaw || ''),
@@ -3605,6 +4158,7 @@ app.post('/api/notes/smart-board', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     console.error('AI Smart Board error:', err);
+    if (res.headersSent) return;
     return res.status(err?.status || 500).json({ error: err?.message || 'AI Smart Board request failed.' });
   }
 });
@@ -3634,6 +4188,7 @@ app.post('/api/notes/formula-ai', async (req: Request, res: Response) => {
       input: `Subject: ${String(subject || 'Science & Math').slice(0, 60)}\nTopic / Request: ${topic.slice(0, 300)}\nReturn 4 to 8 crisp, ready-to-stamp formulas with short labels.`,
       thinkingLevel: 'minimal',
       fastFirst: true,
+      timeoutMs: 16_000,
       responseFormat: {
         type: 'text',
         mime_type: 'application/json',
@@ -3658,6 +4213,7 @@ app.post('/api/notes/formula-ai', async (req: Request, res: Response) => {
       },
     });
 
+    if (res.headersSent) return;
     let parsed: any = null;
     try {
       parsed = JSON.parse(rawJson);
@@ -3685,6 +4241,7 @@ app.post('/api/notes/formula-ai', async (req: Request, res: Response) => {
   } catch (err: any) {
     const formatted = formatGeminiServerError(err);
     console.error('AI Formula Generator error:', formatted.message);
+    if (res.headersSent) return;
     return res.status(formatted.status).json({ error: formatted.message });
   }
 });
@@ -3775,6 +4332,7 @@ interface RelayAudioChunk {
 
 interface RoomRelayState {
   frame: RelayFrame | null;
+  dvrFrames: RelayFrame[];
   audioSeq: number;
   audioChunks: RelayAudioChunk[];
   updatedAt: number;
@@ -3785,6 +4343,9 @@ const MAX_RELAY_ROOMS = 50;
 const RELAY_FRAME_STALE_MS = 20_000;
 const RELAY_AUDIO_STALE_MS = 12_000;
 const RELAY_ROOM_IDLE_MS = 120_000;
+const RELAY_DVR_MAX_FRAMES = 90;
+const RELAY_DVR_MAX_BYTES = 5 * 1024 * 1024;
+const RELAY_DVR_SAMPLE_MS = 900;
 
 function pruneIdleRelayRooms() {
   const now = Date.now();
@@ -3831,6 +4392,7 @@ function getOrCreateRelayRoom(roomId: string): RoomRelayState | null {
   }
   const state: RoomRelayState = {
     frame: null,
+    dvrFrames: [],
     audioSeq: 0,
     audioChunks: [],
     updatedAt: Date.now(),
@@ -3864,19 +4426,44 @@ app.post(
       contentType === 'image/webp' || contentType === 'image/png' ? contentType : 'image/jpeg';
     const mode = String(req.query.mode || 'camera') === 'screen' ? 'screen' : 'camera';
     const now = Date.now();
-    room.frame = {
+    const frameRecord: RelayFrame = {
       buffer: buf,
       contentType: safeType,
       timestamp: now,
       senderName: actor.name,
       mode,
     };
+    room.frame = frameRecord;
+    const lastDvr = room.dvrFrames[room.dvrFrames.length - 1];
+    if (!lastDvr || now - lastDvr.timestamp >= RELAY_DVR_SAMPLE_MS) {
+      room.dvrFrames.push(frameRecord);
+      let totalBytes = room.dvrFrames.reduce((acc, f) => acc + f.buffer.length, 0);
+      while (
+        room.dvrFrames.length > RELAY_DVR_MAX_FRAMES ||
+        (room.dvrFrames.length > 5 && totalBytes > RELAY_DVR_MAX_BYTES)
+      ) {
+        const removed = room.dvrFrames.shift();
+        if (removed) totalBytes -= removed.buffer.length;
+      }
+    }
     room.updatedAt = now;
-    return res.json({ ok: true, timestamp: now, bytes: buf.length });
+    // Mirror live keyframe into disk-persisted full-session Live DVR (multi-hour rewind!)
+    try {
+      liveDvrEngine.appendFrame({
+        classId: roomId,
+        buffer: buf,
+        contentType: safeType,
+        mode,
+        ts: now,
+      });
+    } catch {
+      // Never break live relay if disk DVR write hits transient error
+    }
+    return res.json({ ok: true, timestamp: now, bytes: buf.length, dvrCount: room.dvrFrames.length });
   }
 );
 
-app.get('/api/live/relay/frame', (req: Request, res: Response) => {
+app.get('/api/live/relay/frame', async (req: Request, res: Response) => {
   const roomId = getSafeRoomId(req.query.roomId);
   if (!roomId) {
     return res.status(400).json({ error: 'Missing roomId.' });
@@ -3889,12 +4476,66 @@ app.get('/api/live/relay/frame', (req: Request, res: Response) => {
   if (since > 0 && room.frame.timestamp <= since) {
     return res.status(204).end();
   }
-  res.setHeader('Content-Type', room.frame.contentType);
+  const shaped = await resizeFrameForQuality(
+    room.frame.buffer,
+    room.frame.contentType,
+    req.query.quality,
+    `relay:${roomId}:${room.frame.timestamp}`
+  );
+  res.setHeader('Content-Type', shaped.contentType);
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('X-Relay-Timestamp', String(room.frame.timestamp));
   res.setHeader('X-Relay-Mode', room.frame.mode);
   res.setHeader('X-Relay-Sender', encodeURIComponent(room.frame.senderName));
-  return res.status(200).send(room.frame.buffer);
+  res.setHeader('X-Stream-Quality', shaped.appliedQuality);
+  return res.status(200).send(shaped.buffer);
+});
+
+app.get('/api/live/relay/dvr/index', (req: Request, res: Response) => {
+  const roomId = getSafeRoomId(req.query.roomId);
+  if (!roomId) {
+    return res.status(400).json({ error: 'Missing roomId.' });
+  }
+  const room = relayRooms.get(roomId);
+  if (!room || room.dvrFrames.length === 0) {
+    return res.json({ ok: true, count: 0, oldestTs: null, newestTs: null, frames: [] });
+  }
+  return res.json({
+    ok: true,
+    count: room.dvrFrames.length,
+    oldestTs: room.dvrFrames[0].timestamp,
+    newestTs: room.dvrFrames[room.dvrFrames.length - 1].timestamp,
+    frames: room.dvrFrames.map((f) => ({ ts: f.timestamp, mode: f.mode })),
+  });
+});
+
+app.get('/api/live/relay/dvr/frame', (req: Request, res: Response) => {
+  const roomId = getSafeRoomId(req.query.roomId);
+  const targetTs = Number(req.query.ts || 0);
+  if (!roomId) {
+    return res.status(400).json({ error: 'Missing roomId.' });
+  }
+  const room = relayRooms.get(roomId);
+  if (!room || room.dvrFrames.length === 0) {
+    return res.status(204).end();
+  }
+  let chosen = room.dvrFrames[room.dvrFrames.length - 1];
+  if (targetTs > 0) {
+    chosen = room.dvrFrames[0];
+    for (const f of room.dvrFrames) {
+      if (f.timestamp <= targetTs) {
+        chosen = f;
+      } else {
+        break;
+      }
+    }
+  }
+  res.setHeader('Content-Type', chosen.contentType);
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Relay-Timestamp', String(chosen.timestamp));
+  res.setHeader('X-Relay-Mode', chosen.mode);
+  res.setHeader('X-Relay-Sender', encodeURIComponent(chosen.senderName));
+  return res.status(200).send(chosen.buffer);
 });
 
 app.post(
@@ -3931,6 +4572,16 @@ app.post(
       room.audioChunks.splice(0, room.audioChunks.length - 4);
     }
     room.updatedAt = now;
+    // Mirror live audio chunk into disk-persisted full-session Live DVR
+    try {
+      liveDvrEngine.appendAudioSegment({
+        classId: roomId,
+        buffer: buf,
+        contentType,
+      });
+    } catch {
+      // Never break live audio relay on transient disk error
+    }
     return res.json({ ok: true, seq: room.audioSeq, bytes: buf.length });
   }
 );
@@ -4029,6 +4680,7 @@ async function startServer() {
   // Graceful shutdown for zero-downtime horizontal scaling / container deploys
   const shutdown = (signal: string) => {
     logger.info('server_shutdown_started', { signal });
+    persistLifecycleStore();
     backupManager.stop();
     httpServer.close(() => {
       void cacheService.close().finally(() => {

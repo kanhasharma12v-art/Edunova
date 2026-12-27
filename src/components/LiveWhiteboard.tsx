@@ -165,6 +165,13 @@ export interface LiveWhiteboardProps {
     pageCount: number;
   }) => Promise<void> | void;
   onCanvasReady?: (canvas: HTMLCanvasElement | null, background: WhiteboardBackground) => void;
+  onBoardStateSnapshot?: (snap: {
+    pages: WhiteboardPage[];
+    activePageIndex: number;
+    zoom: number;
+    pan: { x: number; y: number };
+  }) => void;
+  externalActivePanel?: string | null;
 }
 
 const MAX_PAGES = 30;
@@ -660,7 +667,7 @@ function resizeElementFromBounds(
   };
 }
 
-function drawBackgroundOnContext(
+export function drawBackgroundOnContext(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
@@ -924,7 +931,7 @@ function drawPolygonPath(
   ctx.closePath();
 }
 
-function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement) {
+export function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement) {
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
@@ -1470,6 +1477,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   onBoardTextChange,
   onSendBoardNotes,
   onCanvasReady,
+  onBoardStateSnapshot,
+  externalActivePanel = null,
 }) => {
   const localDraftKey = `edunova_board_${classId}`;
 
@@ -1718,6 +1727,91 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     return () => onCanvasReady?.(null, 'grid');
   }, [onCanvasReady, activePage?.background]);
 
+  // Real-time teacher presence replica (active tool, color, open panel, live normalized cursor)
+  const [teacherPresence, setTeacherPresence] = useState<{
+    activeTool?: string;
+    activeColor?: string;
+    activeWidth?: number;
+    activePanel?: string | null;
+    cursorX?: number;
+    cursorY?: number;
+    cursorDown?: boolean;
+    updatedAt?: number;
+  } | null>(null);
+  const lastPresenceEmitRef = useRef<number>(0);
+
+  const resolvedTeacherPanel = externalActivePanel
+    ? externalActivePanel
+    : showCalculator
+    ? 'calculator'
+    : showFunctionPlotter
+    ? 'graph plotter'
+    : showRuler
+    ? 'ruler'
+    : showProtractor
+    ? 'protractor'
+    : showSetSquare
+    ? 'set square'
+    : showSpotlight
+    ? 'spotlight'
+    : showCurtain
+    ? 'screen shade'
+    : showTimer
+    ? 'timer'
+    : showTableModal
+    ? 'table'
+    : showStickersModal
+    ? 'stickers'
+    : activePanel === 'geometry'
+    ? 'shapes'
+    : activePanel || openMenu || null;
+
+  const publishTeacherPresence = useCallback(
+    (cursor?: { x: number; y: number; down: boolean }, force = false) => {
+      if (!isTeacher || !classId) return;
+      const now = Date.now();
+      if (!force && now - lastPresenceEmitRef.current < 90) return;
+      lastPresenceEmitRef.current = now;
+      const activeSt = toolStyles[styleKey] || DEFAULT_TOOL_STYLES.pen;
+      const payload: Record<string, any> = {
+        activeTool: tool,
+        activeColor: activeSt.color || '#2563eb',
+        activeWidth: activeSt.width || 3,
+        activePanel: resolvedTeacherPanel,
+        activePageIndex: safePageIndex,
+        totalPages: pages.length,
+        updatedAt: now,
+      };
+      if (cursor) {
+        payload.cursorX = Math.max(0, Math.min(1, Math.round(cursor.x * 1000) / 1000));
+        payload.cursorY = Math.max(0, Math.min(1, Math.round(cursor.y * 1000) / 1000));
+        payload.cursorDown = cursor.down;
+      }
+      setDoc(doc(db, 'liveClasses', classId, 'whiteboard', 'presence'), payload, { merge: true }).catch(() => {});
+    },
+    [isTeacher, classId, tool, toolStyles, styleKey, resolvedTeacherPanel, safePageIndex, pages.length]
+  );
+
+  // Immediately broadcast tool/color/panel/page changes
+  useEffect(() => {
+    if (!isTeacher) return;
+    publishTeacherPresence(undefined, true);
+  }, [isTeacher, tool, styleKey, resolvedTeacherPanel, safePageIndex, pages.length, publishTeacherPresence]);
+
+  // Students subscribe read-only to teacher's active tool, panel, color, and live cursor
+  useEffect(() => {
+    if (isTeacher || !classId) return;
+    const unsub = onSnapshot(
+      doc(db, 'liveClasses', classId, 'whiteboard', 'presence'),
+      (snap) => {
+        if (!snap.exists()) return;
+        setTeacherPresence(snap.data() as any);
+      },
+      () => {}
+    );
+    return () => unsub();
+  }, [isTeacher, classId]);
+
   // Subscribe to Firestore real-time whiteboard state (echo-protected for teacher)
   useEffect(() => {
     const boardRef = doc(db, 'liveClasses', classId, 'whiteboard', 'state');
@@ -1769,7 +1863,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
           );
         } catch {}
       },
-      (err) => console.warn('Whiteboard sync notice:', err)
+      () => {}
     );
     return () => unsub();
   }, [classId, localDraftKey, isTeacher]);
@@ -1825,6 +1919,18 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
           );
         } catch {}
 
+        // Emit lightweight state snapshot for full-session DVR historical replay
+        if (onBoardStateSnapshot) {
+          try {
+            onBoardStateSnapshot({
+              pages: trimmedPages,
+              activePageIndex: clampedIdx,
+              zoom: viewStateRef.current.zoom,
+              pan: { x: viewStateRef.current.panX, y: viewStateRef.current.panY },
+            });
+          } catch {}
+        }
+
         isSavingRef.current = true;
         try {
           await setDoc(
@@ -1838,8 +1944,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
             { merge: true }
           );
           setSaveState('saved');
-        } catch (err) {
-          console.warn('Whiteboard auto-save notice:', err);
+        } catch {
           setSaveState('error');
         } finally {
           isSavingRef.current = false;
@@ -1859,7 +1964,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         }, 200);
       }
     },
-    [classId, isTeacher, localDraftKey]
+    [classId, isTeacher, localDraftKey, onBoardStateSnapshot]
   );
 
   useEffect(() => {
@@ -1895,26 +2000,25 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     if (!overlay || !container) return;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const width = container.clientWidth;
-    const height = container.clientHeight;
-    if (width === 0 || height === 0) return;
+    const rect = container.getBoundingClientRect();
+    const width = Math.round(container.clientWidth || rect.width || overlay.getBoundingClientRect().width || 0);
+    const height = Math.round(container.clientHeight || rect.height || overlay.getBoundingClientRect().height || 0);
+    if (width <= 0 || height <= 0) return;
 
-    const targetW = Math.round(width * dpr);
-    const targetH = Math.round(height * dpr);
+    const targetW = Math.min(4096, Math.round(width * dpr));
+    const targetH = Math.min(4096, Math.round(height * dpr));
     if (overlay.width !== targetW || overlay.height !== targetH) {
       overlay.width = targetW;
       overlay.height = targetH;
     }
 
-    let ctx: CanvasRenderingContext2D | null = null;
-    try {
-      ctx = overlay.getContext('2d', { desynchronized: true });
-    } catch {
-      ctx = overlay.getContext('2d');
-    }
+    // CRITICAL: Never pass { desynchronized: true } on Android Chromium/WebView —
+    // direct-scanout front buffers turn transparent overlay canvases into an opaque black screen
+    // until a floating DOM panel forces normal compositing.
+    const ctx = overlay.getContext('2d', { alpha: true });
     if (!ctx) return;
 
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.setTransform(targetW / width, 0, 0, targetH / height, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
     const vs = viewStateRef.current;
@@ -2104,33 +2208,44 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   }, [renderActiveOverlay]);
 
   // Re-render STATIC committed layer (never runs on pointermove!)
-  const renderCanvas = useCallback(() => {
+  const renderCanvas = useCallback((forceClear = false) => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
     if (!canvas || !container) return;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const width = container.clientWidth;
-    const height = container.clientHeight;
-    if (width === 0 || height === 0) return;
+    // Use getBoundingClientRect fallback when clientWidth/Height transiently report 0 during WebView rotation
+    const rect = container.getBoundingClientRect();
+    const width = Math.round(container.clientWidth || rect.width || canvas.getBoundingClientRect().width || 0);
+    const height = Math.round(container.clientHeight || rect.height || canvas.getBoundingClientRect().height || 0);
+    if (width <= 0 || height <= 0) return;
 
-    const targetW = Math.round(width * dpr);
-    const targetH = Math.round(height * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
+    const targetW = Math.min(4096, Math.round(width * dpr));
+    const targetH = Math.min(4096, Math.round(height * dpr));
+    const resized = canvas.width !== targetW || canvas.height !== targetH;
+    if (resized || forceClear) {
       canvas.width = targetW;
       canvas.height = targetH;
     }
     const overlay = activeCanvasRef.current;
-    if (overlay && (overlay.width !== targetW || overlay.height !== targetH)) {
+    if (overlay && (overlay.width !== targetW || overlay.height !== targetH || forceClear)) {
       overlay.width = targetW;
       overlay.height = targetH;
     }
 
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return;
 
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, width, height);
+    ctx.setTransform(targetW / width, 0, 0, targetH / height, 0, 0);
+    // Paint opaque page background DIRECTLY onto canvas so Chromium Android WebView
+    // never drops CSS repeating-gradient tiles to a black screen on rotation.
+    drawBackgroundOnContext(
+      ctx,
+      width,
+      height,
+      activePage?.background || 'white',
+      activePage?.customBgColor
+    );
 
     ctx.save();
     ctx.translate(pan.x, pan.y);
@@ -2159,29 +2274,77 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
 
   useEffect(() => {
     const timers: number[] = [];
-    const onResize = () => {
-      renderCanvas();
+    const clearTimers = () => {
+      while (timers.length > 0) {
+        const id = timers.pop();
+        if (id !== undefined) window.clearTimeout(id);
+      }
+    };
+    const repaintNow = (force = false) => {
+      renderCanvas(force);
       scheduleActiveOverlay();
     };
-    const onRotateSettled = () => {
-      onResize();
-      [80, 200, 420].forEach((ms) => {
-        timers.push(window.setTimeout(onResize, ms));
+    const scheduleSettleRepaints = () => {
+      clearTimers();
+      repaintNow(true);
+      [0, 60, 160, 320, 600, 950].forEach((ms) => {
+        timers.push(window.setTimeout(() => repaintNow(ms === 160 || ms === 600), ms));
       });
     };
+    const onResize = () => {
+      repaintNow(false);
+    };
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState !== 'hidden') {
+        scheduleSettleRepaints();
+      }
+    };
+
     window.addEventListener('resize', onResize);
-    window.addEventListener('orientationchange', onRotateSettled);
-    onRotateSettled();
+    window.addEventListener('orientationchange', scheduleSettleRepaints);
+    window.addEventListener('pageshow', scheduleSettleRepaints);
+    window.addEventListener('focus', onVisibilityOrFocus);
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+
+    const screenOrientation = (window.screen as any)?.orientation;
+    screenOrientation?.addEventListener?.('change', scheduleSettleRepaints);
+
+    const vv = window.visualViewport;
+    vv?.addEventListener?.('resize', scheduleSettleRepaints);
+
+    const cStatic = canvasRef.current;
+    const cActive = activeCanvasRef.current;
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+    };
+    const onContextRestored = () => {
+      scheduleSettleRepaints();
+    };
+    cStatic?.addEventListener('webglcontextlost', onContextLost);
+    cStatic?.addEventListener('webglcontextrestored', onContextRestored);
+    cActive?.addEventListener('webglcontextlost', onContextLost);
+    cActive?.addEventListener('webglcontextrestored', onContextRestored);
+
+    scheduleSettleRepaints();
     const el = containerRef.current;
     let ro: ResizeObserver | null = null;
     if (el && typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => requestAnimationFrame(onResize));
+      ro = new ResizeObserver(() => requestAnimationFrame(() => repaintNow(false)));
       ro.observe(el);
     }
     return () => {
-      timers.forEach((id) => window.clearTimeout(id));
+      clearTimers();
       window.removeEventListener('resize', onResize);
-      window.removeEventListener('orientationchange', onRotateSettled);
+      window.removeEventListener('orientationchange', scheduleSettleRepaints);
+      window.removeEventListener('pageshow', scheduleSettleRepaints);
+      window.removeEventListener('focus', onVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      screenOrientation?.removeEventListener?.('change', scheduleSettleRepaints);
+      vv?.removeEventListener?.('resize', scheduleSettleRepaints);
+      cStatic?.removeEventListener('webglcontextlost', onContextLost);
+      cStatic?.removeEventListener('webglcontextrestored', onContextRestored);
+      cActive?.removeEventListener('webglcontextlost', onContextLost);
+      cActive?.removeEventListener('webglcontextrestored', onContextRestored);
       ro?.disconnect();
     };
   }, [renderCanvas, scheduleActiveOverlay, forceRotated]);
@@ -2667,6 +2830,19 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         tool === 'arrow' ||
         tool === 'doubleArrow');
     const pt = toWorldPoint(e, canSnapToRuler);
+
+    // Broadcast normalized teacher pointer position so students see live cursor & writing tool
+    const rectForCursor = canvasRef.current?.getBoundingClientRect();
+    if (rectForCursor && rectForCursor.width > 0 && rectForCursor.height > 0) {
+      publishTeacherPresence(
+        {
+          x: (e.clientX - rectForCursor.left) / rectForCursor.width,
+          y: (e.clientY - rectForCursor.top) / rectForCursor.height,
+          down: isDrawingRef.current || e.buttons > 0,
+        },
+        false
+      );
+    }
 
     if (tool === 'eraser') {
       eraserCursorRef.current = pt;
@@ -3693,7 +3869,9 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     <div
       className="relative w-full h-full overflow-hidden select-none bg-white"
       ref={containerRef}
-      style={bgStyle}
+      style={{
+        backgroundColor: (bgStyle.backgroundColor as string) || '#ffffff',
+      }}
       tabIndex={isTeacher ? 0 : -1}
       onDragOver={(e) => {
         if (!isTeacher) return;
@@ -3819,7 +3997,10 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       {/* Static Committed Drawing Canvas (only redraws on commit/pan/zoom) */}
       <canvas
         ref={canvasRef}
-        style={{ touchAction: 'none' }}
+        style={{
+          touchAction: 'none',
+          backgroundColor: (bgStyle.backgroundColor as string) || '#ffffff',
+        }}
         className="pointer-events-none absolute inset-0 w-full h-full"
       />
 
@@ -3842,7 +4023,10 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
           const factor = e.deltaY < 0 ? 1.08 : 0.92;
           setZoom((z) => Math.max(0.5, Math.min(3, Math.round(z * factor * 100) / 100)));
         }}
-        style={{ touchAction: 'none' }}
+        style={{
+          touchAction: 'none',
+          backgroundColor: 'transparent',
+        }}
         className={`absolute inset-0 w-full h-full ${
           !isTeacher
             ? 'cursor-default'
@@ -4001,6 +4185,82 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       )}
 
       {/* Laser pointer trail & eraser cursor now render at 120fps on activeCanvasRef above! */}
+
+      {/* STUDENT VIEW-ONLY REPLICA: Live teacher cursor + active tool + active panel banner */}
+      {!isTeacher && teacherPresence && (
+        <>
+          {typeof teacherPresence.cursorX === 'number' &&
+            typeof teacherPresence.cursorY === 'number' &&
+            Date.now() - (teacherPresence.updatedAt || 0) < 12_000 && (
+              <div
+                className="pointer-events-none absolute z-[26] -translate-x-1/2 -translate-y-1/2 transition-all duration-75 ease-out"
+                style={{
+                  left: `${teacherPresence.cursorX * 100}%`,
+                  top: `${teacherPresence.cursorY * 100}%`,
+                }}
+              >
+                <div
+                  className={`w-4 h-4 rounded-full border-2 border-white shadow-lg flex items-center justify-center ${
+                    teacherPresence.cursorDown ? 'scale-125 ring-4 ring-white/40' : 'scale-100'
+                  }`}
+                  style={{ backgroundColor: teacherPresence.activeColor || '#2563eb' }}
+                />
+                <span className="mt-1 block px-1.5 py-0.5 rounded bg-slate-900/88 text-white text-[9.5px] font-bold capitalize whitespace-nowrap shadow">
+                  {teacherPresence.activeTool || 'pen'}
+                </span>
+              </div>
+            )}
+
+          {teacherPresence.activePanel && (
+            <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-[25] px-3 py-1 rounded-full bg-slate-900/90 border border-white/15 text-white text-[11px] font-bold shadow-xl flex items-center gap-1.5 whitespace-nowrap">
+              <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
+              <span className="capitalize">
+                {teacherPresence.activePanel === 'poll'
+                  ? 'Instructor is creating a poll...'
+                  : `Instructor opened ${teacherPresence.activePanel}`}
+              </span>
+            </div>
+          )}
+
+          {/* Read-only mini toolbar showing which tool & color the teacher is actively using */}
+          <div className="pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 z-[24] flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-slate-900/85 border border-white/15 text-white shadow-xl">
+            <span
+              className="w-3 h-3 rounded-full border border-white/60 shrink-0"
+              style={{ backgroundColor: teacherPresence.activeColor || '#2563eb' }}
+            />
+            {[
+              { id: 'select', label: 'Select' },
+              { id: 'pen', label: 'Pen' },
+              { id: 'highlighter', label: 'Highlight' },
+              { id: 'eraser', label: 'Eraser' },
+              { id: 'text', label: 'Text' },
+              { id: 'laser', label: 'Laser' },
+            ].map((item) => {
+              const isActive =
+                teacherPresence.activeTool === item.id ||
+                (item.id === 'pen' &&
+                  ['pencil', 'calligraphy', 'marker', 'brush', 'finePen', 'thickPen'].includes(
+                    teacherPresence.activeTool || ''
+                  ));
+              return (
+                <span
+                  key={item.id}
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold transition-colors ${
+                    isActive
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'text-slate-400 opacity-70'
+                  }`}
+                >
+                  {item.label}
+                </span>
+              );
+            })}
+            <span className="text-[9px] font-semibold text-slate-400 pl-1 border-l border-white/15">
+              View-only
+            </span>
+          </div>
+        </>
+      )}
 
       {/* =====================================================================
           INTERACTIVE TEACHING OVERLAYS (Ruler, Protractor, Set Square, Spotlight, Curtain, Timer, Formulas)
@@ -4270,10 +4530,20 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                   <Loader2 className="w-3 h-3 animate-spin text-sky-300" />
                   <span>Saving</span>
                 </>
+              ) : saveState === 'error' ? (
+                <button
+                  type="button"
+                  onClick={() => persistBoard(pages, safePageIndex, true)}
+                  className="flex items-center gap-1 text-amber-300 hover:text-amber-200 cursor-pointer"
+                  title="Cloud save failed — draft kept locally. Tap to retry."
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Retry save</span>
+                </button>
               ) : (
                 <>
                   <CloudCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{saveState === 'error' ? 'Local' : 'Saved'}</span>
+                  <span>Saved</span>
                 </>
               )
             ) : (

@@ -16,6 +16,7 @@ import confetti from 'canvas-confetti';
 import { Quiz, QuizAttempt, QuizQuestion } from '../types';
 import { generateAIQuiz } from '../lib/ai';
 import { SUBJECTS } from '../lib/constants';
+import { useAuth } from '../context/AuthContext';
 
 interface QuizViewProps {
   quizzes: Quiz[];
@@ -30,6 +31,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
   onSaveQuiz,
   onSaveAttempt,
 }) => {
+  const { currentUser, userProfile } = useAuth();
   const [activeQuiz, setActiveQuiz] = useState<Quiz | null>(null);
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState<number>(0);
   const [selectedAnswers, setSelectedAnswers] = useState<{ [qIndex: number]: number }>({});
@@ -76,11 +78,11 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
     setIsSubmitted(true);
 
-    // Save attempt record to Firestore
+    // Save attempt record to Firestore using authenticated user ID
     await onSaveAttempt({
       quizId: activeQuiz.id,
       quizTitle: activeQuiz.title,
-      userId: 'student-user',
+      userId: currentUser?.uid || userProfile?.id || 'anonymous',
       score,
       total,
       answers: answersArr,

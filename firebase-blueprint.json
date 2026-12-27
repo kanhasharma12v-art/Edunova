@@ -229,6 +229,72 @@
         "createdAt": { "type": "string" }
       },
       "required": ["id", "action", "actorId", "createdAt"]
+    },
+    "CommunityGroup": {
+      "title": "CommunityGroup",
+      "description": "Class-isolated community discussion group with moderation and Terms & Conditions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 320 },
+        "classLevel": { "type": "string", "maxLength": 40 },
+        "termsAndConditions": { "type": "string", "maxLength": 2500 },
+        "chatEnabled": { "type": "boolean" },
+        "repliesEnabled": { "type": "boolean" },
+        "bannedKeywords": { "type": "array" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "blockedMembers": { "type": "array" },
+        "acceptedTermsBy": { "type": "array" }
+      },
+      "required": ["id", "name", "classLevel", "createdBy", "createdAt", "updatedAt"]
+    },
+    "CommunityPost": {
+      "title": "CommunityPost",
+      "description": "Post inside a class-scoped community group with reactions, comments, and photos",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 80 },
+        "userRole": { "type": "string", "enum": ["admin", "teacher", "student"] },
+        "userPhoto": { "type": "string", "maxLength": 500 },
+        "subject": { "type": "string", "maxLength": 60 },
+        "studyingNow": { "type": "string", "maxLength": 200 },
+        "details": { "type": "string", "maxLength": 2000 },
+        "fontStyle": { "type": "string", "enum": ["normal", "serif_italic", "bold", "mono"] },
+        "photos": { "type": "array" },
+        "reactions": { "type": "object" },
+        "views": { "type": "number" },
+        "comments": { "type": "array" },
+        "reportedBy": { "type": "array" },
+        "classLevel": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "groupId", "userId", "userName", "classLevel", "createdAt"]
+    },
+    "CommunityTimetableEntry": {
+      "title": "CommunityTimetableEntry",
+      "description": "Class-scoped study timetable slot shared inside a community group",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "groupId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 80 },
+        "day": { "type": "string", "maxLength": 16 },
+        "startTime": { "type": "string", "maxLength": 10 },
+        "endTime": { "type": "string", "maxLength": 10 },
+        "subject": { "type": "string", "maxLength": 60 },
+        "topic": { "type": "string", "maxLength": 140 },
+        "classLevel": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "groupId", "userId", "day", "startTime", "endTime", "subject", "classLevel", "createdAt"]
     }
   },
   "firestore": {
@@ -287,6 +353,18 @@
     "/auditLogs/{logId}": {
       "schema": "AuditLog",
       "description": "Admin-only immutable activity audit log"
+    },
+    "/communityGroups/{groupId}": {
+      "schema": "CommunityGroup",
+      "description": "Class-isolated community discussion groups persisted permanently until deleted by an admin"
+    },
+    "/communityGroups/{groupId}/posts/{postId}": {
+      "schema": "CommunityPost",
+      "description": "Posts, reactions, and comments inside a community group"
+    },
+    "/communityGroups/{groupId}/timetable/{entryId}": {
+      "schema": "CommunityTimetableEntry",
+      "description": "Study timetable entries inside a community group"
     }
   }
 }

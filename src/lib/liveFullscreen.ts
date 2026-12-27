@@ -1,7 +1,85 @@
-// Helper utilities to reliably enter/exit true fullscreen + landscape mode
-// during live classes, with safe fallbacks for iOS Safari and embedded views.
+// Helper utilities to reliably enter/exit actual fullscreen + native landscape mode
+// during live classes, including optional Android WebView bridge hooks for APK wrappers.
+// NOTE: CSS 90° rotation is intentionally NOT used as a fake substitute for real orientation.
 
 const ACTIVE_CLASS = 'live-fullscreen-active';
+
+export interface EdunovaAndroidBridge {
+  enterLandscapeFullscreen?: () => void;
+  exitLandscapeFullscreen?: () => void;
+  lockLandscape?: () => void;
+  unlockOrientation?: () => void;
+  setOrientation?: (orientation: 'landscape' | 'portrait' | 'sensor') => void;
+  setFullscreen?: (enabled: boolean) => void;
+}
+
+declare global {
+  interface Window {
+    EdunovaAndroid?: EdunovaAndroidBridge;
+    AndroidBridge?: EdunovaAndroidBridge;
+  }
+}
+
+function getAndroidBridge(): EdunovaAndroidBridge | null {
+  if (typeof window === 'undefined') return null;
+  if (window.EdunovaAndroid && typeof window.EdunovaAndroid === 'object') {
+    return window.EdunovaAndroid;
+  }
+  if (window.AndroidBridge && typeof window.AndroidBridge === 'object') {
+    return window.AndroidBridge;
+  }
+  return null;
+}
+
+export interface OrientationCapabilities {
+  hasNativeBridge: boolean;
+  hasOrientationLock: boolean;
+  hasFullscreenApi: boolean;
+  isEmbeddedWebView: boolean;
+  canForceLandscape: boolean;
+}
+
+export function getOrientationCapabilities(): OrientationCapabilities {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return {
+      hasNativeBridge: false,
+      hasOrientationLock: false,
+      hasFullscreenApi: false,
+      isEmbeddedWebView: false,
+      canForceLandscape: false,
+    };
+  }
+  const bridge = getAndroidBridge();
+  const hasNativeBridge = Boolean(
+    bridge &&
+      (typeof bridge.enterLandscapeFullscreen === 'function' ||
+        typeof bridge.lockLandscape === 'function' ||
+        typeof bridge.setOrientation === 'function')
+  );
+  const ori = (screen as Screen & { orientation?: ScreenOrientation & { lock?: (o: string) => Promise<void> } })
+    ?.orientation;
+  const hasOrientationLock = Boolean(ori && typeof ori.lock === 'function');
+  const el = document.documentElement as HTMLElement & {
+    requestFullscreen?: () => Promise<void>;
+    webkitRequestFullscreen?: () => Promise<void> | void;
+  };
+  const hasFullscreenApi = Boolean(
+    typeof el.requestFullscreen === 'function' || typeof el.webkitRequestFullscreen === 'function'
+  );
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const isEmbeddedWebView =
+    /; wv\)/i.test(ua) ||
+    (/Android/i.test(ua) && /Version\/\d+\.\d+.*Chrome/i.test(ua)) ||
+    /\b(Web2APK|WebIntoApp|Median|GoNative|AppGeyser|Sketchware)\b/i.test(ua);
+
+  return {
+    hasNativeBridge,
+    hasOrientationLock,
+    hasFullscreenApi,
+    isEmbeddedWebView,
+    canForceLandscape: hasNativeBridge || (hasOrientationLock && !isEmbeddedWebView),
+  };
+}
 
 export function isNativeFullscreen(): boolean {
   if (typeof document === 'undefined') return false;
@@ -34,6 +112,25 @@ export function addFullscreenChangeListener(handler: () => void): () => void {
 
 export async function lockLandscapeOrientation(): Promise<boolean> {
   if (typeof window === 'undefined' || typeof screen === 'undefined') return false;
+
+  // 1. Prefer native Android APK bridge when wrapped with EdunovaAndroid / AndroidBridge
+  const bridge = getAndroidBridge();
+  if (bridge) {
+    try {
+      if (typeof bridge.lockLandscape === 'function') {
+        bridge.lockLandscape();
+        return true;
+      }
+      if (typeof bridge.setOrientation === 'function') {
+        bridge.setOrientation('landscape');
+        return true;
+      }
+    } catch {
+      // Fall through to standard Web API
+    }
+  }
+
+  // 2. Standard Screen Orientation API
   try {
     const ori = (screen as Screen & {
       orientation?: ScreenOrientation & { lock?: (o: string) => Promise<void> };
@@ -43,9 +140,10 @@ export async function lockLandscapeOrientation(): Promise<boolean> {
       return true;
     }
   } catch {
-    // Some browsers only allow lock() after fullscreen is active or block it in iframes/iOS.
+    // Some browsers require active fullscreen first or block lock() in iframes / iOS / WebViews
   }
 
+  // 3. Legacy prefixed APIs
   try {
     const scr = screen as Screen & {
       lockOrientation?: (o: string | string[]) => boolean;
@@ -64,6 +162,20 @@ export async function lockLandscapeOrientation(): Promise<boolean> {
 
 export function unlockOrientation(): void {
   if (typeof window === 'undefined' || typeof screen === 'undefined') return;
+
+  const bridge = getAndroidBridge();
+  if (bridge) {
+    try {
+      if (typeof bridge.unlockOrientation === 'function') {
+        bridge.unlockOrientation();
+      } else if (typeof bridge.setOrientation === 'function') {
+        bridge.setOrientation('sensor');
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   try {
     const ori = (screen as Screen & {
       orientation?: ScreenOrientation & { unlock?: () => void };
@@ -102,12 +214,28 @@ export function setLiveChromeHidden(hidden: boolean): void {
 }
 
 /**
- * Must be invoked synchronously inside a user tap/click handler so mobile browsers
- * honor the transient user gesture for both requestFullscreen and orientation.lock.
+ * Triggers real fullscreen + landscape mode. Call directly inside a user tap/click
+ * handler so mobile browsers honor transient user activation.
  */
 export function enterLiveFullscreenAndLandscape(target?: HTMLElement | null): Promise<boolean> {
   if (typeof document === 'undefined') return Promise.resolve(false);
   setLiveChromeHidden(true);
+
+  // Native Android wrapper path (forces real Activity landscape + immersive fullscreen)
+  const bridge = getAndroidBridge();
+  if (bridge) {
+    try {
+      if (typeof bridge.enterLandscapeFullscreen === 'function') {
+        bridge.enterLandscapeFullscreen();
+        return Promise.resolve(true);
+      }
+      if (typeof bridge.setFullscreen === 'function') {
+        bridge.setFullscreen(true);
+      }
+    } catch {
+      // fall through to Web APIs
+    }
+  }
 
   if (isNativeFullscreen()) {
     return lockLandscapeOrientation();
@@ -151,6 +279,20 @@ export function enterLiveFullscreenAndLandscape(target?: HTMLElement | null): Pr
 export async function exitLiveFullscreenAndLandscape(): Promise<void> {
   if (typeof document === 'undefined') return;
   setLiveChromeHidden(false);
+
+  const bridge = getAndroidBridge();
+  if (bridge) {
+    try {
+      if (typeof bridge.exitLandscapeFullscreen === 'function') {
+        bridge.exitLandscapeFullscreen();
+      } else if (typeof bridge.setFullscreen === 'function') {
+        bridge.setFullscreen(false);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   unlockOrientation();
 
   if (!isNativeFullscreen()) return;
@@ -181,4 +323,3 @@ export function isPortraitViewport(): boolean {
   if (typeof window === 'undefined') return false;
   return window.innerHeight > window.innerWidth;
 }
-

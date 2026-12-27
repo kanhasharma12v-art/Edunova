@@ -7,6 +7,7 @@ import {
   addFullscreenChangeListener,
   lockLandscapeOrientation,
   setLiveChromeHidden,
+  getOrientationCapabilities,
 } from '../lib/liveFullscreen';
 import {
   ChevronLeft,
@@ -32,7 +33,9 @@ import {
   CheckCircle2,
   XCircle,
   X,
+  Volume2,
   VolumeX,
+  Settings,
   Wifi,
   WifiOff,
   RefreshCw,
@@ -60,6 +63,8 @@ import {
   Star,
   Reply,
   Pencil,
+  History,
+  RotateCw,
 } from 'lucide-react';
 import {
   collection,
@@ -97,6 +102,19 @@ import { LiveControlSheet } from './LiveControlSheet';
 import { LiveWhiteboard } from './LiveWhiteboard';
 import { LiveDoubtManager, PresentedQuestionOverlay } from './LiveDoubtManager';
 import { LivePollComposer, type LaunchPollPayload, type EditablePollData } from './LivePollComposer';
+import {
+  LiveDvrBar,
+  StageControlPanel,
+  DVR_SPEED_OPTIONS,
+  formatBehindLabel,
+  type DvrFrameEntry,
+  type DvrGapMarker,
+  type StageLayoutMode,
+} from './LiveStageAndDvrControls';
+import {
+  HistoricalWhiteboardOverlay,
+  type HistoricalWhiteboardSnapshot,
+} from './HistoricalWhiteboardOverlay';
 
 interface LiveClassroomModalProps {
   isOpen: boolean;
@@ -189,6 +207,59 @@ const MediaVideo: React.FC<MediaVideoProps> = ({
       } ${className}`}
     />
   );
+};
+
+// Persistent hidden <audio> element so students ALWAYS hear the teacher across whiteboard, camera, screen, and audio-only modes
+const RemoteAudioTrack: React.FC<{
+  stream: MediaStream | null;
+  muted?: boolean;
+  volume?: number;
+  audioOutputDevice?: string;
+  audioRef: React.MutableRefObject<HTMLAudioElement | null>;
+  onAutoplayChange: (blocked: boolean) => void;
+}> = ({ stream, muted = false, volume = 1, audioOutputDevice, audioRef, onAutoplayChange }) => {
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    el.muted = muted;
+    el.volume = Math.max(0, Math.min(1, volume));
+  }, [muted, volume, audioRef, stream]);
+
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    if (!stream) {
+      onAutoplayChange(false);
+      return;
+    }
+    const attemptPlay = () => {
+      el.play()
+        .then(() => onAutoplayChange(false))
+        .catch((err: any) => {
+          if (err?.name === 'NotAllowedError') {
+            onAutoplayChange(true);
+          }
+        });
+    };
+    attemptPlay();
+    const onAddTrack = () => attemptPlay();
+    stream.addEventListener('addtrack', onAddTrack);
+    return () => {
+      stream.removeEventListener('addtrack', onAddTrack);
+    };
+  }, [stream, audioRef, onAutoplayChange]);
+
+  useEffect(() => {
+    const el = audioRef.current;
+    if (el && audioOutputDevice && audioOutputDevice !== 'default') {
+      applyAudioOutputDevice(el, audioOutputDevice);
+    }
+  }, [audioOutputDevice, audioRef, stream]);
+
+  return <audio ref={audioRef} autoPlay playsInline muted={muted} className="hidden" aria-hidden="true" />;
 };
 
 // Camera-off avatar placeholder
@@ -357,6 +428,38 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const relayAudioQueueRef = useRef<{ url: string; seq: number }[]>([]);
   const relayMissingP2PSinceRef = useRef<number>(0);
 
+  // Stage Control & Rolling Live DVR Playback
+  const [isStageControlOpen, setIsStageControlOpen] = useState(false);
+  const [dvrBarVisible, setDvrBarVisible] = useState(false);
+  const [dvrBehindLive, setDvrBehindLive] = useState(false);
+  const [dvrPaused, setDvrPaused] = useState(false);
+  const [dvrSpeed, setDvrSpeed] = useState<number>(1);
+  const [dvrCursorTs, setDvrCursorTs] = useState<number>(0);
+  const [dvrBounds, setDvrBounds] = useState<{ oldest: number; newest: number; count: number }>({
+    oldest: 0,
+    newest: 0,
+    count: 0,
+  });
+  const [dvrActiveFrame, setDvrActiveFrame] = useState<DvrFrameEntry | null>(null);
+  const [dvrServerMode, setDvrServerMode] = useState<boolean>(false);
+  const [dvrGaps, setDvrGaps] = useState<DvrGapMarker[]>([]);
+  const [dvrHasAudio, setDvrHasAudio] = useState<boolean>(false);
+  const [dvrResumePromptMs, setDvrResumePromptMs] = useState<number | null>(null);
+  const [dvrResumeTargetTs, setDvrResumeTargetTs] = useState<number | null>(null);
+  const [dvrWbSnapshot, setDvrWbSnapshot] = useState<HistoricalWhiteboardSnapshot | null>(null);
+  const dvrFramesRef = useRef<DvrFrameEntry[]>([]);
+  const dvrAudioRef = useRef<HTMLAudioElement | null>(null);
+  const dvrAudioUrlRef = useRef<string | null>(null);
+  const dvrAudioStartTsRef = useRef<number>(0);
+  const dvrAudioEndTsRef = useRef<number>(0);
+  const dvrFrameBlobUrlRef = useRef<string | null>(null);
+  const dvrLastWbPushRef = useRef<number>(0);
+  const dvrResumeLoadedRef = useRef<boolean>(false);
+  const dvrLastProgressSaveRef = useRef<number>(0);
+  const dvrLastFetchTsRef = useRef<number>(0);
+  const dvrFetchSeqRef = useRef<number>(0);
+  const mainStageRef = useRef<HTMLDivElement | null>(null);
+
   // Exit notices (replaces window.alert)
   const [exitNotice, setExitNotice] = useState<{ title: string; body: string } | null>(null);
 
@@ -417,6 +520,12 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [participantSearch, setParticipantSearch] = useState('');
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [audioAutoplayBlocked, setAudioAutoplayBlocked] = useState(false);
+  const [teacherAudioMuted, setTeacherAudioMuted] = useState(false);
+  const [teacherAudioVolume, setTeacherAudioVolume] = useState(1);
+  const [teacherPipSize, setTeacherPipSize] = useState<'sm' | 'md' | 'lg'>('sm');
+  const [teacherPipCorner, setTeacherPipCorner] = useState<'br' | 'tr' | 'bl' | 'tl'>('br');
+  const remoteTeacherAudioRef = useRef<HTMLAudioElement | null>(null);
   const lastSeenMsgCountRef = useRef(0);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const activeDrawerRef = useRef<DrawerTab | null>(null);
@@ -786,7 +895,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         removed: false,
       },
       { merge: true }
-    ).catch((err) => console.warn('Participant registration notice:', err));
+    ).catch(() => {});
 
     // Record student attendance
     if (!isTeacher) {
@@ -848,7 +957,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           }
         }
       },
-      (err) => console.warn('Live class doc listener notice:', err)
+      () => {}
     );
 
     const unsubMsgs = onSnapshot(
@@ -868,7 +977,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           lastSeenMsgCountRef.current = list.length;
         }
       },
-      (err) => console.warn('Live chat listener notice:', err)
+      () => {}
     );
 
     // Optional server chat history mirror (safe on static preview hosts)
@@ -894,7 +1003,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           .sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
         setQuestions(list);
       },
-      (err) => console.warn('Live questions listener notice:', err)
+      () => {}
     );
 
     const unsubPolls = onSnapshot(
@@ -905,7 +1014,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
         setPolls(list);
       },
-      (err) => console.warn('Live polls listener notice:', err)
+      () => {}
     );
 
     const unsubRes = onSnapshot(
@@ -916,7 +1025,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
         setResources(list);
       },
-      (err) => console.warn('Live resources listener notice:', err)
+      () => {}
     );
 
     const unsubParts = onSnapshot(
@@ -1395,8 +1504,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
       inFlight = true;
       try {
+        const qualityParam =
+          media.videoQuality === '240p' ||
+          media.videoQuality === '360p' ||
+          media.videoQuality === '480p' ||
+          media.videoQuality === '720p'
+            ? `&quality=${encodeURIComponent(media.videoQuality)}`
+            : '';
         const res = await fetch(
-          `/api/live/relay/frame?roomId=${encodeURIComponent(relayRoomId)}&since=${relayLastTsRef.current}`,
+          `/api/live/relay/frame?roomId=${encodeURIComponent(relayRoomId)}&since=${relayLastTsRef.current}${qualityParam}`,
           { cache: 'no-store' }
         );
         if (cancelled) return;
@@ -1437,7 +1553,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       cancelled = true;
       clearInterval(interval);
     };
-  }, [isOpen, exitNotice, isTeacher, hasDirectTeacherVideo, relayForced, relayRoomId, media.transportMode]);
+  }, [isOpen, exitNotice, isTeacher, hasDirectTeacherVideo, relayForced, relayRoomId, media.transportMode, media.videoQuality]);
 
   // Student: play fallback relay audio chunks only when direct P2P teacher audio isn't active
   useEffect(() => {
@@ -1451,6 +1567,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       if (!item) return;
       relayAudioPlayingRef.current = true;
       const audio = new Audio(item.url);
+      audio.muted = teacherAudioMuted;
+      audio.volume = Math.max(0, Math.min(1, teacherAudioVolume));
       if (media.audioOutputDevice && typeof (audio as any).setSinkId === 'function') {
         (audio as any).setSinkId(media.audioOutputDevice).catch(() => {});
       }
@@ -1461,7 +1579,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       };
       audio.onended = finish;
       audio.onerror = finish;
-      audio.play().catch(finish);
+      audio
+        .play()
+        .then(() => setAudioAutoplayBlocked(false))
+        .catch((err: any) => {
+          if (err?.name === 'NotAllowedError') {
+            setAudioAutoplayBlocked(true);
+          }
+          finish();
+        });
     };
 
     const interval = setInterval(async () => {
@@ -1508,6 +1634,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     relayRoomId,
     media.transportMode,
     media.audioOutputDevice,
+    teacherAudioMuted,
+    teacherAudioVolume,
   ]);
 
   // Revoke any remaining object URL on unmount
@@ -1523,8 +1651,18 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   // Actions
   const handleToggleFullscreen = async () => {
     try {
+      const caps = getOrientationCapabilities();
       if (!isNativeFullscreen()) {
-        await enterLiveFullscreenAndLandscape(document.documentElement);
+        const locked = await enterLiveFullscreenAndLandscape(document.documentElement);
+        if (!locked && !caps.hasNativeBridge && window.innerHeight > window.innerWidth) {
+          showToast(
+            caps.isEmbeddedWebView
+              ? 'Rotate your phone to landscape (Enable Auto-rotate if locked).'
+              : 'Fullscreen active — rotate your device to landscape for best view.',
+            'info',
+            3600
+          );
+        }
       } else {
         await exitLiveFullscreenAndLandscape();
         // Keep app chrome hidden while still inside the live classroom
@@ -2062,6 +2200,677 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     );
   };
 
+  // Stage Control handlers (synced live to all students via Firestore)
+  const handleChangeStageLayout = async (layout: StageLayoutMode) => {
+    if (!isTeacher) return;
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id),
+      {
+        stageLayout: layout,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    ).catch(() => {});
+    const label =
+      layout === 'split'
+        ? 'Split Stage active'
+        : layout === 'student'
+        ? 'Student Focus active'
+        : 'Teacher Focus active';
+    showToast(label, 'info', 2200);
+  };
+
+  const handleToggleStageLock = async () => {
+    if (!isTeacher) return;
+    const next = !classroomData.stageLocked;
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id),
+      {
+        stageLocked: next,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    ).catch(() => {});
+    showToast(next ? 'Stage locked to instructor view.' : 'Stage unlocked.', 'info', 2200);
+  };
+
+  const handleToggleDvrEnabled = async () => {
+    if (!isTeacher) return;
+    const next = classroomData.dvrEnabled === false ? true : false;
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id),
+      {
+        dvrEnabled: next,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    ).catch(() => {});
+    showToast(next ? 'Student DVR rewind enabled.' : 'Student DVR rewind disabled.', 'info', 2500);
+  };
+
+  const handleClearSpotlight = async () => {
+    if (!isTeacher) return;
+    const prevId = classroomData.spotlightUserId;
+    await setDoc(
+      doc(db, 'liveClasses', liveClass.id),
+      {
+        spotlightUserId: null,
+        spotlightUserName: null,
+        spotlightPhotoURL: null,
+        stageLayout: 'teacher',
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    ).catch(() => {});
+    if (prevId) {
+      await setDoc(
+        doc(db, 'liveClasses', liveClass.id, 'participants', prevId),
+        { isOnStage: false, cameraAllowed: false, micAllowed: false },
+        { merge: true }
+      ).catch(() => {});
+      await media.sendSignal('stage_invite', { active: false }, prevId);
+    }
+    showToast('Returned to Teacher Focus stage.', 'info', 2400);
+  };
+
+  const handleLowerAllHands = async () => {
+    if (!isTeacher) return;
+    const raised = participants.filter((p) => p.isHandRaised);
+    await Promise.all(
+      raised.map((p) =>
+        setDoc(
+          doc(db, 'liveClasses', liveClass.id, 'participants', p.userId),
+          { isHandRaised: false, handRaisedAt: null },
+          { merge: true }
+        ).catch(() => {})
+      )
+    );
+    showToast(`Lowered ${raised.length} raised hand${raised.length === 1 ? '' : 's'}.`, 'info', 2200);
+  };
+
+  // Helper to build auth headers for DVR endpoints
+  const buildDvrAuthHeaders = useCallback(async (extra: Record<string, string> = {}) => {
+    const headers: Record<string, string> = {
+      'x-edunova-role': isTeacher ? 'teacher' : 'student',
+      'x-edunova-uid': currentUid,
+      'x-edunova-name': currentDisplayName,
+      ...extra,
+    };
+    try {
+      const token = await currentUser?.getIdToken?.();
+      if (token) headers.Authorization = `Bearer ${token}`;
+    } catch {}
+    return headers;
+  }, [isTeacher, currentUid, currentDisplayName, currentUser]);
+
+  // Persistent per-student playback progress helper
+  const persistDvrProgress = useCallback(
+    async (cursorTs: number, force = false) => {
+      if (!currentUid || currentUid.startsWith('user-')) return;
+      const now = Date.now();
+      if (!force && now - dvrLastProgressSaveRef.current < 7000) return;
+      dvrLastProgressSaveRef.current = now;
+      const oldest = dvrBounds.oldest || 0;
+      const newest = dvrBounds.newest || cursorTs;
+      const positionMs = oldest > 0 ? Math.max(0, cursorTs - oldest) : 0;
+      const durationMs = oldest > 0 ? Math.max(0, newest - oldest) : 0;
+      try {
+        const headers = await buildDvrAuthHeaders({ 'Content-Type': 'application/json' });
+        await fetch(`/api/live/dvr/${encodeURIComponent(liveClass.id)}/progress`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            userId: currentUid,
+            positionMs,
+            cursorTs,
+            durationMs,
+          }),
+        });
+      } catch {}
+    },
+    [buildDvrAuthHeaders, currentUid, liveClass.id, dvrBounds.oldest, dvrBounds.newest]
+  );
+
+  // Publish historical whiteboard JSON snapshot whenever teacher edits & flushes board
+  const handleBoardStateSnapshot = useCallback(
+    (snap: {
+      pages: any[];
+      activePageIndex: number;
+      zoom: number;
+      pan: { x: number; y: number };
+    }) => {
+      if (!isTeacher || classroomData.dvrEnabled === false) return;
+      const now = Date.now();
+      if (now - dvrLastWbPushRef.current < 850) return;
+      dvrLastWbPushRef.current = now;
+      void (async () => {
+        try {
+          const headers = await buildDvrAuthHeaders({ 'Content-Type': 'application/json' });
+          await fetch(`/api/live/dvr/${encodeURIComponent(liveClass.id)}/whiteboard`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              ...snap,
+              ts: now,
+            }),
+          });
+        } catch {}
+      })();
+    },
+    [isTeacher, classroomData.dvrEnabled, buildDvrAuthHeaders, liveClass.id]
+  );
+
+  // Pause & clear DVR historical audio element safely
+  const stopDvrAudio = useCallback(() => {
+    const el = dvrAudioRef.current;
+    if (el) {
+      try {
+        el.pause();
+      } catch {}
+    }
+  }, []);
+
+  // Fetch exact historical frame + whiteboard snapshot + audio segment for target timestamp
+  const loadServerDvrAtTs = useCallback(
+    async (targetTs: number, autoPlayAudio: boolean, speed: number) => {
+      const seq = ++dvrFetchSeqRef.current;
+      dvrLastFetchTsRef.current = targetTs;
+      const classIdEnc = encodeURIComponent(liveClass.id);
+
+      // 1. Frame keyframe fetch
+      try {
+        const frameRes = await fetch(`/api/live/dvr/${classIdEnc}/frame?ts=${Math.round(targetTs)}`);
+        if (seq !== dvrFetchSeqRef.current) return;
+        if (frameRes.status === 200) {
+          const blob = await frameRes.blob();
+          if (seq !== dvrFetchSeqRef.current) return;
+          const url = URL.createObjectURL(blob);
+          const prevUrl = dvrFrameBlobUrlRef.current;
+          dvrFrameBlobUrlRef.current = url;
+          const headerMode = frameRes.headers.get('X-Dvr-Mode');
+          const mode: 'camera' | 'screen' | 'whiteboard' =
+            headerMode === 'whiteboard' ? 'whiteboard' : headerMode === 'screen' ? 'screen' : 'camera';
+          const tsVal = Number(frameRes.headers.get('X-Dvr-Ts') || targetTs);
+          setDvrActiveFrame({ ts: tsVal, url, mode, isObjectUrl: true });
+          if (prevUrl && prevUrl !== url) {
+            setTimeout(() => {
+              try {
+                URL.revokeObjectURL(prevUrl);
+              } catch {}
+            }, 300);
+          }
+        }
+      } catch {}
+
+      // 2. Historical whiteboard snapshot fetch (renders crisp vector pages without live bleed!)
+      try {
+        const wbRes = await fetch(`/api/live/dvr/${classIdEnc}/whiteboard?ts=${Math.round(targetTs)}`);
+        if (seq !== dvrFetchSeqRef.current) return;
+        if (wbRes.ok) {
+          const data = await wbRes.json();
+          if (seq !== dvrFetchSeqRef.current) return;
+          if (data?.exists && data?.snapshot && Array.isArray(data.snapshot.pages)) {
+            setDvrWbSnapshot({
+              ...data.snapshot,
+              ts: data.entry?.ts,
+              offsetMs: data.entry?.offsetMs,
+            });
+          } else {
+            setDvrWbSnapshot(null);
+          }
+        }
+      } catch {}
+
+      // 3. Audio segment sync when behind live & unpaused
+      if (dvrHasAudio && autoPlayAudio) {
+        const outsideCurrent =
+          targetTs < dvrAudioStartTsRef.current || targetTs >= dvrAudioEndTsRef.current - 150;
+        if (outsideCurrent || !dvrAudioUrlRef.current) {
+          try {
+            const audioRes = await fetch(`/api/live/dvr/${classIdEnc}/audio?ts=${Math.round(targetTs)}`);
+            if (seq !== dvrFetchSeqRef.current) return;
+            if (audioRes.status === 200) {
+              const startTs = Number(audioRes.headers.get('X-Dvr-Start-Ts') || targetTs);
+              const endTs = Number(audioRes.headers.get('X-Dvr-End-Ts') || startTs + 3000);
+              const blob = await audioRes.blob();
+              if (seq !== dvrFetchSeqRef.current) return;
+              const url = URL.createObjectURL(blob);
+              const prevAudioUrl = dvrAudioUrlRef.current;
+              dvrAudioUrlRef.current = url;
+              dvrAudioStartTsRef.current = startTs;
+              dvrAudioEndTsRef.current = endTs;
+
+              let el = dvrAudioRef.current;
+              if (!el) {
+                el = new Audio();
+                dvrAudioRef.current = el;
+              }
+              el.src = url;
+              el.playbackRate = speed;
+              el.currentTime = Math.max(0, (targetTs - startTs) / 1000);
+              el.play().catch(() => {});
+              if (prevAudioUrl && prevAudioUrl !== url) {
+                setTimeout(() => {
+                  try {
+                    URL.revokeObjectURL(prevAudioUrl);
+                  } catch {}
+                }, 500);
+              }
+            }
+          } catch {}
+        } else if (dvrAudioRef.current) {
+          dvrAudioRef.current.playbackRate = speed;
+          if (dvrAudioRef.current.paused) {
+            dvrAudioRef.current.play().catch(() => {});
+          }
+        }
+      } else {
+        stopDvrAudio();
+      }
+    },
+    [liveClass.id, dvrHasAudio, stopDvrAudio]
+  );
+
+  // Rolling local fallback buffer (used only if server manifest hasn't recorded yet)
+  const pushDvrFrame = useCallback((entry: DvrFrameEntry) => {
+    const arr = dvrFramesRef.current;
+    arr.push(entry);
+    while (arr.length > 180) {
+      const removed = arr.shift();
+      if (removed?.isObjectUrl) {
+        try {
+          URL.revokeObjectURL(removed.url);
+        } catch {}
+      }
+    }
+    if (!dvrServerMode) {
+      setDvrBounds({
+        oldest: arr[0]?.ts || 0,
+        newest: arr[arr.length - 1]?.ts || 0,
+        count: arr.length,
+      });
+    }
+  }, [dvrServerMode]);
+
+  const findDvrFrameAt = useCallback((ts: number): DvrFrameEntry | null => {
+    const arr = dvrFramesRef.current;
+    if (arr.length === 0) return null;
+    let chosen = arr[0];
+    for (let i = 0; i < arr.length; i += 1) {
+      if (arr[i].ts <= ts) chosen = arr[i];
+      else break;
+    }
+    return chosen;
+  }, []);
+
+  // Poll full-session server DVR manifest (gives late joiners the entire 0:00 -> Live timeline!)
+  useEffect(() => {
+    if (!isOpen || exitNotice || classroomData.dvrEnabled === false) return;
+    let cancelled = false;
+
+    const pollManifest = async () => {
+      try {
+        const res = await fetch(
+          `/api/live/dvr/${encodeURIComponent(liveClass.id)}/manifest?lite=1`,
+          { cache: 'no-store' }
+        );
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (cancelled || !data?.exists) return;
+        const oldest = Number(data.oldestTs || data.startedAtTs || 0);
+        const newest = Number(data.newestTs || oldest);
+        const totalItems = Number(data.frameCount || 0) + Number(data.wbCount || 0) + Number(data.audioCount || 0);
+        if (totalItems > 0 && oldest > 0) {
+          setDvrServerMode(true);
+          setDvrHasAudio(Number(data.audioCount || 0) > 0);
+          setDvrGaps(Array.isArray(data.gaps) ? data.gaps : []);
+          setDvrBounds({
+            oldest,
+            newest: Math.max(oldest, newest),
+            count: Math.max(Number(data.frameCount || 0), Number(data.wbCount || 0)),
+          });
+
+          // Load student's saved Resume Watching position once per open
+          if (!dvrResumeLoadedRef.current && currentUid && !currentUid.startsWith('user-')) {
+            dvrResumeLoadedRef.current = true;
+            try {
+              const pRes = await fetch(
+                `/api/live/dvr/${encodeURIComponent(liveClass.id)}/progress?userId=${encodeURIComponent(currentUid)}`,
+                { cache: 'no-store' }
+              );
+              if (pRes.ok && !cancelled) {
+                const pData = await pRes.json();
+                const saved = pData?.progress;
+                if (saved && saved.positionMs >= 5000) {
+                  const targetTs = saved.cursorTs >= oldest && saved.cursorTs <= newest - 8000
+                    ? saved.cursorTs
+                    : oldest + saved.positionMs;
+                  if (targetTs > oldest + 3000 && newest - targetTs > 8000) {
+                    setDvrResumePromptMs(saved.positionMs);
+                    setDvrResumeTargetTs(targetTs);
+                    setDvrBarVisible(true);
+                  }
+                }
+              }
+            } catch {}
+          }
+        }
+      } catch {}
+    };
+
+    void pollManifest();
+    const timer = window.setInterval(pollManifest, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isOpen, exitNotice, classroomData.dvrEnabled, liveClass.id, currentUid]);
+
+  // Capture teacher keyframes to disk-backed DVR (plus lightweight local fallback buffer)
+  useEffect(() => {
+    if (!isOpen || exitNotice || classroomData.dvrEnabled === false) return;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    let lastServerUploadAt = 0;
+
+    const capture = () => {
+      try {
+        const now = Date.now();
+        const mode: TeachingMode = isTeacher
+          ? teachingMode
+          : ((classroomData as any).teachingMode as TeachingMode) || teachingMode;
+
+        let captured = false;
+        let frameMode: 'camera' | 'screen' | 'whiteboard' = 'camera';
+
+        if (mode === 'whiteboard' && whiteboardCanvasRef.current) {
+          const wb = whiteboardCanvasRef.current;
+          if (wb.width > 0 && wb.height > 0) {
+            const w = Math.min(640, wb.width);
+            const h = Math.max(120, Math.round((wb.height / wb.width) * w));
+            canvas.width = w;
+            canvas.height = h;
+            const bg = whiteboardBgRef.current;
+            ctx.fillStyle = bg === 'blackboard' || bg === 'chalk' ? '#0f172a' : bg === 'greenboard' ? '#124532' : '#ffffff';
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(wb, 0, 0, w, h);
+            frameMode = 'whiteboard';
+            captured = true;
+          }
+        }
+
+        if (!captured && mainStageRef.current) {
+          const videoEl = mainStageRef.current.querySelector('video');
+          if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+            const w = Math.min(540, videoEl.videoWidth);
+            const h = Math.max(120, Math.round((videoEl.videoHeight / videoEl.videoWidth) * w));
+            canvas.width = w;
+            canvas.height = h;
+            ctx.drawImage(videoEl, 0, 0, w, h);
+            frameMode = hasAnyScreenShare && viewingSharedScreen ? 'screen' : 'camera';
+            captured = true;
+          }
+        }
+
+        if (!captured && relayActive && mainStageRef.current) {
+          const imgEl = mainStageRef.current.querySelector('img[alt="Instructor live relay stream"]') as HTMLImageElement | null;
+          if (imgEl && imgEl.complete && imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) {
+            const w = Math.min(540, imgEl.naturalWidth);
+            const h = Math.max(120, Math.round((imgEl.naturalHeight / imgEl.naturalWidth) * w));
+            canvas.width = w;
+            canvas.height = h;
+            ctx.drawImage(imgEl, 0, 0, w, h);
+            frameMode = relayFrameMode;
+            captured = true;
+          }
+        }
+
+        if (captured) {
+          if (isTeacher && now - lastServerUploadAt >= 2000) {
+            lastServerUploadAt = now;
+            canvas.toBlob(
+              async (blob) => {
+                if (!blob) return;
+                try {
+                  const headers = await buildDvrAuthHeaders({ 'Content-Type': 'image/jpeg' });
+                  await fetch(
+                    `/api/live/dvr/${encodeURIComponent(liveClass.id)}/frame?mode=${frameMode}`,
+                    {
+                      method: 'POST',
+                      headers,
+                      body: blob,
+                    }
+                  );
+                } catch {}
+              },
+              'image/jpeg',
+              0.6
+            );
+          }
+          if (!dvrServerMode) {
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.56);
+            pushDvrFrame({ ts: now, url: dataUrl, mode: frameMode });
+          }
+        }
+      } catch {
+        // Ignore tainted canvas / transient frame errors
+      }
+    };
+
+    const interval = window.setInterval(capture, isTeacher ? 2000 : 1500);
+    const first = window.setTimeout(capture, 900);
+    return () => {
+      window.clearInterval(interval);
+      window.clearTimeout(first);
+    };
+  }, [isOpen, exitNotice, classroomData.dvrEnabled, isTeacher, teachingMode, hasAnyScreenShare, viewingSharedScreen, relayActive, relayFrameMode, pushDvrFrame, dvrServerMode, liveClass.id, buildDvrAuthHeaders]);
+
+  // Cleanup DVR object URLs & audio element on unmount / close
+  useEffect(() => {
+    if (!isOpen) {
+      if (dvrBehindLive && dvrCursorTs > 0) {
+        void persistDvrProgress(dvrCursorTs, true);
+      }
+      stopDvrAudio();
+      if (dvrAudioUrlRef.current) {
+        try {
+          URL.revokeObjectURL(dvrAudioUrlRef.current);
+        } catch {}
+        dvrAudioUrlRef.current = null;
+      }
+      if (dvrFrameBlobUrlRef.current) {
+        try {
+          URL.revokeObjectURL(dvrFrameBlobUrlRef.current);
+        } catch {}
+        dvrFrameBlobUrlRef.current = null;
+      }
+      for (const f of dvrFramesRef.current) {
+        if (f.isObjectUrl) {
+          try {
+            URL.revokeObjectURL(f.url);
+          } catch {}
+        }
+      }
+      dvrFramesRef.current = [];
+      dvrResumeLoadedRef.current = false;
+      dvrAudioStartTsRef.current = 0;
+      dvrAudioEndTsRef.current = 0;
+      setDvrServerMode(false);
+      setDvrGaps([]);
+      setDvrHasAudio(false);
+      setDvrResumePromptMs(null);
+      setDvrResumeTargetTs(null);
+      setDvrWbSnapshot(null);
+      setDvrBounds({ oldest: 0, newest: 0, count: 0 });
+      setDvrBehindLive(false);
+      setDvrPaused(false);
+      setDvrSpeed(1);
+      setDvrActiveFrame(null);
+      setDvrBarVisible(false);
+    }
+  }, [isOpen, dvrBehindLive, dvrCursorTs, persistDvrProgress, stopDvrAudio]);
+
+  const handleDvrGoLive = useCallback(() => {
+    stopDvrAudio();
+    setDvrBehindLive(false);
+    setDvrPaused(false);
+    setDvrSpeed(1);
+    setDvrActiveFrame(null);
+    setDvrWbSnapshot(null);
+    setDvrResumePromptMs(null);
+    const liveEdge = dvrServerMode
+      ? dvrBounds.newest || Date.now()
+      : dvrFramesRef.current[dvrFramesRef.current.length - 1]?.ts || Date.now();
+    setDvrCursorTs(liveEdge);
+    if (dvrServerMode) {
+      void persistDvrProgress(liveEdge, true);
+    }
+  }, [stopDvrAudio, dvrServerMode, dvrBounds.newest, persistDvrProgress]);
+
+  // Automatically snap back to live if teacher disables DVR mid-class
+  useEffect(() => {
+    if (classroomData.dvrEnabled === false && dvrBehindLive && !isTeacher) {
+      handleDvrGoLive();
+      setDvrBarVisible(false);
+    }
+  }, [classroomData.dvrEnabled, dvrBehindLive, isTeacher, handleDvrGoLive]);
+
+  const handleDvrSeekTs = useCallback(
+    (targetTs: number) => {
+      const oldest = dvrServerMode ? dvrBounds.oldest : dvrFramesRef.current[0]?.ts || 0;
+      const newest = dvrServerMode
+        ? dvrBounds.newest
+        : dvrFramesRef.current[dvrFramesRef.current.length - 1]?.ts || 0;
+      if (oldest <= 0 || newest <= 0) return;
+      const clamped = Math.max(oldest, Math.min(newest, targetTs));
+      if (newest - clamped <= 900) {
+        handleDvrGoLive();
+        return;
+      }
+      setDvrResumePromptMs(null);
+      setDvrCursorTs(clamped);
+      setDvrBehindLive(true);
+      setDvrBarVisible(true);
+      if (dvrServerMode) {
+        void loadServerDvrAtTs(clamped, !dvrPaused, dvrSpeed);
+        void persistDvrProgress(clamped);
+      } else {
+        setDvrActiveFrame(findDvrFrameAt(clamped));
+      }
+    },
+    [dvrServerMode, dvrBounds.oldest, dvrBounds.newest, findDvrFrameAt, handleDvrGoLive, loadServerDvrAtTs, dvrPaused, dvrSpeed, persistDvrProgress]
+  );
+
+  const handleDvrStartFromBeginning = useCallback(() => {
+    const oldest = dvrServerMode ? dvrBounds.oldest : dvrFramesRef.current[0]?.ts || 0;
+    if (oldest <= 0) return;
+    setDvrPaused(false);
+    handleDvrSeekTs(oldest);
+  }, [dvrServerMode, dvrBounds.oldest, handleDvrSeekTs]);
+
+  const handleDvrResumeSavedProgress = useCallback(() => {
+    if (!dvrResumeTargetTs) {
+      setDvrResumePromptMs(null);
+      return;
+    }
+    const target = dvrResumeTargetTs;
+    setDvrResumePromptMs(null);
+    setDvrPaused(false);
+    handleDvrSeekTs(target);
+  }, [dvrResumeTargetTs, handleDvrSeekTs]);
+
+  const handleDvrTogglePause = useCallback(() => {
+    const newest = dvrServerMode
+      ? dvrBounds.newest
+      : dvrFramesRef.current[dvrFramesRef.current.length - 1]?.ts || 0;
+    if (newest <= 0) return;
+    if (!dvrBehindLive) {
+      setDvrCursorTs(newest);
+      setDvrBehindLive(true);
+      setDvrPaused(true);
+      setDvrBarVisible(true);
+      stopDvrAudio();
+      if (dvrServerMode) {
+        void loadServerDvrAtTs(newest, false, dvrSpeed);
+        void persistDvrProgress(newest, true);
+      } else {
+        setDvrActiveFrame(dvrFramesRef.current[dvrFramesRef.current.length - 1] || null);
+      }
+      return;
+    }
+    setDvrPaused((p) => {
+      const nextPaused = !p;
+      if (nextPaused) {
+        stopDvrAudio();
+        void persistDvrProgress(dvrCursorTs, true);
+      } else if (dvrServerMode) {
+        void loadServerDvrAtTs(dvrCursorTs, true, dvrSpeed);
+      }
+      return nextPaused;
+    });
+  }, [dvrServerMode, dvrBounds.newest, dvrBehindLive, stopDvrAudio, loadServerDvrAtTs, dvrSpeed, persistDvrProgress, dvrCursorTs]);
+
+  const handleDvrSeekOffsetSeconds = useCallback(
+    (deltaSec: number) => {
+      const newest = dvrServerMode
+        ? dvrBounds.newest
+        : dvrFramesRef.current[dvrFramesRef.current.length - 1]?.ts || 0;
+      if (newest <= 0) return;
+      const base = dvrBehindLive ? dvrCursorTs : newest;
+      handleDvrSeekTs(base + deltaSec * 1000);
+      setDvrBarVisible(true);
+    },
+    [dvrServerMode, dvrBounds.newest, dvrBehindLive, dvrCursorTs, handleDvrSeekTs]
+  );
+
+  const handleDvrCycleSpeed = useCallback(() => {
+    setDvrSpeed((cur) => {
+      const idx = DVR_SPEED_OPTIONS.indexOf(cur as any);
+      const next = DVR_SPEED_OPTIONS[(idx + 1) % DVR_SPEED_OPTIONS.length];
+      if (dvrAudioRef.current) {
+        dvrAudioRef.current.playbackRate = next;
+      }
+      return next;
+    });
+  }, []);
+
+  // Advance DVR playback smoothly when unpaused behind live edge (syncs audio + frames + WB!)
+  useEffect(() => {
+    if (!dvrBehindLive || dvrPaused) return;
+    let lastTick = Date.now();
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const dt = now - lastTick;
+      lastTick = now;
+      const newest = dvrServerMode
+        ? dvrBounds.newest
+        : dvrFramesRef.current[dvrFramesRef.current.length - 1]?.ts || 0;
+      if (newest <= 0) return;
+      setDvrCursorTs((prev) => {
+        const next = prev + dt * dvrSpeed;
+        if (next >= newest - 750) {
+          stopDvrAudio();
+          setDvrBehindLive(false);
+          setDvrSpeed(1);
+          setDvrActiveFrame(null);
+          setDvrWbSnapshot(null);
+          return newest;
+        }
+        if (dvrServerMode) {
+          if (Math.abs(next - dvrLastFetchTsRef.current) >= 950) {
+            void loadServerDvrAtTs(next, true, dvrSpeed);
+          }
+          void persistDvrProgress(next);
+        } else {
+          setDvrActiveFrame(findDvrFrameAt(next));
+        }
+        return next;
+      });
+    }, 300);
+    return () => window.clearInterval(timer);
+  }, [dvrBehindLive, dvrPaused, dvrSpeed, dvrServerMode, dvrBounds.newest, findDvrFrameAt, loadServerDvrAtTs, stopDvrAudio, persistDvrProgress]);
+
   // Smart Live Doubt Manager Handlers (Direct Firestore delivery so teacher ALWAYS receives student doubts!)
   const handleSubmitSmartQuestion = async (
     text: string,
@@ -2436,9 +3245,20 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         reader.onerror = () => reject(new Error('Could not read file.'));
         reader.readAsDataURL(file);
       });
+      const token = (() => {
+        try {
+          return localStorage.getItem('edunova_session_token') || '';
+        } catch {
+          return '';
+        }
+      })();
       const res = await fetch('/api/upload/media', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-edunova-role': role || 'teacher',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify({
           fileBase64: dataUrl,
           fileName: file.name,
@@ -2448,18 +3268,47 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.url) throw new Error(data?.error || 'Upload failed.');
+      const resTitle = newResName.trim() || file.name;
       await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
         classId: liveClass.id,
-        name: newResName.trim() || file.name,
+        name: resTitle,
         fileUrl: data.url,
         fileType: file.type || 'application/octet-stream',
         fileSize: file.size,
         uploadedBy: currentUid,
         uploadedByName: currentDisplayName,
         createdAt: new Date().toISOString(),
-      });
+      }).catch(() => {});
+      // Also persist into Study Library so students joining later always see uploaded class notes
+      const isPdf = (file.type || '').toLowerCase().includes('pdf') || file.name.toLowerCase().endsWith('.pdf');
+      const libMat = {
+        id: `mat-live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title: resTitle.replace(/\.pdf$/i, ''),
+        subject: liveClass.subjectName || 'General',
+        chapter: liveClass.chapterTitle || 'General',
+        topic: liveClass.title,
+        ...(liveClass.subjectFolderId ? { subjectFolderId: liveClass.subjectFolderId } : {}),
+        ...(liveClass.chapterFolderId ? { chapterFolderId: liveClass.chapterFolderId } : {}),
+        category: 'note',
+        classLevels: liveClass.classLevel ? [liveClass.classLevel] : ['All Classes'],
+        type: isPdf ? 'pdf' : 'note',
+        content: `Shared during live class: ${liveClass.title}`,
+        fileUrl: data.url,
+        fileName: file.name,
+        fileSizeBytes: file.size,
+        relatedClassId: liveClass.id,
+        createdAt: new Date().toISOString(),
+      };
+      await fetch('/api/library/materials', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(libMat),
+      }).catch(() => {});
       setNewResName('');
-      showToast(`Shared "${file.name}" with the class!`, 'success');
+      showToast(`Shared "${file.name}" with the class & saved to Study Library!`, 'success');
     } catch (err: any) {
       showToast(err?.message || 'Could not upload file.', 'error');
     } finally {
@@ -3064,9 +3913,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        'x-edunova-role': role || 'teacher',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
-      body: JSON.stringify({ role: 'teacher', userId: currentUid, userName: currentDisplayName }),
+      body: JSON.stringify({ role: role || 'teacher', userId: currentUid, userName: currentDisplayName }),
     }).catch(() => {});
 
     // Run recording upload + Gemini AI Lecture Notes in the background after modal closes
@@ -3240,11 +4090,170 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       ? 'text-amber-300 bg-amber-500/15 border-amber-400/30'
       : 'text-rose-300 bg-rose-500/15 border-rose-400/30';
 
-  // Determine main stage video / whiteboard source
+  // Determine main stage video / whiteboard source (supports Teacher, Split, and Student Focus layouts)
   const renderMainStage = () => {
     const syncedMode = ((classroomData as any).teachingMode as TeachingMode) || teachingMode;
     // Students always follow the teacher's synced mode; only teacher can preview their own mode directly
     const effectiveMode: TeachingMode = isTeacher ? teachingMode : syncedMode;
+    const effectiveStageLayout: StageLayoutMode = (classroomData.stageLayout as StageLayoutMode) || 'teacher';
+
+    // Student/Teacher DVR playback overlay keeps live connection running underneath while showing historical state
+    const renderDvrOverlay = () => {
+      if (!dvrBehindLive) return null;
+      const behindMs = Math.max(0, dvrBounds.newest - dvrCursorTs);
+      const showWbHistory =
+        dvrWbSnapshot &&
+        Array.isArray(dvrWbSnapshot.pages) &&
+        dvrWbSnapshot.pages.length > 0 &&
+        (!dvrActiveFrame || dvrActiveFrame.mode === 'whiteboard');
+
+      return (
+        <div className="absolute inset-0 z-[25] bg-[#060b14] flex items-center justify-center">
+          {showWbHistory ? (
+            <HistoricalWhiteboardOverlay snapshot={dvrWbSnapshot!} />
+          ) : dvrActiveFrame ? (
+            <img
+              src={dvrActiveFrame.url}
+              alt="Live DVR playback frame"
+              className={`w-full h-full ${
+                dvrActiveFrame.mode === 'whiteboard' || dvrActiveFrame.mode === 'screen'
+                  ? 'object-contain'
+                  : 'object-cover'
+              }`}
+            />
+          ) : (
+            <div className="flex items-center gap-2 text-slate-300 text-xs font-semibold">
+              <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+              <span>Loading replay moment...</span>
+            </div>
+          )}
+          <div className="absolute top-14 left-3 px-2.5 py-1 rounded-full bg-amber-500/95 text-slate-950 text-[10.5px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-lg">
+            <History className="w-3 h-3" />
+            <span>
+              {dvrPaused ? 'Paused' : `DVR ${dvrSpeed}x`} · {formatBehindLabel(behindMs)}
+            </span>
+          </div>
+        </div>
+      );
+    };
+
+    const renderSpotlightStageVideo = () => {
+      const spotName = classroomData.spotlightUserName || 'Student';
+      const spotPhoto = classroomData.spotlightPhotoURL;
+      const isMeSpot = !isTeacher && classroomData.spotlightUserId === currentUid;
+      const spotPeer = classroomData.spotlightUserId
+        ? media.remotePeers.find((p) => p.userId === classroomData.spotlightUserId) || null
+        : null;
+      if (isMeSpot && media.cameraEnabled && media.localStream) {
+        return (
+          <MediaVideo
+            stream={media.localStream}
+            muted
+            mirrored={media.mirrorLocalVideo}
+            className="w-full h-full"
+          />
+        );
+      }
+      if (spotPeer?.stream && spotPeer.hasVideo) {
+        return (
+          <MediaVideo
+            stream={spotPeer.stream}
+            audioOutputDevice={media.audioOutputDevice}
+            className="w-full h-full"
+          />
+        );
+      }
+      return (
+        <AvatarStage
+          name={spotName}
+          photoURL={spotPhoto}
+          roleLabel="On Stage"
+          subtitle="Student is live on stage"
+        />
+      );
+    };
+
+    const renderTeacherStageCompact = () => {
+      if (isTeacher && media.cameraEnabled && media.localStream) {
+        return (
+          <MediaVideo
+            stream={media.localStream}
+            muted
+            mirrored={media.mirrorLocalVideo}
+            className="w-full h-full"
+          />
+        );
+      }
+      if (!isTeacher && remoteTeacherPeer?.stream && remoteTeacherPeer.hasVideo) {
+        return (
+          <MediaVideo
+            stream={remoteTeacherPeer.stream}
+            muted
+            className="w-full h-full"
+          />
+        );
+      }
+      if (!isTeacher && relayActive && relayFrameUrl) {
+        return (
+          <img
+            src={relayFrameUrl}
+            alt="Instructor live relay stream"
+            className="w-full h-full object-cover"
+          />
+        );
+      }
+      return (
+        <AvatarStage
+          name={isTeacher ? currentDisplayName : classroomData.teacherName || 'Instructor'}
+          photoURL={isTeacher ? userProfile?.photoURL : classroomData.teacherAvatar}
+          roleLabel="Instructor"
+          compact
+        />
+      );
+    };
+
+    if (classroomData.spotlightUserId && effectiveStageLayout === 'student') {
+      return (
+        <div className="relative w-full h-full bg-[#070d19]">
+          {renderSpotlightStageVideo()}
+          <div className="absolute top-14 left-3 px-2.5 py-1 rounded-full bg-amber-500 text-slate-950 text-[10.5px] font-black uppercase flex items-center gap-1 shadow-lg z-10">
+            <Star className="w-3 h-3 fill-current" />
+            <span>{classroomData.spotlightUserName || 'Student'} · On Stage</span>
+          </div>
+          <div className="absolute bottom-16 right-3 w-28 h-20 sm:w-40 sm:h-28 rounded-2xl overflow-hidden border-2 border-white/30 bg-[#0d1424] shadow-2xl z-10">
+            {renderTeacherStageCompact()}
+            <span className="absolute bottom-1 left-1.5 px-1.5 py-0.5 rounded bg-black/65 text-[9px] font-semibold text-white">
+              Instructor
+            </span>
+          </div>
+          {renderDvrOverlay()}
+        </div>
+      );
+    }
+
+    if (classroomData.spotlightUserId && effectiveStageLayout === 'split') {
+      return (
+        <div className="relative w-full h-full grid grid-cols-1 sm:grid-cols-2 gap-1 p-1 bg-[#050912]">
+          <div className="relative rounded-2xl overflow-hidden border border-white/10 bg-[#0d1424] min-h-0">
+            {renderTeacherStageCompact()}
+            <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-black/70 text-[10px] font-bold text-white">
+              {isTeacher ? `${currentDisplayName} (You)` : classroomData.teacherName || 'Instructor'}
+            </span>
+          </div>
+          <div className="relative rounded-2xl overflow-hidden border-2 border-amber-400/70 bg-[#0d1424] min-h-0">
+            {renderSpotlightStageVideo()}
+            <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-amber-500 text-slate-950 text-[10px] font-black uppercase flex items-center gap-1">
+              <Star className="w-2.5 h-2.5 fill-current" /> On Stage
+            </span>
+            <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-black/70 text-[10px] font-bold text-white">
+              {classroomData.spotlightUserName || 'Student'}
+            </span>
+          </div>
+          {renderDvrOverlay()}
+        </div>
+      );
+    }
+
     if (effectiveMode === 'whiteboard') {
       return (
         <div className="relative w-full h-full">
@@ -3253,33 +4262,89 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             subject={classroomData.subjectName}
             isTeacher={isTeacher}
             chromeVisible={chromeVisible}
-            forceRotated={isForcedLandscape}
+            forceRotated={false}
             classResources={boardClassResources}
+            externalActivePanel={isCreatingPoll || editingPoll ? 'poll' : null}
             onShareSmartNote={handleShareSmartBoardNote}
             onSendBoardNotes={isTeacher ? handleSendBoardNotes : undefined}
             onBoardTextChange={handleBoardTextChange}
             onCanvasReady={handleCanvasReady}
+            onBoardStateSnapshot={isTeacher ? handleBoardStateSnapshot : undefined}
           />
-          {/* Floating compact teacher camera bubble over whiteboard (visible on landscape mobile too!) */}
+          {renderDvrOverlay()}
+          {/* Floating resizable & corner-movable teacher camera bubble over whiteboard */}
           {((isTeacher && media.cameraEnabled && media.localStream) ||
-            (!isTeacher && remoteTeacherPeer?.stream && remoteTeacherPeer.hasVideo)) ? (
-            <div className="absolute bottom-14 sm:bottom-16 right-2.5 w-24 h-16 sm:w-36 sm:h-24 rounded-xl sm:rounded-2xl overflow-hidden border-2 border-white/50 bg-[#0d1424] shadow-2xl z-10 pointer-events-none">
-              {isTeacher && media.localStream ? (
-                <MediaVideo
-                  stream={media.localStream}
-                  muted
-                  mirrored={media.mirrorLocalVideo}
-                  className="w-full h-full"
-                />
-              ) : remoteTeacherPeer?.stream ? (
-                <MediaVideo
-                  stream={remoteTeacherPeer.stream}
-                  audioOutputDevice={media.audioOutputDevice}
-                  className="w-full h-full"
-                />
-              ) : null}
-            </div>
-          ) : null}
+            (!isTeacher && remoteTeacherPeer?.stream && remoteTeacherPeer.hasVideo)) ? (() => {
+              const sizeClass =
+                teacherPipSize === 'lg'
+                  ? 'w-44 h-28 sm:w-64 sm:h-40'
+                  : teacherPipSize === 'md'
+                  ? 'w-32 h-22 sm:w-48 sm:h-32'
+                  : 'w-24 h-16 sm:w-36 sm:h-24';
+              const cornerClass =
+                teacherPipCorner === 'tr'
+                  ? 'top-14 right-2.5'
+                  : teacherPipCorner === 'tl'
+                  ? 'top-14 left-2.5'
+                  : teacherPipCorner === 'bl'
+                  ? 'bottom-14 sm:bottom-16 left-2.5'
+                  : 'bottom-14 sm:bottom-16 right-2.5';
+              const nextSize = () =>
+                setTeacherPipSize((s) => (s === 'sm' ? 'md' : s === 'md' ? 'lg' : 'sm'));
+              const nextCorner = () =>
+                setTeacherPipCorner((c) => (c === 'br' ? 'tr' : c === 'tr' ? 'tl' : c === 'tl' ? 'bl' : 'br'));
+              return (
+                <div
+                  data-no-autohide
+                  className={`group absolute ${cornerClass} ${sizeClass} rounded-xl sm:rounded-2xl overflow-hidden border-2 border-white/55 bg-[#0d1424] shadow-2xl z-10 transition-all duration-200`}
+                >
+                  {isTeacher && media.localStream ? (
+                    <MediaVideo
+                      stream={media.localStream}
+                      muted
+                      mirrored={media.mirrorLocalVideo}
+                      className="w-full h-full"
+                    />
+                  ) : remoteTeacherPeer?.stream ? (
+                    <MediaVideo
+                      stream={remoteTeacherPeer.stream}
+                      muted
+                      className="w-full h-full"
+                    />
+                  ) : null}
+                  <div className="absolute top-1 right-1 flex items-center gap-1 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        nextCorner();
+                      }}
+                      title="Move camera corner"
+                      aria-label="Move camera bubble corner"
+                      className="w-5 h-5 rounded-md bg-black/75 hover:bg-blue-600 text-white flex items-center justify-center cursor-pointer"
+                    >
+                      <RotateCw className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        nextSize();
+                      }}
+                      title={`Resize camera (${teacherPipSize.toUpperCase()})`}
+                      aria-label="Resize camera bubble"
+                      className="w-5 h-5 rounded-md bg-black/75 hover:bg-blue-600 text-white flex items-center justify-center cursor-pointer"
+                    >
+                      {teacherPipSize === 'lg' ? (
+                        <Minimize2 className="w-3 h-3" />
+                      ) : (
+                        <Maximize2 className="w-3 h-3" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })() : null}
         </div>
       );
     }
@@ -3336,7 +4401,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       return (
         <MediaVideo
           stream={remoteTeacherPeer.stream}
-          audioOutputDevice={media.audioOutputDevice}
+          muted
           className="w-full h-full"
         />
       );
@@ -4059,6 +5124,65 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             </button>
           </div>
 
+          {/* Real Live Poll Leaderboard computed from ended polls with declared correct answers */}
+          {(() => {
+            const gradedPolls = historyPollsList.filter((p) => Boolean(p.correctOptionId));
+            if (gradedPolls.length === 0) return null;
+            const scores = new Map<string, { uid: string; name: string; correct: number; total: number }>();
+            for (const p of gradedPolls) {
+              const resp = p.responses || {};
+              for (const [uid, optId] of Object.entries(resp)) {
+                const part = participants.find((pt) => pt.userId === uid);
+                const prev = scores.get(uid) || {
+                  uid,
+                  name: part?.displayName || (uid === currentUid ? currentDisplayName : `Student ${uid.slice(0, 5)}`),
+                  correct: 0,
+                  total: 0,
+                };
+                prev.total += 1;
+                if (optId === p.correctOptionId) prev.correct += 1;
+                scores.set(uid, prev);
+              }
+            }
+            const leaders = Array.from(scores.values())
+              .sort((a, b) => b.correct - a.correct || b.total - a.total)
+              .slice(0, 5);
+            if (leaders.length === 0) return null;
+            return (
+              <div className="rounded-2xl bg-amber-500/10 border border-amber-400/25 p-3 space-y-2 shrink-0">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-amber-200 flex items-center gap-1.5">
+                    <Star className="w-3.5 h-3.5 fill-amber-300 text-amber-300" />
+                    Poll Leaderboard
+                  </span>
+                  <span className="text-[10px] text-amber-200/75 tabular-nums">
+                    {gradedPolls.length} graded poll{gradedPolls.length > 1 ? 's' : ''}
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {leaders.map((entry, idx) => (
+                    <div
+                      key={entry.uid}
+                      className={`flex items-center justify-between text-[11px] px-2 py-1 rounded-lg ${
+                        entry.uid === currentUid
+                          ? 'bg-blue-600/25 text-white font-bold'
+                          : 'bg-black/25 text-slate-200'
+                      }`}
+                    >
+                      <span className="truncate flex items-center gap-1.5">
+                        <span className="w-4 text-amber-300 font-black tabular-nums">#{idx + 1}</span>
+                        <span className="truncate">{entry.name}</span>
+                      </span>
+                      <span className="tabular-nums font-bold text-emerald-300 shrink-0">
+                        {entry.correct}/{entry.total}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
+
           {displayedPolls.length === 0 ? (
             <div className="flex flex-col items-center justify-center text-center text-slate-400 py-10">
               <BarChart2 className="w-8 h-8 mb-2 opacity-40" />
@@ -4498,6 +5622,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const overlayActive =
     Boolean(activeDrawer && !chatMinimized) ||
     Boolean(dockGroupOpen) ||
+    isStageControlOpen ||
     isControlSheetOpen ||
     isReactionsOpen ||
     isSettingsOpen ||
@@ -4529,22 +5654,12 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         }
       }}
       className="fixed z-[1000] bg-[#060b14] text-white flex flex-col overflow-hidden overscroll-none select-none"
-      style={
-        isForcedLandscape
-          ? {
-              top: '50%',
-              left: '50%',
-              width: `${Math.max(320, Math.max(viewportDims.w, viewportDims.h))}px`,
-              height: `${Math.max(320, Math.min(viewportDims.w, viewportDims.h))}px`,
-              transform: 'translate(-50%, -50%) rotate(90deg)',
-              transformOrigin: 'center center',
-            }
-          : {
-              inset: 0,
-              width: '100dvw',
-              height: '100dvh',
-            }
-      }
+      data-viewport={`${viewportDims.w}x${viewportDims.h}`}
+      style={{
+        inset: 0,
+        width: '100dvw',
+        height: '100dvh',
+      }}
     >
       {/* PERSISTENT MINIMAL STATE A CHIP (Always visible even when controls auto-hide; avoids whiteboard Add Page area!) */}
       {!chromeVisible ? (
@@ -4656,6 +5771,18 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         ) : null}
 
         <div className="flex items-center gap-1 shrink-0">
+          {isForcedLandscape ? (
+            <button
+              type="button"
+              onClick={handleToggleFullscreen}
+              aria-label="Rotate to landscape fullscreen"
+              title="Switch to landscape fullscreen"
+              className="h-8 px-2.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-[10.5px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
+            >
+              <RotateCw className="w-3 h-3" />
+              <span className="hidden xs:inline">Rotate</span>
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={handleToggleFullscreen}
@@ -4706,8 +5833,57 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       {/* FULLSCREEN EDGE-TO-EDGE STAGE (Whiteboard gets 95–100% area at all times!) */}
       <div className="flex-1 min-h-0 flex relative overflow-hidden">
         <main className="flex-1 min-w-0 min-h-0 w-full h-full flex flex-col relative">
-          <div className="relative flex-1 min-h-0 w-full overflow-hidden bg-[#0a101d]">
+          <div ref={mainStageRef} className="relative flex-1 min-h-0 w-full overflow-hidden bg-[#0a101d]">
+            {!isTeacher ? (
+              <RemoteAudioTrack
+                stream={!dvrBehindLive ? remoteTeacherPeer?.stream || null : null}
+                muted={teacherAudioMuted}
+                volume={teacherAudioVolume}
+                audioOutputDevice={media.audioOutputDevice}
+                audioRef={remoteTeacherAudioRef}
+                onAutoplayChange={setAudioAutoplayBlocked}
+              />
+            ) : null}
+            {!isTeacher && audioAutoplayBlocked && !dvrBehindLive ? (
+              <button
+                type="button"
+                data-no-autohide
+                onClick={() => {
+                  const el = remoteTeacherAudioRef.current;
+                  if (el) {
+                    el.play()
+                      .then(() => setAudioAutoplayBlocked(false))
+                      .catch(() => {});
+                  } else {
+                    setAudioAutoplayBlocked(false);
+                  }
+                }}
+                className="absolute top-14 left-1/2 -translate-x-1/2 z-[45] px-4 py-2 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow-2xl border border-white/25 flex items-center gap-2 cursor-pointer animate-pulse"
+              >
+                <Volume2 className="w-4 h-4" />
+                Tap to turn on sound
+              </button>
+            ) : null}
             {renderMainStage()}
+            {dvrBehindLive && dvrActiveFrame && (classroomData.stageLayout || 'teacher') === 'teacher' ? (
+              <div className="absolute inset-0 z-[24] bg-[#060b14] flex items-center justify-center">
+                <img
+                  src={dvrActiveFrame.url}
+                  alt="Live DVR playback frame"
+                  className={`w-full h-full ${
+                    dvrActiveFrame.mode === 'whiteboard' || dvrActiveFrame.mode === 'screen'
+                      ? 'object-contain'
+                      : 'object-cover'
+                  }`}
+                />
+                <div className="absolute top-14 left-3 px-2.5 py-1 rounded-full bg-amber-500/90 text-slate-950 text-[10.5px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-lg">
+                  <History className="w-3 h-3" />
+                  <span>
+                    {dvrPaused ? 'Paused' : `DVR ${dvrSpeed}x`} · -{Math.floor(Math.max(0, Math.round((dvrBounds.newest - dvrCursorTs) / 1000)) / 60)}:{String(Math.max(0, Math.round((dvrBounds.newest - dvrCursorTs) / 1000)) % 60).padStart(2, '0')}
+                  </span>
+                </div>
+              </div>
+            ) : null}
 
             {/* Teacher Question Presentation Mode Overlay (visible to ALL students) */}
             {classroomData.presentedQuestion ? (
@@ -4819,8 +5995,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               ))}
             </div>
 
-            {/* Spotlight Student Stage PiP (visible to ALL students & teacher when teacher brings a student on stage) */}
-            {classroomData.spotlightUserId ? (
+            {/* Spotlight Student Stage PiP (visible when teacher brings a student on stage in Teacher Focus mode) */}
+            {classroomData.spotlightUserId && (classroomData.stageLayout || 'teacher') === 'teacher' ? (
               <div
                 data-no-autohide
                 className="absolute top-14 right-3 w-32 h-24 sm:w-44 sm:h-28 rounded-2xl overflow-hidden border-2 border-amber-400 bg-[#0d1424] shadow-2xl z-20"
@@ -5577,13 +6753,201 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         onPointerMove={handleBarPointerMove}
         onPointerUp={handleBarPointerUp}
         onPointerCancel={handleBarPointerUp}
-        className={`fixed bottom-0 inset-x-0 pb-safe px-2.5 py-2 z-30 flex items-center justify-center pointer-events-none transition-all duration-200 ${
-          chromeVisible ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0'
-        }`}
+        className={`fixed bottom-0 inset-x-0 pb-safe px-2.5 sm:px-4 z-30 transition-all duration-200 ${
+          !isTeacher
+            ? 'pt-5 pb-2.5 bg-gradient-to-t from-black/90 via-black/65 to-transparent flex items-center justify-between gap-2'
+            : 'py-2 flex items-center justify-center pointer-events-none'
+        } ${chromeVisible ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0'}`}
         style={{ touchAction: 'none' }}
       >
+        {!isTeacher ? (
+          <>
+            {/* STUDENT: Clean YouTube-Style Live Bar (Left: LIVE/DVR, Sound Mute, Raise Hand) */}
+            <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (classroomData.dvrEnabled !== false) {
+                    if (dvrBehindLive) handleDvrGoLive();
+                    else setDvrBarVisible((v) => !v);
+                  }
+                }}
+                aria-label={dvrBehindLive ? 'Go back to live' : 'Live indicator and DVR rewind'}
+                title={dvrBehindLive ? 'Return to Live' : 'Live — tap to rewind DVR'}
+                className={`h-9 px-3 rounded-full flex items-center gap-1.5 text-xs font-extrabold tracking-wide transition-all active:scale-95 cursor-pointer ${
+                  dvrBehindLive
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'bg-rose-600/95 hover:bg-rose-500 text-white shadow-lg shadow-rose-900/40'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    dvrBehindLive ? 'bg-slate-950' : 'bg-white animate-pulse'
+                  }`}
+                />
+                <span>{dvrBehindLive ? 'GO LIVE' : 'LIVE'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setTeacherAudioMuted((m) => !m);
+                  setAudioAutoplayBlocked(false);
+                }}
+                aria-label={teacherAudioMuted ? 'Unmute instructor audio' : 'Mute instructor audio'}
+                title={teacherAudioMuted ? 'Unmute sound' : 'Mute sound'}
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-all active:scale-95 cursor-pointer"
+              >
+                {teacherAudioMuted || teacherAudioVolume === 0 ? (
+                  <VolumeX className="w-4 h-4 text-rose-300" />
+                ) : (
+                  <Volume2 className="w-4 h-4" />
+                )}
+              </button>
+
+              {canControlOwnMic ? (
+                <button
+                  type="button"
+                  onClick={media.toggleMicrophone}
+                  aria-label={media.microphoneEnabled ? 'Mute microphone' : 'Unmute microphone'}
+                  className={`w-9 h-9 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+                    media.microphoneEnabled
+                      ? 'bg-white/15 hover:bg-white/25 text-white'
+                      : 'bg-rose-600 hover:bg-rose-500 text-white'
+                  }`}
+                >
+                  {media.microphoneEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+                </button>
+              ) : null}
+
+              {canControlOwnCamera ? (
+                <button
+                  type="button"
+                  onClick={media.toggleCamera}
+                  aria-label={media.cameraEnabled ? 'Turn off camera' : 'Turn on camera'}
+                  className={`w-9 h-9 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+                    media.cameraEnabled
+                      ? 'bg-white/15 hover:bg-white/25 text-white'
+                      : 'bg-rose-600 hover:bg-rose-500 text-white'
+                  }`}
+                >
+                  {media.cameraEnabled ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                onClick={handleToggleHand}
+                aria-label={isHandRaised ? 'Lower hand' : 'Raise hand'}
+                title={isHandRaised ? 'Lower hand' : 'Raise hand'}
+                className={`w-9 h-9 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+                  isHandRaised
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'bg-white/10 hover:bg-white/20 text-white'
+                }`}
+              >
+                <Hand className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* STUDENT: Right side — Live Chat, Doubts, Reactions, Settings (Quality+Audio), Fullscreen */}
+            <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5">
+              {/* Live Chat (replaces Comments in live mode) */}
+              <button
+                type="button"
+                onClick={() => {
+                  setDockGroupOpen(null);
+                  if (activeDrawer === 'chat' && !chatMinimized) {
+                    setActiveDrawer(null);
+                  } else {
+                    setChatMinimized(false);
+                    setActiveDrawer('chat');
+                  }
+                }}
+                aria-label="Open live chat"
+                title="Live Chat"
+                className={`relative h-9 px-2.5 sm:px-3 rounded-full flex items-center gap-1.5 text-xs font-semibold transition-all active:scale-95 cursor-pointer ${
+                  activeDrawer === 'chat' && !chatMinimized
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-white/10 hover:bg-white/20 text-white'
+                }`}
+              >
+                <MessageSquare className="w-4 h-4" />
+                <span className="hidden md:inline">Chat</span>
+                {unreadChatCount > 0 ? (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold flex items-center justify-center">
+                    {unreadChatCount > 99 ? '99+' : unreadChatCount}
+                  </span>
+                ) : null}
+              </button>
+
+              {/* Doubts (right next to Live Chat!) */}
+              <button
+                type="button"
+                onClick={() => {
+                  setDockGroupOpen(null);
+                  setActiveDrawer(activeDrawer === 'qa' ? null : 'qa');
+                }}
+                aria-label="Open doubts"
+                title="Doubts"
+                className={`relative h-9 px-2.5 sm:px-3 rounded-full flex items-center gap-1.5 text-xs font-semibold transition-all active:scale-95 cursor-pointer ${
+                  activeDrawer === 'qa'
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-white/10 hover:bg-white/20 text-white'
+                }`}
+              >
+                <HelpCircle className="w-4 h-4" />
+                <span className="hidden md:inline">Doubts</span>
+                {pendingQuestions.length > 0 ? (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-amber-500 text-slate-950 text-[9px] font-bold flex items-center justify-center">
+                    {pendingQuestions.length > 99 ? '99+' : pendingQuestions.length}
+                  </span>
+                ) : null}
+              </button>
+
+              {/* Reactions */}
+              <button
+                type="button"
+                onClick={() => {
+                  setDockGroupOpen(null);
+                  setIsReactionsOpen(true);
+                }}
+                aria-label="Send reaction"
+                title="Reactions"
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-all active:scale-95 cursor-pointer"
+              >
+                <SmilePlus className="w-4 h-4" />
+              </button>
+
+              {/* Settings (Quality, Audio, Speaker, Relay Mode) */}
+              <button
+                type="button"
+                onClick={() => {
+                  setDockGroupOpen(null);
+                  setIsSettingsOpen(true);
+                }}
+                aria-label="Quality and audio settings"
+                title="Quality & Audio Settings"
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-all active:scale-95 cursor-pointer"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+
+              {/* Fullscreen */}
+              <button
+                type="button"
+                onClick={handleToggleFullscreen}
+                aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-all active:scale-95 cursor-pointer"
+              >
+                {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+              </button>
+            </div>
+          </>
+        ) : (
         <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 rounded-full bg-[#0b1325]/96 border border-white/15 shadow-2xl">
-          {/* Mic (Teacher or Stage/Allowed Student only) */}
+          {/* Mic (Teacher) */}
           {canControlOwnMic ? (
             <button
               type="button"
@@ -5597,16 +6961,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             >
               {media.microphoneEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
             </button>
-          ) : (
-            <div
-              title="Microphone controlled by Teacher"
-              className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/[0.06] border border-white/10 text-slate-400 flex items-center justify-center"
-            >
-              <Lock className="w-3.5 h-3.5" />
-            </div>
-          )}
+          ) : null}
 
-          {/* Camera (Teacher or Stage/Allowed Student only) */}
+          {/* Camera (Teacher) */}
           {canControlOwnCamera ? (
             <button
               type="button"
@@ -5622,31 +6979,49 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             </button>
           ) : null}
 
-          {/* Grouped TEACH button (Teacher only: Cam / Board / Screen / Add File / Record / Pause) */}
-          {isTeacher ? (
-            <button
-              type="button"
-              onClick={() => setDockGroupOpen((g) => (g === 'teach' ? null : 'teach'))}
-              aria-label="Teaching tools"
-              title="Teach & Share"
-              className={`h-9 sm:h-10 px-3 rounded-full flex items-center gap-1.5 text-xs font-bold transition-all active:scale-95 ${
-                dockGroupOpen === 'teach' || recordingStatus === 'RECORDING'
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
-              }`}
-            >
-              {recordingStatus === 'RECORDING' ? (
-                <span className="w-2 h-2 rounded-full bg-rose-400 animate-pulse" />
-              ) : (
-                <PenTool className="w-3.5 h-3.5" />
-              )}
-              <span className="hidden sm:inline">Teach</span>
-            </button>
-          ) : null}
+          {/* Grouped TEACH button */}
+          <button
+            type="button"
+            onClick={() => setDockGroupOpen((g) => (g === 'teach' ? null : 'teach'))}
+            aria-label="Teaching tools"
+            title="Teach & Share"
+            className={`h-9 sm:h-10 px-3 rounded-full flex items-center gap-1.5 text-xs font-bold transition-all active:scale-95 ${
+              dockGroupOpen === 'teach' || recordingStatus === 'RECORDING'
+                ? 'bg-blue-600 text-white'
+                : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+            }`}
+          >
+            {recordingStatus === 'RECORDING' ? (
+              <span className="w-2 h-2 rounded-full bg-rose-400 animate-pulse" />
+            ) : (
+              <PenTool className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden sm:inline">Teach</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setDockGroupOpen(null);
+              setIsStageControlOpen(true);
+            }}
+            aria-label="Stage and DVR control"
+            title="Stage Control"
+            className={`h-9 sm:h-10 px-3 rounded-full flex items-center gap-1.5 text-xs font-bold transition-all active:scale-95 cursor-pointer ${
+              isStageControlOpen ||
+              classroomData.spotlightUserId ||
+              (classroomData.stageLayout && classroomData.stageLayout !== 'teacher')
+                ? 'bg-amber-500 text-slate-950'
+                : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+            }`}
+          >
+            <Star className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Stage</span>
+          </button>
 
           <div className="w-px h-5 bg-white/15 mx-0.5" />
 
-          {/* Grouped CLASSROOM button (Polls, Q&A, People, Files, Notes) */}
+          {/* Grouped CLASSROOM button (Polls, Q&A, People, Files) */}
           <button
             type="button"
             onClick={() => setDockGroupOpen((g) => (g === 'classroom' ? null : 'classroom'))}
@@ -5660,7 +7035,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           >
             <LayoutGrid className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Classroom</span>
-            {isTeacher && pendingQuestions.length > 0 ? (
+            {pendingQuestions.length > 0 ? (
               <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-[#0b1325]" />
             ) : null}
           </button>
@@ -5707,24 +7082,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             <SmilePlus className="w-4 h-4" />
           </button>
 
-          {/* Raise Hand (students) */}
-          {!isTeacher ? (
-            <button
-              type="button"
-              onClick={handleToggleHand}
-              aria-label={isHandRaised ? 'Lower hand' : 'Raise hand'}
-              title={isHandRaised ? 'Lower hand' : 'Raise hand'}
-              className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition-all active:scale-95 ${
-                isHandRaised
-                  ? 'bg-amber-500 text-slate-950'
-                  : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
-              }`}
-            >
-              <Hand className="w-4 h-4" />
-            </button>
-          ) : null}
-
-          {/* More Controls (Swipe-up sheet) */}
+          {/* Settings & More */}
           <button
             type="button"
             onClick={() => {
@@ -5738,7 +7096,62 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             <MoreHorizontal className="w-4 h-4" />
           </button>
         </div>
+        )}
       </footer>
+
+      {/* Rolling Live DVR Playback Bar (available to students when enabled & teachers anytime) */}
+      {(isTeacher || classroomData.dvrEnabled !== false) && (
+        <LiveDvrBar
+          visible={dvrBarVisible && chromeVisible}
+          isBehindLive={dvrBehindLive}
+          isPaused={dvrPaused}
+          playbackSpeed={dvrSpeed}
+          oldestTs={dvrBounds.oldest}
+          newestTs={dvrBounds.newest}
+          cursorTs={dvrCursorTs}
+          bufferedCount={dvrBounds.count}
+          gaps={dvrGaps}
+          hasAudio={dvrHasAudio}
+          resumePromptMs={dvrResumePromptMs}
+          onTogglePause={handleDvrTogglePause}
+          onSeekOffsetSeconds={handleDvrSeekOffsetSeconds}
+          onSeekTs={handleDvrSeekTs}
+          onStartFromBeginning={handleDvrStartFromBeginning}
+          onResumeSavedProgress={handleDvrResumeSavedProgress}
+          onDismissResumePrompt={() => setDvrResumePromptMs(null)}
+          onCycleSpeed={handleDvrCycleSpeed}
+          onGoLive={handleDvrGoLive}
+          onClose={() => setDvrBarVisible(false)}
+        />
+      )}
+
+      {/* Teacher Stage & Live DVR Control Panel */}
+      {isTeacher && (
+        <StageControlPanel
+          isOpen={isStageControlOpen}
+          onClose={() => setIsStageControlOpen(false)}
+          teachingMode={teachingMode}
+          stageLayout={(classroomData.stageLayout as StageLayoutMode) || 'teacher'}
+          stageLocked={Boolean(classroomData.stageLocked)}
+          dvrEnabled={classroomData.dvrEnabled !== false}
+          isClassPaused={Boolean(classroomData.isPaused)}
+          spotlightUserId={classroomData.spotlightUserId}
+          spotlightUserName={classroomData.spotlightUserName}
+          participants={participants}
+          currentUid={currentUid}
+          onSwitchTeachingMode={handleSwitchTeachingMode}
+          onChangeStageLayout={handleChangeStageLayout}
+          onToggleStageLock={handleToggleStageLock}
+          onToggleDvrEnabled={handleToggleDvrEnabled}
+          onTogglePauseClass={handleTogglePauseClass}
+          onSpotlightParticipant={handleSpotlightParticipant}
+          onClearSpotlight={handleClearSpotlight}
+          onToggleParticipantMic={handleMuteParticipant}
+          onToggleParticipantCamera={handleToggleParticipantCamera}
+          onMuteAllStudents={handleMuteAll}
+          onLowerAllHands={handleLowerAllHands}
+        />
+      )}
 
       {/* SWIPE-UP EXPANDED CONTROL SHEET (Clean, zero repetition) */}
       <LiveControlSheet
@@ -5949,6 +7362,91 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 ))}
               </div>
             </div>
+
+            {/* Audio & Volume Controls */}
+            {!isTeacher ? (
+              <div className="space-y-2.5 pt-2 border-t border-white/10">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                    {teacherAudioMuted || teacherAudioVolume === 0 ? (
+                      <VolumeX className="w-3.5 h-3.5 text-rose-300" />
+                    ) : (
+                      <Volume2 className="w-3.5 h-3.5 text-emerald-300" />
+                    )}
+                    Instructor Audio ({teacherAudioMuted ? 'Muted' : `${Math.round(teacherAudioVolume * 100)}%`})
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setTeacherAudioMuted((m) => !m)}
+                    className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-white cursor-pointer"
+                  >
+                    {teacherAudioMuted ? 'Unmute' : 'Mute'}
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={teacherAudioMuted ? 0 : teacherAudioVolume}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setTeacherAudioVolume(v);
+                    if (v > 0 && teacherAudioMuted) setTeacherAudioMuted(false);
+                  }}
+                  aria-label="Instructor audio volume"
+                  className="w-full accent-blue-500 cursor-pointer"
+                />
+                {media.devices.audioOutputs.length > 0 ? (
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-slate-400">Speaker / Output</label>
+                    <select
+                      value={media.audioOutputDevice}
+                      onChange={(e) => media.setAudioOutput(e.target.value)}
+                      className="w-full h-9 px-3 rounded-xl bg-white/[0.06] border border-white/15 text-xs text-white focus:outline-none focus:border-blue-400"
+                    >
+                      <option value="default" className="bg-[#0e1627]">Default Speaker</option>
+                      {media.devices.audioOutputs.map((d) => (
+                        <option key={d.deviceId} value={d.deviceId} className="bg-[#0e1627]">
+                          {d.label || `Speaker ${d.deviceId.slice(0, 6)}`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : null}
+                <div className="flex items-center justify-between pt-1">
+                  <span className="text-[11px] text-slate-300">Low-Latency Relay Fallback</span>
+                  <button
+                    type="button"
+                    onClick={() => setRelayForced((v) => !v)}
+                    className={`px-3 py-1 rounded-full text-[11px] font-bold border cursor-pointer ${
+                      relayForced
+                        ? 'bg-amber-500/25 border-amber-400/50 text-amber-200'
+                        : 'bg-white/[0.05] border-white/15 text-slate-300'
+                    }`}
+                  >
+                    {relayForced ? 'On' : 'Auto'}
+                  </button>
+                </div>
+              </div>
+            ) : media.devices.audioInputs.length > 0 ? (
+              <div className="space-y-1 pt-2 border-t border-white/10">
+                <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                  <Mic className="w-3.5 h-3.5" /> Microphone Input
+                </label>
+                <select
+                  value={media.selectedAudioInputId}
+                  onChange={(e) => void media.setAudioInput(e.target.value)}
+                  className="w-full h-9 px-3 rounded-xl bg-white/[0.06] border border-white/15 text-xs text-white focus:outline-none focus:border-blue-400"
+                >
+                  {media.devices.audioInputs.map((d) => (
+                    <option key={d.deviceId} value={d.deviceId} className="bg-[#0e1627]">
+                      {d.label || `Microphone ${d.deviceId.slice(0, 6)}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : null}
           </div>
         </div>
       ) : null}

@@ -20,6 +20,7 @@ import {
   ChapterFolder,
 } from '../types';
 import { SUBJECTS } from '../lib/constants';
+import { useManagedSubjects } from '../lib/subjectsStore';
 import { useAuth } from '../context/AuthContext';
 
 export interface PreClassAttachmentDraft {
@@ -203,7 +204,12 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
     setLinkUrl('');
   };
 
-  const currentSubjectObj = SUBJECTS.find((s) => s.id === subjectId) || SUBJECTS[0];
+  const managedSubjects = useManagedSubjects();
+  const currentSubjectObj =
+    managedSubjects.find((s) => s.id === subjectId) ||
+    SUBJECTS.find((s) => s.id === subjectId) ||
+    managedSubjects[0] ||
+    SUBJECTS[0];
   const isSenior = classLevel === 'Class 11' || classLevel === 'Class 12';
 
   const handleSubmit = async (isDraft = false) => {
@@ -415,7 +421,7 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
                 }}
                 className={`${inputClass} disabled:opacity-75 disabled:cursor-not-allowed`}
               >
-                {SUBJECTS.map((s) => (
+                {managedSubjects.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
                   </option>

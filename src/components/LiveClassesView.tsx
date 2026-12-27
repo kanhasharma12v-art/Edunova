@@ -9,6 +9,10 @@ import {
   Search,
   ArrowRight,
   FileText,
+  AlertCircle,
+  Loader2,
+  RefreshCw,
+  Square,
 } from 'lucide-react';
 import {
   collection,
@@ -18,15 +22,29 @@ import {
   doc,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-import { LiveClass, LiveClassStatus, SubjectFolder, ChapterFolder } from '../types';
+import { LiveClass, SubjectFolder, ChapterFolder, StudyMaterial, Quiz, QuizAttempt, MistakeItem } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { useDebounce } from '../hooks/useDebounce';
-import { matchesStudentClass, normalizeClassLevel } from '../lib/constants';
+import { matchesStudentClass, mergeLiveClassLists, normalizeClassLevel } from '../lib/constants';
 import { PaginationControls } from './ui/ProductionUI';
 import { CreateLiveClassModal, type PreClassAttachmentDraft } from './CreateLiveClassModal';
 import { LiveWaitingRoomModal } from './LiveWaitingRoomModal';
 import { LiveClassroomModal } from './LiveClassroomModal';
-import { PostClassHubModal } from './PostClassHubModal';
+import { ReplayClassPage } from './ReplayClassPage';
+import { TestRunnerPage, type TestCompletionResult } from './TestRunnerPage';
+import { PdfViewerPage } from './PdfViewerPage';
+import {
+  LectureCard,
+  QuizResultModal,
+  groupLecturesByDate,
+  matchAssignedQuiz,
+  matchLectureMaterials,
+} from './LectureCard';
+import {
+  fetchAllWatchProgress,
+  type QuizDraftRecord,
+  type WatchProgressRecord,
+} from '../lib/replayClient';
 import {
   enterLiveFullscreenAndLandscape,
   exitLiveFullscreenAndLandscape,
@@ -37,6 +55,14 @@ interface LiveClassesViewProps {
   onLiveClassesSync?: (classes: LiveClass[]) => void;
   subjectFolders?: SubjectFolder[];
   chapterFolders?: ChapterFolder[];
+  materials?: StudyMaterial[];
+  quizzes?: Quiz[];
+  quizAttempts?: QuizAttempt[];
+  quizDrafts?: Record<string, QuizDraftRecord>;
+  onSaveAttempt?: (attempt: Omit<QuizAttempt, 'id' | 'completedAt'>) => Promise<void>;
+  onSaveQuizDraft?: (quizId: string, answers: number[], currentIndex: number) => void;
+  onRecordMistake?: (mistake: Omit<MistakeItem, 'id' | 'createdAt'>) => Promise<void>;
+  onAddMaterial?: (mat: Omit<StudyMaterial, 'id' | 'createdAt'>) => Promise<void>;
 }
 
 const LIVE_CLASSES_CACHE_KEY = 'edunova_live_classes_v1';
@@ -63,34 +89,106 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
   onLiveClassesSync,
   subjectFolders = [],
   chapterFolders = [],
+  materials = [],
+  quizzes = [],
+  quizAttempts = [],
+  quizDrafts = {},
+  onSaveAttempt,
+  onSaveQuizDraft,
+  onRecordMistake,
+  onAddMaterial,
 }) => {
   const { userProfile, currentUser, role, activeAssignment, sessionToken } = useAuth();
   const isTeacher = role === 'teacher' || role === 'admin';
+  const currentUid = currentUser?.uid || userProfile?.id || '';
   const lockedAssignment = role === 'teacher' ? activeAssignment : null;
   const canSchedule = role === 'admin' || (role === 'teacher' && Boolean(activeAssignment?.permissions.canScheduleClasses));
 
   // Live classes list merged from local cache, server store, and Firestore
   const [liveClasses, setLiveClasses] = useState<LiveClass[]>(() => readCachedLiveClasses());
+  const [loadingClasses, setLoadingClasses] = useState<boolean>(() => readCachedLiveClasses().length === 0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
   const [filterTab, setFilterTab] = useState<'all' | 'live' | 'upcoming' | 'recordings' | 'analytics'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const debouncedSearch = useDebounce(searchQuery, 200);
   const [currentPage, setCurrentPage] = useState(1);
   const PAGE_SIZE = 9;
 
-  // Modals state
+  // Modals / Full-page viewers state
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [selectedClassForWaiting, setSelectedClassForWaiting] = useState<LiveClass | null>(null);
   const [selectedClassForRoom, setSelectedClassForRoom] = useState<LiveClass | null>(null);
-  const [selectedClassForHub, setSelectedClassForHub] = useState<LiveClass | null>(null);
+  const [selectedClassForReplay, setSelectedClassForReplay] = useState<LiveClass | null>(null);
+  const [runningQuiz, setRunningQuiz] = useState<Quiz | null>(null);
+  const [resultQuiz, setResultQuiz] = useState<Quiz | null>(null);
+  const [viewingMaterial, setViewingMaterial] = useState<StudyMaterial | null>(null);
+  const [watchProgressMap, setWatchProgressMap] = useState<Record<string, WatchProgressRecord>>({});
   const [initialAudioState, setInitialAudioState] = useState(true);
   const [initialVideoState, setInitialVideoState] = useState(true);
 
   const [successToast, setSuccessToast] = useState<string | null>(null);
+  const [confirmEndClassId, setConfirmEndClassId] = useState<string | null>(null);
+  const [endingClassId, setEndingClassId] = useState<string | null>(null);
 
-  // Inform App shell to hide Navbar + BottomNav while inside live classroom
+  // Load persistent per-student Watch Progress across page reloads & devices
   useEffect(() => {
-    onLiveSessionChange?.(Boolean(selectedClassForRoom));
-  }, [selectedClassForRoom, onLiveSessionChange]);
+    if (!currentUid) return;
+    let active = true;
+    void fetchAllWatchProgress(currentUid, {
+      userId: currentUid,
+      userName: userProfile?.displayName || currentUser?.displayName || undefined,
+      userRole: role || 'student',
+      sessionToken,
+    }).then((map) => {
+      if (active) setWatchProgressMap(map);
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentUid, userProfile?.displayName, currentUser?.displayName, role, sessionToken]);
+
+  const handleWatchProgressUpdated = (record: WatchProgressRecord) => {
+    if (!record?.classId) return;
+    setWatchProgressMap((prev) => ({
+      ...prev,
+      [record.classId]: record,
+    }));
+  };
+
+  const handleQuizComplete = async (result: TestCompletionResult) => {
+    if (!runningQuiz) return;
+    if (onSaveAttempt) {
+      await onSaveAttempt({
+        quizId: runningQuiz.id,
+        quizTitle: runningQuiz.title,
+        userId: currentUid || 'student-user',
+        score: result.score,
+        total: result.total,
+        answers: result.answers,
+      });
+    }
+    if (onRecordMistake) {
+      for (const wrong of result.mistakes) {
+        await onRecordMistake({
+          userId: currentUid || 'student-user',
+          subject: runningQuiz.subject,
+          topic: runningQuiz.chapter,
+          question: wrong.question,
+          studentAnswer: wrong.selectedAnswer,
+          correctAnswer: wrong.correctAnswer,
+          explanation: wrong.explanation,
+        });
+      }
+    }
+  };
+
+  // Inform App shell to hide Navbar + BottomNav while inside live classroom or full-page replay/quiz
+  useEffect(() => {
+    onLiveSessionChange?.(
+      Boolean(selectedClassForRoom || selectedClassForReplay || runningQuiz || viewingMaterial)
+    );
+  }, [selectedClassForRoom, selectedClassForReplay, runningQuiz, viewingMaterial, onLiveSessionChange]);
 
   // Safety cleanup when leaving the Live tab
   useEffect(() => {
@@ -99,51 +197,9 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
     };
   }, [onLiveSessionChange]);
 
-  // Status priority so stale snapshots never downgrade LIVE/ENDED/AVAILABLE back to SCHEDULED
-  const mergeClassLists = (firestoreList: LiveClass[], serverList: LiveClass[]): LiveClass[] => {
-    const rankStatus = (s?: LiveClassStatus) => {
-      switch (s) {
-        case 'AVAILABLE':
-          return 4;
-        case 'ENDED':
-          return 3;
-        case 'PROCESSING':
-          return 3;
-        case 'LIVE':
-          return 2;
-        case 'CANCELLED':
-          return 5;
-        default:
-          return 1;
-      }
-    };
-    const pickNewer = (a: LiveClass, b: LiveClass): LiveClass => {
-      const tA = new Date(a.updatedAt || a.actualEndedAt || a.actualStartedAt || a.createdAt || 0).getTime();
-      const tB = new Date(b.updatedAt || b.actualEndedAt || b.actualStartedAt || b.createdAt || 0).getTime();
-      const rA = rankStatus(a.status);
-      const rB = rankStatus(b.status);
-      if (rA !== rB && Math.abs(tA - tB) < 10 * 60 * 1000) {
-        return rA > rB ? { ...b, ...a } : { ...a, ...b };
-      }
-      return tB >= tA ? { ...a, ...b } : { ...b, ...a };
-    };
-    const combinedMap = new Map<string, LiveClass>();
-    for (const c of serverList) {
-      if (c?.id) combinedMap.set(c.id, c);
-    }
-    for (const c of firestoreList) {
-      if (!c?.id) continue;
-      const existing = combinedMap.get(c.id);
-      combinedMap.set(c.id, existing ? pickNewer(existing, c) : c);
-    }
-    const merged = Array.from(combinedMap.values());
-    merged.sort((a, b) => {
-      if (a.status === 'LIVE' && b.status !== 'LIVE') return -1;
-      if (b.status === 'LIVE' && a.status !== 'LIVE') return 1;
-      return new Date(b.scheduledStartAt || b.createdAt).getTime() - new Date(a.scheduledStartAt || a.createdAt).getTime();
-    });
-    return merged;
-  };
+  // Terminal status priority so stale snapshots never downgrade ENDED/AVAILABLE/CANCELLED back to LIVE
+  const mergeClassLists = (firestoreList: LiveClass[], serverList: LiveClass[]): LiveClass[] =>
+    mergeLiveClassLists(firestoreList, serverList);
 
   // Real-time Firestore subscription to liveClasses + Server sync (no stale HTTP cache)
   useEffect(() => {
@@ -166,15 +222,23 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
           headers: { Accept: 'application/json' },
         });
         const ct = res.headers.get('content-type') || '';
-        if (!res.ok || !ct.includes('application/json')) return;
+        if (!res.ok || !ct.includes('application/json')) {
+          if (isSubscribed && latestFirestore.length === 0) {
+            setLoadError(`Could not load live classes from server (HTTP ${res.status}).`);
+          }
+          return;
+        }
         const data = await res.json();
         if (!isSubscribed) return;
         latestServer = Array.isArray(data?.liveClasses) ? data.liveClasses : [];
-        if (latestFirestore.length > 0 || latestServer.length > 0) {
-          commitMerged(latestFirestore, latestServer);
+        setLoadError(null);
+        setLoadingClasses(false);
+        commitMerged(latestFirestore, latestServer);
+      } catch (err: any) {
+        if (isSubscribed && latestFirestore.length === 0) {
+          setLoadError(err?.message || 'Unable to reach class schedule server.');
+          setLoadingClasses(false);
         }
-      } catch {
-        // Safe when running on static preview hosts without /api
       }
     };
 
@@ -189,12 +253,11 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
           loaded.push({ id: snap.id, ...(snap.data() as any) });
         });
         latestFirestore = loaded;
-        if (latestFirestore.length > 0 || latestServer.length > 0) {
-          commitMerged(latestFirestore, latestServer);
-        }
+        setLoadError(null);
+        setLoadingClasses(false);
+        commitMerged(latestFirestore, latestServer);
       },
-      (err) => {
-        console.warn('liveClasses listener notice, falling back to server list:', err);
+      () => {
         void safeFetchServerClasses();
       }
     );
@@ -208,7 +271,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
       window.clearInterval(refreshTimer);
       unsub();
     };
-  }, [onLiveClassesSync]);
+  }, [onLiveClassesSync, retryTick]);
 
   // Strict class-level filtering:
   // - Teachers see ONLY their active assigned subject & normalized classLevel
@@ -242,7 +305,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
 
     if (filterTab === 'live') return c.status === 'LIVE';
     if (filterTab === 'upcoming') return c.status === 'SCHEDULED';
-    if (filterTab === 'recordings') return c.status === 'AVAILABLE' || !!c.recordingUrl;
+    if (filterTab === 'recordings') return c.status === 'AVAILABLE' || c.status === 'ENDED' || !!c.recordingUrl;
     return true;
   });
 
@@ -358,9 +421,32 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
               uploadedByName: uploaderName,
               preClass: true,
               createdAt: nowIso,
-            }).catch((err) => console.warn('Could not save pre-class note:', err))
+            }).catch(() => {})
           )
         );
+        // Mirror pre-class notes/PDFs into the Study Library so students joining later always see them
+        if (onAddMaterial) {
+          for (const item of preClassResources) {
+            const isPdf =
+              (item.fileType || '').toLowerCase().includes('pdf') ||
+              item.name.toLowerCase().endsWith('.pdf') ||
+              item.fileUrl.toLowerCase().endsWith('.pdf');
+            await onAddMaterial({
+              title: item.name.replace(/\.pdf$/i, ''),
+              subject: authoritativeClass.subjectName || 'General',
+              chapter: authoritativeClass.chapterTitle || 'General',
+              topic: authoritativeClass.title,
+              ...(authoritativeClass.subjectFolderId ? { subjectFolderId: authoritativeClass.subjectFolderId } : {}),
+              ...(authoritativeClass.chapterFolderId ? { chapterFolderId: authoritativeClass.chapterFolderId } : {}),
+              category: 'note',
+              classLevels: authoritativeClass.classLevel ? [authoritativeClass.classLevel] : ['All Classes'],
+              type: isPdf ? 'pdf' : 'note',
+              content: item.fileType === 'link' ? `Reference link: ${item.fileUrl}` : `Pre-class note for ${authoritativeClass.title}`,
+              ...(isPdf || item.fileUrl.startsWith('/uploads/') ? { fileUrl: item.fileUrl, fileName: item.name } : {}),
+              ...(item.fileSize ? { fileSizeBytes: item.fileSize } : {}),
+            }).catch(() => {});
+          }
+        }
       }
     }
 
@@ -441,6 +527,9 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
         title: cls.title,
         subjectName: cls.subjectName,
         subjectId: cls.subjectId,
+        ...(cls.subjectFolderId ? { subjectFolderId: cls.subjectFolderId } : {}),
+        ...(cls.chapterFolderId ? { chapterFolderId: cls.chapterFolderId } : {}),
+        ...(cls.chapterTitle ? { chapterTitle: cls.chapterTitle } : {}),
         classLevel: cls.classLevel,
         batchId: cls.batchId,
         expectedDurationMinutes: cls.expectedDurationMinutes,
@@ -448,6 +537,73 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
         scheduledStartAt: cls.scheduledStartAt,
       }),
     }).catch(() => {});
+  };
+
+  // Mark a class as ENDED in local state + cache + Firestore + persisted server store
+  const markClassEndedLocally = (cls: LiveClass): LiveClass => {
+    const endedAtIso = new Date().toISOString();
+    const endedStatus: LiveClass['status'] = cls.recordingUrl ? 'AVAILABLE' : 'ENDED';
+    const endedObj: LiveClass = {
+      ...cls,
+      status: endedStatus,
+      actualEndedAt: cls.actualEndedAt || endedAtIso,
+      updatedAt: endedAtIso,
+    };
+    setLiveClasses((prev) => {
+      const next = prev.map((c) => (c.id === cls.id ? endedObj : c));
+      writeCachedLiveClasses(next);
+      onLiveClassesSync?.(next);
+      return next;
+    });
+    return endedObj;
+  };
+
+  // Allow teachers/admins to permanently end a LIVE class straight from the card list
+  const handleQuickEndClass = async (cls: LiveClass) => {
+    if (!isTeacher || endingClassId) return;
+    setEndingClassId(cls.id);
+    setConfirmEndClassId(null);
+    const endedAtIso = new Date().toISOString();
+    const endedStatus: LiveClass['status'] = cls.recordingUrl ? 'AVAILABLE' : 'ENDED';
+    const token = sessionToken || localStorage.getItem('edunova_session_token') || '';
+    try {
+      const [srvRes] = await Promise.allSettled([
+        fetch(`/api/classes/${encodeURIComponent(cls.id)}/end`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-edunova-role': role || 'teacher',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            role: role || 'teacher',
+            userId: currentUser?.uid || userProfile?.id || '',
+            userName: userProfile?.displayName || cls.teacherName || 'Teacher',
+          }),
+        }),
+        setDoc(
+          doc(db, 'liveClasses', cls.id),
+          {
+            status: endedStatus,
+            actualEndedAt: cls.actualEndedAt || endedAtIso,
+            updatedAt: endedAtIso,
+          },
+          { merge: true }
+        ),
+      ]);
+      const srvOk = srvRes.status === 'fulfilled' && srvRes.value.ok;
+      markClassEndedLocally(cls);
+      setSuccessToast(
+        srvOk
+          ? `"${cls.title}" has been permanently ended.`
+          : `"${cls.title}" ended in database. Refresh if server was restarting.`
+      );
+      setTimeout(() => setSuccessToast(null), 4000);
+    } catch (err: any) {
+      setLoadError(err?.message || 'Could not end live class. Please try again.');
+    } finally {
+      setEndingClassId(null);
+    }
   };
 
   // Counts (scoped strictly to visibleClasses for teachers)
@@ -602,7 +758,37 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {isTeacher &&
+                    (confirmEndClassId === cls.id ? (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={endingClassId === cls.id}
+                          onClick={() => void handleQuickEndClass(cls)}
+                          className="px-3.5 py-2.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-bold text-xs cursor-pointer disabled:opacity-60"
+                        >
+                          {endingClassId === cls.id ? 'Ending...' : 'Confirm End'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmEndClassId(null)}
+                          className="px-3 py-2.5 rounded-xl bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmEndClassId(cls.id)}
+                        className="px-4 py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-700 dark:hover:bg-slate-600 text-white font-bold text-xs sm:text-sm flex items-center gap-1.5 transition cursor-pointer"
+                        title="End this live class permanently"
+                      >
+                        <Square className="w-3.5 h-3.5 fill-current" />
+                        <span>End Class</span>
+                      </button>
+                    ))}
                   <button
                     onClick={() => handleOpenWaitingRoom(cls)}
                     className="px-6 py-3 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg shadow-rose-600/30 transition cursor-pointer"
@@ -623,7 +809,35 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
           Class Schedule & Sessions ({filteredClasses.length})
         </h3>
 
-        {filteredClasses.length === 0 ? (
+        {loadingClasses && filteredClasses.length === 0 ? (
+          <div className="text-center py-16 bg-slate-50 dark:bg-slate-800/40 rounded-3xl border border-slate-200 dark:border-slate-800 space-y-3 p-6">
+            <Loader2 className="w-7 h-7 animate-spin text-blue-600 mx-auto" />
+            <h4 className="font-bold text-slate-800 dark:text-slate-200 text-sm">
+              Loading classes &amp; recordings...
+            </h4>
+            <p className="text-xs text-slate-500">Fetching the latest schedule from server and cloud database.</p>
+          </div>
+        ) : loadError && filteredClasses.length === 0 ? (
+          <div className="text-center py-14 bg-rose-50 dark:bg-rose-950/30 rounded-3xl border border-rose-200 dark:border-rose-800/60 space-y-3 p-6">
+            <AlertCircle className="w-7 h-7 text-rose-500 mx-auto" />
+            <h4 className="font-bold text-rose-800 dark:text-rose-200 text-sm">
+              Could not load live classes
+            </h4>
+            <p className="text-xs text-rose-700/90 dark:text-rose-300 max-w-sm mx-auto">{loadError}</p>
+            <button
+              type="button"
+              onClick={() => {
+                setLoadingClasses(true);
+                setLoadError(null);
+                setRetryTick((t) => t + 1);
+              }}
+              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : filteredClasses.length === 0 ? (
           <div className="text-center py-16 bg-slate-50 dark:bg-slate-800/40 rounded-3xl border border-slate-200 dark:border-slate-800 space-y-3 p-6">
             <div className="w-12 h-12 rounded-full bg-slate-200 dark:bg-slate-700 flex items-center justify-center mx-auto text-slate-400">
               <Calendar className="w-6 h-6" />
@@ -637,116 +851,179 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
                 : 'Your instructors will post upcoming masterclasses here. Check back soon!'}
             </p>
           </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {paginatedClasses.map((cls) => {
-              const isLive = cls.status === 'LIVE';
-              const isEnded = cls.status === 'ENDED';
-              const isAvailable = cls.status === 'AVAILABLE' || !!cls.recordingUrl;
-              const isScheduled = cls.status === 'SCHEDULED';
+        ) : (() => {
+          const isRecordingsOnly = filterTab === 'recordings';
+          const activeItems = paginatedClasses.filter(
+            (c) => c.status === 'LIVE' || c.status === 'SCHEDULED'
+          );
+          const completedItems = paginatedClasses.filter(
+            (c) => c.status === 'ENDED' || c.status === 'AVAILABLE' || Boolean(c.recordingUrl)
+          );
+          const completedGroups = groupLecturesByDate(completedItems);
 
-              return (
-                <div
-                  key={cls.id}
-                  className="glass-panel card-3d-hover rounded-3xl p-5 flex flex-col justify-between gap-4"
-                >
-                  <div className="space-y-3">
-                    {/* Status & Subject Row */}
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-blue-600 dark:text-sky-400 uppercase tracking-wider truncate">
-                        {cls.subjectName}
-                      </span>
-                      <span
-                        className={`text-xs font-bold px-2.5 py-0.5 rounded-full uppercase shrink-0 ${
-                          isLive
-                            ? 'bg-rose-500 text-white'
-                            : isScheduled
-                            ? 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-sky-300 border border-blue-200/80 dark:border-blue-800'
-                            : isAvailable
-                            ? 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-                        }`}
+          const renderLectureCard = (cls: LiveClass) => {
+            const matchedMats = matchLectureMaterials(cls, materials);
+            const matchedQuiz = matchAssignedQuiz(cls, quizzes);
+            const matchedAttempts = matchedQuiz
+              ? quizAttempts.filter((a) => a.quizId === matchedQuiz.id)
+              : [];
+            const matchedDraft = matchedQuiz ? quizDrafts[matchedQuiz.id] || null : null;
+            return (
+              <LectureCard
+                key={cls.id}
+                liveClass={cls}
+                watchProgress={watchProgressMap[cls.id] || null}
+                materials={matchedMats}
+                assignedQuiz={matchedQuiz}
+                quizAttempts={matchedAttempts}
+                quizDraft={matchedDraft}
+                onWatch={(target) => setSelectedClassForReplay(target)}
+                onOpenMaterial={(mat) => setViewingMaterial(mat)}
+                onStartQuiz={(quiz) => setRunningQuiz(quiz)}
+                onViewQuizResult={(quiz) => setResultQuiz(quiz)}
+                isTeacher={isTeacher}
+              />
+            );
+          };
+
+          return (
+            <div className="space-y-6">
+              {!isRecordingsOnly && activeItems.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {activeItems.map((cls) => {
+                    const isLive = cls.status === 'LIVE';
+                    const isScheduled = cls.status === 'SCHEDULED';
+
+                    return (
+                      <div
+                        key={cls.id}
+                        className="glass-panel card-3d-hover rounded-3xl p-5 flex flex-col justify-between gap-4"
                       >
-                        {isLive ? 'LIVE' : cls.status}
-                      </span>
-                    </div>
+                        <div className="space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-blue-600 dark:text-sky-400 uppercase tracking-wider truncate">
+                              {cls.subjectName}
+                            </span>
+                            <span
+                              className={`text-xs font-bold px-2.5 py-0.5 rounded-full uppercase shrink-0 ${
+                                isLive
+                                  ? 'bg-rose-500 text-white'
+                                  : 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-sky-300 border border-blue-200/80 dark:border-blue-800'
+                              }`}
+                            >
+                              {isLive ? 'LIVE' : cls.status}
+                            </span>
+                          </div>
 
-                    {/* Title */}
-                    <h4 className="font-bold text-slate-900 dark:text-white text-base line-clamp-2 leading-snug">
-                      {cls.title}
-                    </h4>
+                          <h4 className="font-bold text-slate-900 dark:text-white text-base line-clamp-2 leading-snug">
+                            {cls.title}
+                          </h4>
 
-                    {/* Metadata details */}
-                    <div className="space-y-1.5 text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Calendar className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                        <span>{cls.scheduledDate}</span>
-                        <span>·</span>
-                        <Clock className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                        <span>{cls.expectedDurationMinutes} mins</span>
+                          <div className="space-y-1.5 text-xs sm:text-sm text-slate-600 dark:text-slate-400">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Calendar className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                              <span>{cls.scheduledDate}</span>
+                              <span>·</span>
+                              <Clock className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                              <span>{cls.expectedDurationMinutes} mins</span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <Users className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                              <span className="truncate">
+                                Faculty: <strong className="text-slate-800 dark:text-slate-200">{cls.teacherName}</strong>
+                              </span>
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400">
+                              {cls.classLevel} {cls.chapterTitle ? `· ${cls.chapterTitle}` : ''}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="pt-3 border-t border-slate-200/60 dark:border-slate-800 flex items-center gap-2">
+                          {isLive && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenWaitingRoom(cls)}
+                                className="flex-1 min-h-[42px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-md shadow-rose-600/25 cursor-pointer"
+                              >
+                                <Radio className="w-4 h-4" />
+                                <span>{isTeacher ? 'Enter Classroom' : 'Join Live'}</span>
+                              </button>
+                              {isTeacher &&
+                                (confirmEndClassId === cls.id ? (
+                                  <button
+                                    type="button"
+                                    disabled={endingClassId === cls.id}
+                                    onClick={() => void handleQuickEndClass(cls)}
+                                    className="min-h-[42px] px-3 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-bold text-xs cursor-pointer whitespace-nowrap disabled:opacity-60"
+                                  >
+                                    {endingClassId === cls.id ? 'Ending...' : 'Confirm'}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmEndClassId(cls.id)}
+                                    className="min-h-[42px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                    title="End live class permanently"
+                                  >
+                                    <Square className="w-3.5 h-3.5 fill-current" />
+                                    <span>End</span>
+                                  </button>
+                                ))}
+                            </>
+                          )}
+
+                          {isScheduled && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenWaitingRoom(cls)}
+                                className="flex-1 min-h-[42px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs sm:text-sm transition cursor-pointer text-center"
+                              >
+                                Waiting Room
+                              </button>
+                              {isTeacher && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleTeacherDirectStart(cls)}
+                                  className="min-h-[42px] px-3.5 rounded-xl btn-edunova text-white font-bold text-xs sm:text-sm cursor-pointer whitespace-nowrap"
+                                >
+                                  Go Live
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <Users className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                        <span className="truncate">
-                          Faculty: <strong className="text-slate-800 dark:text-slate-200">{cls.teacherName}</strong>
+                    );
+                  })}
+                </div>
+              )}
+
+              {completedGroups.length > 0 && (
+                <div className="space-y-5">
+                  {completedGroups.map((group) => (
+                    <section key={group.dateKey} className="space-y-3">
+                      <div className="flex items-center gap-2">
+                        <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          {group.label}
+                        </h4>
+                        <span className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                        <span className="text-[11px] font-semibold text-slate-400 tabular-nums">
+                          {group.items.length} {group.items.length === 1 ? 'lecture' : 'lectures'}
                         </span>
                       </div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400">
-                        {cls.classLevel} {cls.stream ? `· ${cls.stream}` : ''}
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                        {group.items.map(renderLectureCard)}
                       </div>
-                    </div>
-                  </div>
-
-                  {/* Action Buttons */}
-                  <div className="pt-3 border-t border-slate-200/60 dark:border-slate-800 flex items-center gap-2">
-                    {isLive && (
-                      <button
-                        type="button"
-                        onClick={() => handleOpenWaitingRoom(cls)}
-                        className="flex-1 min-h-[42px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-md shadow-rose-600/25 cursor-pointer"
-                      >
-                        <Radio className="w-4 h-4" />
-                        <span>{isTeacher ? 'Enter Classroom' : 'Join Live'}</span>
-                      </button>
-                    )}
-
-                    {isScheduled && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => handleOpenWaitingRoom(cls)}
-                          className="flex-1 min-h-[42px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs sm:text-sm transition cursor-pointer text-center"
-                        >
-                          Waiting Room
-                        </button>
-                        {isTeacher && (
-                          <button
-                            type="button"
-                            onClick={() => handleTeacherDirectStart(cls)}
-                            className="min-h-[42px] px-3.5 rounded-xl btn-edunova text-white font-bold text-xs sm:text-sm cursor-pointer whitespace-nowrap"
-                          >
-                            Go Live
-                          </button>
-                        )}
-                      </>
-                    )}
-
-                    {(isEnded || isAvailable) && (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedClassForHub(cls)}
-                        className="flex-1 min-h-[42px] px-4 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950 text-slate-800 dark:text-slate-200 hover:text-blue-600 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition cursor-pointer"
-                      >
-                        <FileText className="w-4 h-4" />
-                        <span>{isAvailable ? 'Watch Replay' : 'Session Hub'}</span>
-                      </button>
-                    )}
-                  </div>
+                    </section>
+                  ))}
                 </div>
-              );
-            })}
-          </div>
-        )}
+              )}
+            </div>
+          );
+        })()}
         <PaginationControls
           page={safePage}
           totalItems={filteredClasses.length}
@@ -792,18 +1069,69 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
           }}
           onClassEnded={() => {
             void exitLiveFullscreenAndLandscape();
-            setSelectedClassForHub(selectedClassForRoom);
+            const endedCls = markClassEndedLocally(selectedClassForRoom);
+            setSelectedClassForReplay(endedCls);
             setSelectedClassForRoom(null);
           }}
         />
       )}
 
-      {/* 4. Post-Class Replay & Materials Hub Modal */}
-      {selectedClassForHub && (
-        <PostClassHubModal
-          isOpen={true}
-          liveClass={selectedClassForHub}
-          onClose={() => setSelectedClassForHub(null)}
+      {/* 4. Dedicated Full-Page Replay Class Experience (Replaces bulky Post-Class Hub modal) */}
+      {selectedClassForReplay && !runningQuiz && !viewingMaterial && (
+        <ReplayClassPage
+          liveClass={selectedClassForReplay}
+          relatedMaterials={matchLectureMaterials(selectedClassForReplay, materials)}
+          assignedQuiz={matchAssignedQuiz(selectedClassForReplay, quizzes)}
+          quizAttempts={(() => {
+            const q = matchAssignedQuiz(selectedClassForReplay, quizzes);
+            return q ? quizAttempts.filter((a) => a.quizId === q.id) : [];
+          })()}
+          quizDraft={(() => {
+            const q = matchAssignedQuiz(selectedClassForReplay, quizzes);
+            return q ? quizDrafts[q.id] || null : null;
+          })()}
+          onStartQuiz={(quiz) => setRunningQuiz(quiz)}
+          onViewQuizResult={(quiz) => setResultQuiz(quiz)}
+          onOpenMaterial={(mat) => setViewingMaterial(mat)}
+          onWatchProgressUpdated={handleWatchProgressUpdated}
+          onClose={() => setSelectedClassForReplay(null)}
+        />
+      )}
+
+      {/* 5. Full-Page Assigned Quiz Runner */}
+      {runningQuiz && (
+        <TestRunnerPage
+          quiz={runningQuiz}
+          initialAnswers={quizDrafts[runningQuiz.id]?.answers}
+          initialIndex={quizDrafts[runningQuiz.id]?.currentIndex}
+          onDraftChange={
+            onSaveQuizDraft
+              ? (answers, idx) => onSaveQuizDraft(runningQuiz.id, answers, idx)
+              : undefined
+          }
+          onClose={() => setRunningQuiz(null)}
+          onComplete={handleQuizComplete}
+        />
+      )}
+
+      {/* 6. Quiz Result History Modal */}
+      {resultQuiz && (
+        <QuizResultModal
+          quiz={resultQuiz}
+          attempts={quizAttempts.filter((a) => a.quizId === resultQuiz.id)}
+          onClose={() => setResultQuiz(null)}
+          onReattempt={() => setRunningQuiz(resultQuiz)}
+        />
+      )}
+
+      {/* 7. Full-Screen PDF Material Viewer */}
+      {viewingMaterial && viewingMaterial.fileUrl && (
+        <PdfViewerPage
+          url={viewingMaterial.fileUrl}
+          title={viewingMaterial.title}
+          subtitle={`${viewingMaterial.subject} · ${viewingMaterial.chapter}`}
+          fileName={viewingMaterial.fileName}
+          onClose={() => setViewingMaterial(null)}
         />
       )}
     </div>
