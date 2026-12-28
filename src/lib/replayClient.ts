@@ -57,11 +57,13 @@ export function buildReplayHeaders(auth?: ReplayAuthContext | null, json = false
   const h: Record<string, string> = {};
   if (json) h['Content-Type'] = 'application/json';
   const bearer = auth?.token || auth?.sessionToken;
-  if (bearer) h.Authorization = `Bearer ${bearer}`;
-  if (auth?.userId) h['x-edunova-uid'] = auth.userId;
-  if (auth?.userName) h['x-edunova-name'] = auth.userName;
-  if (auth?.userRole) h['x-edunova-role'] = auth.userRole;
-  if (auth?.userPhoto) h['x-edunova-photo'] = auth.userPhoto;
+  if (bearer) h.Authorization = `Bearer ${String(bearer).replace(/[^\x20-\x7E]/g, '')}`;
+  if (auth?.userId) h['x-edunova-uid'] = String(auth.userId).replace(/[^\x20-\x7E]/g, '');
+  if (auth?.userName) h['x-edunova-name'] = encodeURIComponent(String(auth.userName).slice(0, 80));
+  if (auth?.userRole) h['x-edunova-role'] = String(auth.userRole).replace(/[^\x20-\x7E]/g, '');
+  if (auth?.userPhoto && /^https?:\/\//i.test(auth.userPhoto)) {
+    h['x-edunova-photo'] = String(auth.userPhoto).replace(/[^\x20-\x7E]/g, '');
+  }
   return h;
 }
 

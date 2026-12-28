@@ -20,16 +20,35 @@ import {
   ClipboardList,
   AlertCircle,
   Video,
+  VideoOff,
   History,
   MessageSquare,
+  Play,
+  Pause,
+  RotateCcw,
+  RotateCw,
+  Volume2,
+  VolumeX,
+  Maximize2,
+  Minimize2,
+  Settings,
+  Check,
+  ChevronRight,
 } from 'lucide-react';
 import { addDoc, collection, doc, onSnapshot, updateDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import type { LiveClass, LiveResource, Quiz, QuizAttempt, StudyMaterial } from '../types';
 import { useAuth } from '../context/AuthContext';
+import { matchesStudentClass } from '../lib/constants';
 import { uploadMedia } from '../lib/storage';
 import { CustomVideoPlayer } from './CustomVideoPlayer';
 import { HistoricalWhiteboardOverlay, type HistoricalWhiteboardSnapshot } from './HistoricalWhiteboardOverlay';
+import {
+  enterLiveFullscreenAndLandscape,
+  exitLiveFullscreenAndLandscape,
+  addFullscreenChangeListener,
+  isNativeFullscreen,
+} from '../lib/liveFullscreen';
 import {
   buildReplayHeaders,
   formatRelativeTime,
@@ -50,6 +69,8 @@ export interface ReplayClassPageProps {
   onViewQuizResult?: (quiz: Quiz, attempt: QuizAttempt) => void;
   onOpenMaterial?: (material: StudyMaterial) => void;
   onWatchProgressUpdated?: (record: WatchProgressRecord) => void;
+  onDeleteRecording?: (liveClass: LiveClass) => void;
+  onDeleteClass?: (liveClass: LiveClass) => void;
   onClose: () => void;
 }
 
@@ -66,6 +87,8 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
   onViewQuizResult,
   onOpenMaterial,
   onWatchProgressUpdated,
+  onDeleteRecording,
+  onDeleteClass,
   onClose,
 }) => {
   const { currentUser, userProfile, role, sessionToken } = useAuth();
@@ -75,10 +98,28 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
   const currentPhoto = userProfile?.photoURL || currentUser?.photoURL || null;
 
   const [classDoc, setClassDoc] = useState<LiveClass>(liveClass);
+  useEffect(() => {
+    setClassDoc(liveClass);
+  }, [liveClass]);
   const [resources, setResources] = useState<LiveResource[]>([]);
   const [mobileTab, setMobileTab] = useState<MobileTab>('comments');
   const [fullscreenDrawerTab, setFullscreenDrawerTab] = useState<MobileTab | null>(null);
-  const [dvrQuality, setDvrQuality] = useState<'auto' | '240p' | '360p' | '480p' | '720p'>('auto');
+  const [dvrQuality, setDvrQuality] = useState<'auto' | '240p' | '360p' | '480p' | '720p'>(() => {
+    try {
+      const saved = localStorage.getItem('edunova_player_quality_v1');
+      if (saved === '720p' || saved === '480p' || saved === '360p' || saved === '240p' || saved === 'auto') {
+        return saved as any;
+      }
+    } catch {}
+    return 'auto';
+  });
+  const [dvrSettingsOpen, setDvrSettingsOpen] = useState<'none' | 'main' | 'speed' | 'quality'>('none');
+  const [dvrAudioMuted, setDvrAudioMuted] = useState(false);
+  const [isDvrFullscreen, setIsDvrFullscreen] = useState(false);
+  const [dvrHoverTime, setDvrHoverTime] = useState<number | null>(null);
+  const [dvrHoverPct, setDvrHoverPct] = useState<number>(0);
+  const isDvrScrubbingRef = useRef(false);
+  const dvrContainerRef = useRef<HTMLDivElement | null>(null);
   const [watchRecord, setWatchRecord] = useState<WatchProgressRecord | null>(null);
 
   // Server DVR replay fallback state (when class ended with DVR frames/WB/audio and no MP4/WebM yet)
@@ -130,11 +171,25 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     [currentUid, currentName, role, currentPhoto, sessionToken]
   );
 
+  const commentsReqSeqRef = useRef(0);
+
   const resolveAuthWithToken = useCallback(async (): Promise<ReplayAuthContext> => {
     let token: string | null = null;
-    try {
-      token = (await currentUser?.getIdToken?.()) || null;
-    } catch {}
+    if (currentUser?.getIdToken) {
+      let timer: number | undefined;
+      try {
+        token = await Promise.race([
+          currentUser.getIdToken(),
+          new Promise<null>((resolve) => {
+            timer = window.setTimeout(() => resolve(null), 3000);
+          }),
+        ]);
+      } catch {
+        token = null;
+      } finally {
+        if (timer) window.clearTimeout(timer);
+      }
+    }
     return { ...authCtx, token };
   }, [authCtx, currentUser]);
 
@@ -391,31 +446,142 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     };
   }, []);
 
-  // Load Replay Comments from persistent backend
+  useEffect(() => {
+    setIsDvrFullscreen(isNativeFullscreen());
+    return addFullscreenChangeListener(() => {
+      setIsDvrFullscreen(isNativeFullscreen());
+    });
+  }, []);
+
+  const toggleDvrFullscreen = async () => {
+    if (!dvrContainerRef.current) return;
+    if (!isNativeFullscreen()) {
+      await enterLiveFullscreenAndLandscape(dvrContainerRef.current);
+    } else {
+      await exitLiveFullscreenAndLandscape();
+    }
+  };
+
+  const handleDvrScrubDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dvrMeta?.exists || dvrMeta.durationMs <= 0) return;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+    isDvrScrubbingRef.current = true;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const targetTs = dvrMeta.oldestTs + pct * dvrMeta.durationMs;
+    setDvrHoverPct(pct * 100);
+    setDvrHoverTime((targetTs - dvrMeta.oldestTs) / 1000);
+    setDvrCursorTs(targetTs);
+    void loadDvrAt(targetTs, dvrPlaying);
+  };
+
+  const handleDvrScrubMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dvrMeta?.exists || dvrMeta.durationMs <= 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const targetTs = dvrMeta.oldestTs + pct * dvrMeta.durationMs;
+    setDvrHoverPct(pct * 100);
+    setDvrHoverTime((targetTs - dvrMeta.oldestTs) / 1000);
+    if (isDvrScrubbingRef.current) {
+      setDvrCursorTs(targetTs);
+      void loadDvrAt(targetTs, dvrPlaying);
+    }
+  };
+
+  const handleDvrScrubUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isDvrScrubbingRef.current) {
+      isDvrScrubbingRef.current = false;
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {}
+    }
+  };
+
+  const handleDvrQualityChange = (q: 'auto' | '240p' | '360p' | '480p' | '720p') => {
+    setDvrQuality(q);
+    try {
+      localStorage.setItem('edunova_player_quality_v1', q);
+    } catch {}
+    setDvrSettingsOpen('none');
+    void loadDvrAt(dvrCursorTs, dvrPlaying, q);
+  };
+
+  // Keyboard controls for DVR player
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (!dvrMeta?.exists) return;
+
+      if (e.key === ' ' || e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        const next = !dvrPlaying;
+        setDvrPlaying(next);
+        void loadDvrAt(dvrCursorTs, next);
+      } else if (e.key === 'ArrowLeft' || e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        const next = Math.max(dvrMeta.oldestTs, dvrCursorTs - 10000);
+        setDvrCursorTs(next);
+        void loadDvrAt(next, dvrPlaying);
+      } else if (e.key === 'ArrowRight' || e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        const next = Math.min(dvrMeta.newestTs, dvrCursorTs + 10000);
+        setDvrCursorTs(next);
+        void loadDvrAt(next, dvrPlaying);
+      } else if (e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        if (dvrAudioRef.current) {
+          dvrAudioRef.current.muted = !dvrAudioRef.current.muted;
+          setDvrAudioMuted(dvrAudioRef.current.muted);
+        }
+      } else if (e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        void toggleDvrFullscreen();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [dvrMeta, dvrPlaying, dvrCursorTs, loadDvrAt]);
+
+  // Load Replay Comments from persistent backend (with sequence guard + transient retry)
   const loadComments = useCallback(
-    async (offset = 0, append = false, sortOverride?: SortMode) => {
+    async (offset = 0, append = false, sortOverride?: SortMode, retryCount = 0) => {
       if (!liveClass.id) return;
+      const reqSeq = ++commentsReqSeqRef.current;
       if (!append) setCommentsLoading(true);
       setCommentsError(null);
       try {
         const auth = await resolveAuthWithToken();
         const s = sortOverride || sortMode;
         const res = await fetch(
-          `/api/replays/${encodeURIComponent(liveClass.id)}/comments?sort=${s}&limit=20&offset=${offset}&viewerId=${encodeURIComponent(currentUid)}`,
+          `/api/replays/${encodeURIComponent(liveClass.id)}/comments?sort=${s}&limit=30&offset=${offset}&viewerId=${encodeURIComponent(currentUid)}`,
           { cache: 'no-store', headers: buildReplayHeaders(auth) }
         );
         if (!res.ok) {
           throw new Error(`Could not load comments (HTTP ${res.status})`);
         }
         const data = await res.json();
+        if (reqSeq !== commentsReqSeqRef.current) return;
         const items: ReplayCommentItem[] = Array.isArray(data?.comments) ? data.comments : [];
         setComments((prev) => (append ? [...prev, ...items] : items));
         setTotalComments(Number(data?.totalWithReplies ?? data?.total ?? items.length));
         setHasMoreComments(Boolean(data?.hasMore));
+        setCommentsError(null);
       } catch (err: any) {
+        if (reqSeq !== commentsReqSeqRef.current) return;
+        if (retryCount < 1 && !append) {
+          window.setTimeout(() => {
+            void loadComments(offset, append, sortOverride, retryCount + 1);
+          }, 600);
+          return;
+        }
         setCommentsError(err?.message || 'Unable to load replay comments.');
       } finally {
-        setCommentsLoading(false);
+        if (reqSeq === commentsReqSeqRef.current) {
+          setCommentsLoading(false);
+        }
       }
     },
     [liveClass.id, sortMode, currentUid, resolveAuthWithToken]
@@ -423,18 +589,62 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
 
   useEffect(() => {
     void loadComments(0, false, sortMode);
-  }, [sortMode, liveClass.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [sortMode, liveClass.id, currentUid, role]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleSubmitComment = async (e: React.FormEvent) => {
     e.preventDefault();
     const clean = commentInput.trim();
-    if (!clean || submittingComment) return;
+    if (!clean) return;
     if (!currentUid) {
       setCommentFeedback('Please sign in to post a comment.');
       return;
     }
-    setSubmittingComment(true);
+
+    const parentId = replyingTo?.id || null;
+    const tempId = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const nowIso = new Date().toISOString();
+    const optimisticComment: ReplayCommentItem = {
+      id: tempId,
+      classId: liveClass.id,
+      parentId,
+      userId: currentUid,
+      userName: currentName,
+      userRole: role === 'admin' ? 'admin' : role === 'teacher' ? 'teacher' : 'student',
+      userPhoto: currentPhoto || null,
+      text: clean,
+      likeCount: 0,
+      likedByMe: false,
+      reportCount: 0,
+      reportedByMe: false,
+      pinned: false,
+      hidden: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      replies: [],
+    };
+
+    const prevComments = comments;
+    const prevTotal = totalComments;
+    setCommentInput('');
+    setReplyingTo(null);
     setCommentFeedback(null);
+    setSubmittingComment(true);
+
+    if (parentId) {
+      setComments((prev) =>
+        prev.map((c) =>
+          c.id === parentId
+            ? { ...c, replies: [...(c.replies || []), optimisticComment] }
+            : c
+        )
+      );
+    } else {
+      setComments((prev) =>
+        sortMode === 'oldest' ? [...prev, optimisticComment] : [optimisticComment, ...prev]
+      );
+      setTotalComments((t) => t + 1);
+    }
+
     try {
       const auth = await resolveAuthWithToken();
       const res = await fetch(`/api/replays/${encodeURIComponent(liveClass.id)}/comments`, {
@@ -445,17 +655,35 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
           userName: currentName,
           userPhoto: currentPhoto,
           text: clean,
-          parentId: replyingTo?.id || null,
+          parentId,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data?.error || 'Could not save comment.');
       }
-      setCommentInput('');
-      setReplyingTo(null);
-      await loadComments(0, false, sortMode);
+      const saved: ReplayCommentItem = {
+        ...optimisticComment,
+        ...(data?.comment || {}),
+        id: data?.comment?.id || data?.id || tempId,
+        replies: data?.comment?.replies || [],
+      };
+      setComments((prev) =>
+        prev.map((c) => {
+          if (c.id === tempId) return saved;
+          if (parentId && c.id === parentId) {
+            return {
+              ...c,
+              replies: (c.replies || []).map((r) => (r.id === tempId ? saved : r)),
+            };
+          }
+          return c;
+        })
+      );
     } catch (err: any) {
+      setComments(prevComments);
+      setTotalComments(prevTotal);
+      setCommentInput(clean);
       setCommentFeedback(err?.message || 'Failed to post comment.');
     } finally {
       setSubmittingComment(false);
@@ -1070,10 +1298,41 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     </div>
   );
 
+  const studentClassBlocked =
+    role === 'student' &&
+    !matchesStudentClass(classDoc.classLevel ? [classDoc.classLevel] : [], userProfile?.grade, {
+      allowUnscoped: false,
+      requireTargetClass: true,
+    });
+
+  if (studentClassBlocked) {
+    return (
+      <div className="fixed inset-0 z-[95] bg-slate-950 text-white flex items-center justify-center p-6">
+        <div className="max-w-md w-full rounded-3xl bg-slate-900/90 backdrop-blur-xl border border-white/10 p-6 text-center space-y-4 shadow-2xl">
+          <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-400/30 text-rose-400 flex items-center justify-center mx-auto">
+            <AlertCircle className="w-6 h-6" />
+          </div>
+          <h2 className="text-lg font-extrabold">Class Access Restricted</h2>
+          <p className="text-sm text-slate-300 leading-relaxed">
+            This lecture recording belongs to <strong>{classDoc.classLevel || 'another class'}</strong>. Your account is enrolled in{' '}
+            <strong>{userProfile?.grade || 'a different class'}</strong>.
+          </p>
+          <button
+            type="button"
+            onClick={onClose}
+            className="w-full h-11 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm cursor-pointer"
+          >
+            Back to My Classes
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="fixed inset-0 z-[95] bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden">
-      {/* Compact Sticky Top Bar */}
-      <header className="shrink-0 h-14 px-3 sm:px-6 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+      {/* Compact Frosted Glass Sticky Top Bar */}
+      <header className="shrink-0 h-14 px-3 sm:px-6 bg-white/80 dark:bg-slate-900/75 backdrop-blur-xl border-b border-slate-200/80 dark:border-white/10 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
@@ -1088,16 +1347,41 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
           </span>
         </div>
 
-        {watchRecord?.status === 'watched' ? (
-          <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
-            <CheckCircle2 className="w-4 h-4" />
-            <span>Watched</span>
-          </span>
-        ) : watchRecord?.status === 'in_progress' ? (
-          <span className="text-xs font-semibold text-blue-600 dark:text-sky-400 tabular-nums shrink-0">
-            In Progress · {watchRecord.progressPct}%
-          </span>
-        ) : null}
+        <div className="flex items-center gap-2 shrink-0">
+          {watchRecord?.status === 'watched' ? (
+            <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
+              <CheckCircle2 className="w-4 h-4" />
+              <span className="hidden sm:inline">Watched</span>
+            </span>
+          ) : watchRecord?.status === 'in_progress' ? (
+            <span className="text-xs font-semibold text-blue-600 dark:text-sky-400 tabular-nums shrink-0 hidden sm:inline">
+              In Progress · {watchRecord.progressPct}%
+            </span>
+          ) : null}
+
+          {isModerator && Boolean(classDoc.recordingUrl) && onDeleteRecording && (
+            <button
+              type="button"
+              onClick={() => onDeleteRecording(classDoc)}
+              title="Delete recording video only"
+              className="h-8 px-2.5 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-800 dark:text-amber-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <VideoOff className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Remove Video</span>
+            </button>
+          )}
+          {isModerator && onDeleteClass && (
+            <button
+              type="button"
+              onClick={() => onDeleteClass(classDoc)}
+              title="Delete entire class"
+              className="h-8 px-2.5 rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50/80 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-700 dark:text-rose-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Delete Class</span>
+            </button>
+          )}
+        </div>
       </header>
 
       {/* Hidden teacher file inputs */}
@@ -1130,6 +1414,26 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                 classId={classDoc.id}
                 src={classDoc.recordingUrl}
                 title={classDoc.title}
+                subtitle={[classDoc.teacherName, classDoc.subjectName, classDoc.chapterTitle].filter(Boolean).join(' · ')}
+                fallbackDurationSec={
+                  Number(classDoc.recordingDurationSeconds) > 0
+                    ? Number(classDoc.recordingDurationSeconds)
+                    : Number(classDoc.expectedDurationMinutes) > 0
+                    ? Number(classDoc.expectedDurationMinutes) * 60
+                    : dvrMeta?.exists
+                    ? Math.round(dvrMeta.durationMs / 1000)
+                    : 0
+                }
+                chapters={
+                  dvrMeta?.exists && dvrChapters.length > 0
+                    ? dvrChapters.map((ch) => ({
+                        id: ch.id,
+                        timeSec: Math.max(0, (ch.ts - dvrMeta.oldestTs) / 1000),
+                        label: ch.label,
+                        type: ch.type,
+                      }))
+                    : []
+                }
                 userId={currentUid}
                 authContext={authCtx}
                 onBack={onClose}
@@ -1170,9 +1474,13 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                 }}
               />
             ) : dvrMeta?.exists ? (
-              <div className="relative w-full aspect-video bg-slate-950 overflow-hidden sm:rounded-2xl shadow-xl">
+              <div
+                ref={dvrContainerRef}
+                className="relative w-full aspect-video bg-slate-950 overflow-hidden sm:rounded-2xl shadow-2xl group/dvrplayer select-none"
+              >
+                {/* Visual Canvas (Whiteboard Snapshot or Frame) */}
                 {dvrWbSnap && dvrWbSnap.pages?.length ? (
-                  <HistoricalWhiteboardOverlay snapshot={dvrWbSnap} label="Recorded Session Board" />
+                  <HistoricalWhiteboardOverlay snapshot={dvrWbSnap} label="Session Board Replay" />
                 ) : dvrFrameUrl ? (
                   <img
                     src={dvrFrameUrl}
@@ -1181,73 +1489,287 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                   />
                 ) : (
                   <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-slate-200 p-6 text-center">
-                    <History className="w-9 h-9 text-amber-400" />
+                    <History className="w-10 h-10 text-amber-400 animate-pulse" />
                     <p className="text-sm font-bold">Session DVR Replay Ready</p>
                     <p className="text-xs text-slate-400 max-w-sm">
                       This lecture is saved as a server-backed session replay ({formatVideoTime(dvrMeta.durationMs / 1000)}).
                     </p>
                   </div>
                 )}
-                <div className="absolute inset-x-0 bottom-0 p-3 bg-gradient-to-t from-black/90 to-transparent flex flex-col gap-2">
-                  <input
-                    type="range"
-                    min={dvrMeta.oldestTs}
-                    max={Math.max(dvrMeta.oldestTs + 1, dvrMeta.newestTs)}
-                    value={dvrCursorTs}
-                    onChange={(e) => {
-                      const ts = Number(e.target.value);
-                      setDvrCursorTs(ts);
-                      void loadDvrAt(ts, dvrPlaying);
+
+                {/* Center Frosted Glass Play Overlay when paused */}
+                {!dvrPlaying && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDvrPlaying(true);
+                      void loadDvrAt(dvrCursorTs, true);
                     }}
-                    className="w-full accent-blue-500 cursor-pointer"
-                  />
-                  <div className="flex items-center justify-between text-white text-xs">
-                    <div className="flex items-center gap-2">
+                    aria-label="Play replay"
+                    className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-16 h-16 sm:w-18 sm:h-18 rounded-full bg-slate-950/55 hover:bg-blue-600/80 border border-white/25 text-white flex items-center justify-center shadow-[0_12px_40px_rgba(0,0,0,0.55)] transition-transform duration-150 active:scale-95 cursor-pointer backdrop-blur-xl"
+                  >
+                    <Play className="w-7 h-7 sm:w-8 sm:h-8 fill-current ml-0.5" />
+                  </button>
+                )}
+
+                {/* Floating Frosted Glassmorphism Controls Capsule */}
+                <div className="absolute inset-x-0 bottom-0 z-20 p-2 sm:p-3 bg-gradient-to-t from-slate-950/75 via-slate-950/25 to-transparent">
+                  <div className="rounded-2xl bg-slate-950/60 backdrop-blur-xl border border-white/15 shadow-[0_12px_40px_rgba(0,0,0,0.48)] px-3 sm:px-4 pt-2 pb-2 flex flex-col gap-1">
+                    {/* Draggable Timeline Scrubber with Chapter Ticks & Hover Tooltip */}
+                    <div
+                      role="slider"
+                      aria-label="DVR replay timeline scrubber"
+                      aria-valuemin={0}
+                      aria-valuemax={Math.round(dvrMeta.durationMs / 1000)}
+                      aria-valuenow={Math.round((dvrCursorTs - dvrMeta.oldestTs) / 1000)}
+                      tabIndex={0}
+                      className="relative h-8 flex items-center cursor-pointer group/dvrseek touch-none"
+                      onPointerDown={handleDvrScrubDown}
+                      onPointerMove={handleDvrScrubMove}
+                      onPointerUp={handleDvrScrubUp}
+                      onPointerCancel={handleDvrScrubUp}
+                      onMouseLeave={() => {
+                        if (!isDvrScrubbingRef.current) setDvrHoverTime(null);
+                      }}
+                    >
+                      {dvrHoverTime !== null && (
+                        <div
+                          className="pointer-events-none absolute -top-9 -translate-x-1/2 px-2.5 py-1 rounded-xl bg-slate-950/88 backdrop-blur-xl border border-white/20 text-white shadow-2xl z-20 flex items-center gap-1.5 whitespace-nowrap max-w-[200px]"
+                          style={{ left: `${Math.max(8, Math.min(92, dvrHoverPct))}%` }}
+                        >
+                          <span className="text-[11px] font-bold tabular-nums text-sky-300">
+                            {formatVideoTime(dvrHoverTime)}
+                          </span>
+                          {(() => {
+                            const targetTs = dvrMeta.oldestTs + dvrHoverTime * 1000;
+                            let best: { label: string } | null = null;
+                            for (const ch of dvrChapters) {
+                              if (ch.ts <= targetTs + 1500) best = ch;
+                            }
+                            return best ? (
+                              <span className="text-[10.5px] text-slate-200 truncate">{best.label}</span>
+                            ) : null;
+                          })()}
+                        </div>
+                      )}
+                      <div className="w-full h-1.5 group-hover/dvrseek:h-2 rounded-full bg-white/20 overflow-hidden transition-[height] duration-150 relative">
+                        <div
+                          className="absolute inset-y-0 left-0 bg-gradient-to-r from-sky-400 via-blue-500 to-indigo-500 rounded-full"
+                          style={{
+                            width: `${Math.min(100, Math.max(0, ((dvrCursorTs - dvrMeta.oldestTs) / Math.max(1, dvrMeta.durationMs)) * 100))}%`,
+                          }}
+                        />
+                        {dvrChapters.map((ch) => {
+                          const pct = Math.max(
+                            0,
+                            Math.min(100, ((ch.ts - dvrMeta.oldestTs) / Math.max(1, dvrMeta.durationMs)) * 100)
+                          );
+                          return (
+                            <span
+                              key={ch.id}
+                              className="absolute top-0 bottom-0 w-0.5 bg-slate-950/80"
+                              style={{ left: `${pct}%` }}
+                            />
+                          );
+                        })}
+                      </div>
+                      <div
+                        className="pointer-events-none absolute w-4 h-4 rounded-full bg-white border-2 border-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.75)] -translate-x-1/2 transition-transform duration-150"
+                        style={{
+                          left: `${Math.min(100, Math.max(0, ((dvrCursorTs - dvrMeta.oldestTs) / Math.max(1, dvrMeta.durationMs)) * 100))}%`,
+                        }}
+                      />
+                    </div>
+
+                    {/* Clean Control Bar Row */}
+                    <div className="flex items-center justify-between gap-2 text-white">
+                      {/* Left: Play/Pause, -10s, +10s, Volume, Timecode */}
+                      <div className="flex items-center gap-0.5 sm:gap-1 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = !dvrPlaying;
+                            setDvrPlaying(next);
+                            void loadDvrAt(dvrCursorTs, next);
+                          }}
+                          aria-label={dvrPlaying ? 'Pause replay' : 'Play replay'}
+                          className="w-10 h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer shrink-0"
+                        >
+                          {dvrPlaying ? <Pause className="w-5 h-5 fill-current" /> : <Play className="w-5 h-5 fill-current ml-0.5" />}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = Math.max(dvrMeta.oldestTs, dvrCursorTs - 10000);
+                            setDvrCursorTs(next);
+                            void loadDvrAt(next, dvrPlaying);
+                          }}
+                          aria-label="Rewind 10 seconds"
+                          className="w-9 h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer relative shrink-0"
+                        >
+                          <RotateCcw className="w-4.5 h-4.5" />
+                          <span className="absolute text-[7.5px] font-black mt-0.5 tabular-nums">10</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = Math.min(dvrMeta.newestTs, dvrCursorTs + 10000);
+                            setDvrCursorTs(next);
+                            void loadDvrAt(next, dvrPlaying);
+                          }}
+                          aria-label="Forward 10 seconds"
+                          className="w-9 h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer relative shrink-0"
+                        >
+                          <RotateCw className="w-4.5 h-4.5" />
+                          <span className="absolute text-[7.5px] font-black mt-0.5 tabular-nums">10</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (dvrAudioRef.current) {
+                              dvrAudioRef.current.muted = !dvrAudioRef.current.muted;
+                              setDvrAudioMuted(dvrAudioRef.current.muted);
+                            }
+                          }}
+                          aria-label="Toggle audio mute"
+                          className="w-9 h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer shrink-0"
+                        >
+                          {dvrAudioMuted ? <VolumeX className="w-4.5 h-4.5 text-rose-300" /> : <Volume2 className="w-4.5 h-4.5" />}
+                        </button>
+
+                        <span className="text-[11px] sm:text-xs font-semibold tabular-nums text-white/95 ml-1 whitespace-nowrap shrink-0">
+                          {formatVideoTime((dvrCursorTs - dvrMeta.oldestTs) / 1000)}{' '}
+                          <span className="text-white/50">/ {formatVideoTime(dvrMeta.durationMs / 1000)}</span>
+                        </span>
+                      </div>
+
+                      {/* Right: Comments, Notes, Settings, Fullscreen */}
+                      <div className="flex items-center gap-0.5 sm:gap-1 relative shrink-0">
                       <button
                         type="button"
                         onClick={() => {
-                          const next = !dvrPlaying;
-                          setDvrPlaying(next);
-                          void loadDvrAt(dvrCursorTs, next);
+                          setMobileTab('comments');
+                          setFullscreenDrawerTab((cur) => (cur === 'comments' ? null : 'comments'));
                         }}
-                        className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 font-bold cursor-pointer"
+                        title="Comments"
+                        className="w-10 h-9 flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 transition-all cursor-pointer"
                       >
-                        {dvrPlaying ? 'Pause' : 'Play Replay'}
+                        <MessageSquare className="w-4 h-4" />
                       </button>
-                      <span className="tabular-nums">
-                        {formatVideoTime((dvrCursorTs - dvrMeta.oldestTs) / 1000)} /{' '}
-                        {formatVideoTime(dvrMeta.durationMs / 1000)}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <select
-                        value={dvrQuality}
-                        onChange={(e) => {
-                          const q = e.target.value as 'auto' | '240p' | '360p' | '480p' | '720p';
-                          setDvrQuality(q);
-                          void loadDvrAt(dvrCursorTs, dvrPlaying, q);
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMobileTab('materials');
+                          setFullscreenDrawerTab((cur) => (cur === 'materials' ? null : 'materials'));
                         }}
-                        aria-label="Replay quality"
-                        className="bg-slate-800 border border-white/20 rounded px-2 py-1 text-xs font-bold cursor-pointer"
+                        title="Notes & Materials"
+                        className="w-10 h-9 flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 transition-all cursor-pointer"
                       >
-                        <option value="auto">Auto</option>
-                        <option value="240p">240p</option>
-                        <option value="360p">360p</option>
-                        <option value="480p">480p</option>
-                        <option value="720p">720p</option>
-                      </select>
-                      <select
-                        value={dvrSpeed}
-                        onChange={(e) => setDvrSpeed(Number(e.target.value))}
-                        aria-label="Replay speed"
-                        className="bg-slate-800 border border-white/20 rounded px-2 py-1 text-xs font-bold cursor-pointer"
+                        <FileText className="w-4 h-4" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setDvrSettingsOpen((cur) => (cur === 'none' ? 'main' : 'none'))}
+                        title="Speed & Quality"
+                        className="w-10 h-9 flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 transition-all cursor-pointer"
                       >
-                        {[0.5, 1, 1.25, 1.5, 2].map((r) => (
-                          <option key={r} value={r}>
-                            {r}x
-                          </option>
-                        ))}
-                      </select>
+                        <Settings className="w-4 h-4" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void toggleDvrFullscreen()}
+                        title="Fullscreen"
+                        className="w-10 h-9 flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 transition-all cursor-pointer"
+                      >
+                        {isDvrFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                      </button>
+
+                      {/* Frosted Glass Settings Popover */}
+                      {dvrSettingsOpen !== 'none' && (
+                        <div className="absolute bottom-12 right-0 w-60 rounded-2xl bg-[#14141d]/96 backdrop-blur-md border border-white/12 shadow-2xl overflow-hidden text-xs text-slate-100 z-40">
+                          {dvrSettingsOpen === 'main' && (
+                            <div className="p-2 space-y-1">
+                              <button
+                                type="button"
+                                onClick={() => setDvrSettingsOpen('speed')}
+                                className="w-full px-3 py-2.5 rounded-xl flex items-center justify-between hover:bg-white/10 cursor-pointer"
+                              >
+                                <span className="font-medium text-slate-200">Speed</span>
+                                <span className="px-2.5 py-1 rounded-lg bg-white/10 font-bold tabular-nums inline-flex items-center gap-1">
+                                  {dvrSpeed}x <ChevronRight className="w-3 h-3" />
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDvrSettingsOpen('quality')}
+                                className="w-full px-3 py-2.5 rounded-xl flex items-center justify-between hover:bg-white/10 cursor-pointer"
+                              >
+                                <span className="font-medium text-slate-200">Quality</span>
+                                <span className="px-2.5 py-1 rounded-lg bg-white/10 font-bold inline-flex items-center gap-1">
+                                  {dvrQuality} <ChevronRight className="w-3 h-3" />
+                                </span>
+                              </button>
+                            </div>
+                          )}
+
+                          {dvrSettingsOpen === 'speed' && (
+                            <div className="py-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setDvrSettingsOpen('main')}
+                                className="w-full px-3.5 py-2 text-left text-[11px] font-bold text-slate-400 border-b border-white/10 hover:bg-white/5 cursor-pointer"
+                              >
+                                ← Speed
+                              </button>
+                              {[0.5, 0.75, 1, 1.25, 1.5, 2].map((r) => (
+                                <button
+                                  key={r}
+                                  type="button"
+                                  onClick={() => {
+                                    setDvrSpeed(r);
+                                    if (dvrAudioRef.current) dvrAudioRef.current.playbackRate = r;
+                                    setDvrSettingsOpen('none');
+                                  }}
+                                  className="w-full px-3.5 py-2 flex items-center justify-between hover:bg-white/10 cursor-pointer"
+                                >
+                                  <span className="tabular-nums">{r === 1 ? '1x (Normal)' : `${r}x`}</span>
+                                  {dvrSpeed === r && <Check className="w-3.5 h-3.5 text-blue-400" />}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {dvrSettingsOpen === 'quality' && (
+                            <div className="py-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setDvrSettingsOpen('main')}
+                                className="w-full px-3.5 py-2 text-left text-[11px] font-bold text-slate-400 border-b border-white/10 hover:bg-white/5 cursor-pointer"
+                              >
+                                ← Quality
+                              </button>
+                              {(['auto', '720p', '480p', '360p', '240p'] as const).map((ql) => (
+                                <button
+                                  key={ql}
+                                  type="button"
+                                  onClick={() => handleDvrQualityChange(ql)}
+                                  className="w-full px-3.5 py-2 flex items-center justify-between hover:bg-white/10 cursor-pointer"
+                                >
+                                  <span className="capitalize">{ql === 'auto' ? 'Auto (Source)' : ql}</span>
+                                  {dvrQuality === ql && <Check className="w-3.5 h-3.5 text-blue-400" />}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      </div>
                     </div>
                   </div>
                 </div>

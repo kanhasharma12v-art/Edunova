@@ -74,6 +74,7 @@ import {
   updateDoc,
   addDoc,
   deleteDoc,
+  deleteField,
   query,
   limit,
 } from 'firebase/firestore';
@@ -99,7 +100,7 @@ import {
 } from '../lib/webrtc';
 import { useLiveMedia } from '../hooks/useLiveMedia';
 import { LiveControlSheet } from './LiveControlSheet';
-import { LiveWhiteboard } from './LiveWhiteboard';
+import { LiveWhiteboard, getActiveToolLabel, type TeacherPresencePayload } from './LiveWhiteboard';
 import { LiveDoubtManager, PresentedQuestionOverlay } from './LiveDoubtManager';
 import { LivePollComposer, type LaunchPollPayload, type EditablePollData } from './LivePollComposer';
 import {
@@ -316,7 +317,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   onClose,
   onClassEnded,
 }) => {
-  const { userProfile, currentUser, role } = useAuth();
+  const { userProfile, currentUser, role, sessionToken } = useAuth();
   const isTeacher = role === 'teacher' || role === 'admin';
   const currentUid = currentUser?.uid || userProfile?.id || `user-${liveClass.id.slice(0, 6)}`;
   const currentDisplayName =
@@ -351,9 +352,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem('edunova_live_sidebar_w'));
-      if (Number.isFinite(saved) && saved >= 360 && saved <= 780) return saved;
+      if (Number.isFinite(saved) && saved >= 248 && saved <= 520) return saved;
     } catch {}
-    return 480;
+    return 285;
   });
   const [chatSearchQuery, setChatSearchQuery] = useState('');
   const [replyingTo, setReplyingTo] = useState<LiveMessage | null>(null);
@@ -365,11 +366,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       e.preventDefault();
       const startX = e.clientX;
       const startW = sidebarWidth;
-      const maxW = Math.min(780, Math.round(window.innerWidth * 0.72));
+      const maxW = Math.min(540, Math.round(window.innerWidth * 0.44));
       let latest = startW;
       const onMove = (ev: PointerEvent) => {
         const delta = startX - ev.clientX;
-        latest = Math.max(340, Math.min(maxW, startW + delta));
+        latest = Math.max(248, Math.min(maxW, startW + delta));
         setSidebarWidth(latest);
       };
       const onUp = () => {
@@ -403,6 +404,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   // Full-class recording compositor refs (Whiteboard + Screen + Camera + continuous Mic audio)
   const whiteboardCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const whiteboardBgRef = useRef<string>('grid');
+  const teacherToolPresenceRef = useRef<TeacherPresencePayload | null>(null);
   const compositorCleanupRef = useRef<(() => void) | null>(null);
   const liveModeRef = useRef<TeachingMode>('camera');
   const liveLocalStreamRef = useRef<MediaStream | null>(null);
@@ -526,6 +528,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const [teacherPipSize, setTeacherPipSize] = useState<'sm' | 'md' | 'lg'>('sm');
   const [teacherPipCorner, setTeacherPipCorner] = useState<'br' | 'tr' | 'bl' | 'tl'>('br');
   const remoteTeacherAudioRef = useRef<HTMLAudioElement | null>(null);
+  const relayAudioElRef = useRef<HTMLAudioElement | null>(null);
   const lastSeenMsgCountRef = useRef(0);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const activeDrawerRef = useRef<DrawerTab | null>(null);
@@ -1254,8 +1257,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   );
 
   const relayRoomId = liveClass.mediaRoomId || liveClass.id;
-  const activeSyncedMode: TeachingMode =
+  const rawSyncedMode: TeachingMode =
     ((classroomData as any).teachingMode as TeachingMode) || teachingMode;
+  const activeSyncedMode: TeachingMode = rawSyncedMode === 'screen' ? 'camera' : rawSyncedMode;
   const hasDirectTeacherVideo = Boolean(
     (remoteTeacherPeer?.stream &&
       remoteTeacherPeer.hasVideo &&
@@ -1265,7 +1269,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const hasDirectTeacherAudio = Boolean(
     remoteTeacherPeer?.stream
       ?.getAudioTracks()
-      .some((t) => t.readyState === 'live' && t.enabled) &&
+      .some((t) => t.readyState === 'live' && t.enabled && !t.muted) &&
       remoteTeacherPeer.connectionState === 'connected'
   );
 
@@ -1555,7 +1559,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     };
   }, [isOpen, exitNotice, isTeacher, hasDirectTeacherVideo, relayForced, relayRoomId, media.transportMode, media.videoQuality]);
 
-  // Student: play fallback relay audio chunks only when direct P2P teacher audio isn't active
+  // Student: play fallback relay audio chunks through a persistent unlocked <audio> element
   useEffect(() => {
     if (!isOpen || exitNotice || isTeacher || media.transportMode === 'livekit') return;
     if (hasDirectTeacherAudio && !relayForced) return;
@@ -1565,8 +1569,12 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       if (cancelled || relayAudioPlayingRef.current) return;
       const item = relayAudioQueueRef.current.shift();
       if (!item) return;
+      const audio = relayAudioElRef.current || new Audio(item.url);
+      if (audio.src && audio.src.startsWith('blob:') && audio.src !== item.url) {
+        try { URL.revokeObjectURL(audio.src); } catch {}
+      }
       relayAudioPlayingRef.current = true;
-      const audio = new Audio(item.url);
+      audio.src = item.url;
       audio.muted = teacherAudioMuted;
       audio.volume = Math.max(0, Math.min(1, teacherAudioVolume));
       if (media.audioOutputDevice && typeof (audio as any).setSinkId === 'function') {
@@ -1574,7 +1582,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       }
       const finish = () => {
         relayAudioPlayingRef.current = false;
-        URL.revokeObjectURL(item.url);
+        try { URL.revokeObjectURL(item.url); } catch {}
         if (!cancelled) playNext();
       };
       audio.onended = finish;
@@ -1585,6 +1593,12 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         .catch((err: any) => {
           if (err?.name === 'NotAllowedError') {
             setAudioAutoplayBlocked(true);
+            // Put the chunk back only once so tapping "Turn on sound" plays immediately
+            if (relayAudioQueueRef.current.length === 0) {
+              relayAudioQueueRef.current.unshift(item);
+              relayAudioPlayingRef.current = false;
+              return;
+            }
           }
           finish();
         });
@@ -1617,12 +1631,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       } catch {
         // ignore transient error
       }
-    }, 950);
+    }, 850);
 
     return () => {
       cancelled = true;
       clearInterval(interval);
-      relayAudioQueueRef.current.forEach((item) => URL.revokeObjectURL(item.url));
+      relayAudioPlayingRef.current = false;
+      relayAudioQueueRef.current.forEach((item) => {
+        try { URL.revokeObjectURL(item.url); } catch {}
+      });
       relayAudioQueueRef.current = [];
     };
   }, [
@@ -1637,6 +1654,39 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     teacherAudioMuted,
     teacherAudioVolume,
   ]);
+
+  // One-tap / first-gesture global audio unlock for students (covers WebRTC + Relay + LiveKit!)
+  const unlockAllStudentAudio = useCallback(() => {
+    void media.unlockAudio?.();
+    const directEl = remoteTeacherAudioRef.current;
+    if (directEl && directEl.srcObject) {
+      directEl.muted = teacherAudioMuted;
+      directEl.volume = Math.max(0, Math.min(1, teacherAudioVolume));
+      directEl.play().then(() => setAudioAutoplayBlocked(false)).catch(() => {});
+    }
+    const relayEl = relayAudioElRef.current;
+    if (relayEl) {
+      relayEl.muted = teacherAudioMuted;
+      relayEl.volume = Math.max(0, Math.min(1, teacherAudioVolume));
+      if (relayEl.src) {
+        relayEl.play().then(() => setAudioAutoplayBlocked(false)).catch(() => {});
+      }
+    }
+    setAudioAutoplayBlocked(false);
+  }, [media, teacherAudioMuted, teacherAudioVolume]);
+
+  useEffect(() => {
+    if (!isOpen || exitNotice || isTeacher) return;
+    const onGesture = () => {
+      unlockAllStudentAudio();
+    };
+    window.addEventListener('pointerdown', onGesture, { once: true, passive: true });
+    window.addEventListener('keydown', onGesture, { once: true });
+    return () => {
+      window.removeEventListener('pointerdown', onGesture);
+      window.removeEventListener('keydown', onGesture);
+    };
+  }, [isOpen, exitNotice, isTeacher, unlockAllStudentAudio]);
 
   // Revoke any remaining object URL on unmount
   useEffect(() => {
@@ -2351,6 +2401,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             headers,
             body: JSON.stringify({
               ...snap,
+              teacherPresence: teacherToolPresenceRef.current || undefined,
               ts: now,
             }),
           });
@@ -3134,23 +3185,48 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         : [...currentPicked, optionId];
       nextVal = updated.join(',');
     }
+    const prevMeta = poll.responseMeta || {};
+    const nowIso = new Date().toISOString();
+    const createdMs = poll.createdAt ? Date.parse(poll.createdAt) : NaN;
+    const timeMs = Number.isFinite(createdMs) ? Math.max(100, Math.min(3_600_000, Date.now() - createdMs)) : 0;
+    const nextMetaEntry = {
+      name: currentDisplayName || 'Student',
+      timeMs,
+      answeredAt: nowIso,
+    };
     const nextResponses = { ...prevResponses, [currentUid]: nextVal };
+    const nextResponseMeta = { ...prevMeta };
     if (!nextVal) {
       delete nextResponses[currentUid];
+      delete nextResponseMeta[currentUid];
+    } else {
+      nextResponseMeta[currentUid] = nextMetaEntry;
     }
-    // Instant optimistic vote feedback
-    setPolls((prev) => prev.map((p) => (p.id === poll.id ? { ...p, responses: nextResponses } : p)));
+    // Instant optimistic vote feedback with response speed
+    setPolls((prev) =>
+      prev.map((p) => (p.id === poll.id ? { ...p, responses: nextResponses, responseMeta: nextResponseMeta } : p))
+    );
     if (!isTeacher && poll.pollType !== 'multiple') {
-      showToast('Vote submitted! Waiting for teacher to reveal result.', 'success', 2200);
+      showToast('Vote submitted! Waiting for teacher to reveal result.', 'success', 2000);
     }
     try {
       await setDoc(
         doc(db, 'liveClasses', liveClass.id, 'polls', poll.id),
-        { responses: { [currentUid]: nextVal } },
+        nextVal
+          ? {
+              responses: { [currentUid]: nextVal },
+              responseMeta: { [currentUid]: nextMetaEntry },
+            }
+          : {
+              responses: { [currentUid]: deleteField() },
+              responseMeta: { [currentUid]: deleteField() },
+            },
         { merge: true }
       );
     } catch {
-      setPolls((prev) => prev.map((p) => (p.id === poll.id ? { ...p, responses: prevResponses } : p)));
+      setPolls((prev) =>
+        prev.map((p) => (p.id === poll.id ? { ...p, responses: prevResponses, responseMeta: prevMeta } : p))
+      );
       showToast('Could not record vote.', 'error');
     }
   };
@@ -3394,6 +3470,340 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         } catch {
           // ignore transient resize frame
         }
+
+        // Draw teacher active cursor / laser / red eraser ring on recorded canvas so replays mirror instructor actions
+        const tp = teacherToolPresenceRef.current;
+        if (tp && typeof tp.cursorX === 'number' && typeof tp.cursorY === 'number') {
+          const cx = tp.cursorX * w;
+          const cy = tp.cursorY * h;
+          ctx.save();
+          if (tp.activeTool === 'laser') {
+            ctx.fillStyle = 'rgba(244, 63, 94, 0.28)';
+            ctx.beginPath();
+            ctx.arc(cx, cy, 16, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.shadowColor = '#f43f5e';
+            ctx.shadowBlur = 16;
+            ctx.fillStyle = '#f43f5e';
+            ctx.beginPath();
+            ctx.arc(cx, cy, 7, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+          } else if (tp.activeTool === 'eraser' || tp.activeTool === 'areaEraser') {
+            const rad = Math.max(12, Math.min(34, (tp.eraserWidth || 28) / 2));
+            ctx.strokeStyle = 'rgba(244, 63, 94, 0.92)';
+            ctx.fillStyle = 'rgba(244, 63, 94, 0.16)';
+            ctx.lineWidth = 2.5;
+            ctx.setLineDash([5, 3]);
+            ctx.beginPath();
+            ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.setLineDash([]);
+          } else {
+            ctx.shadowColor = 'rgba(0,0,0,0.45)';
+            ctx.shadowBlur = 10;
+            if (tp.cursorDown) {
+              ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+              ctx.lineWidth = 3;
+              ctx.beginPath();
+              ctx.arc(cx, cy, 11, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+            ctx.fillStyle = tp.activeColor || '#3b82f6';
+            ctx.beginPath();
+            ctx.arc(cx, cy, tp.cursorDown ? 7 : 5.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        // Draw minimal open panel indicator pill ONLY for Poll / Calculator / Graph / Table / Diagrams
+        const ov = tp?.overlays;
+        const activeBanner =
+          tp?.activePanel === 'poll'
+            ? 'Teacher running a poll'
+            : ov?.calculatorOpen
+            ? 'Teacher using Calculator'
+            : ov?.graphOpen
+            ? 'Teacher using Graph Plotter'
+            : ov?.tableOpen
+            ? 'Teacher inserting a Table'
+            : ov?.stickersOpen
+            ? 'Teacher choosing a Diagram'
+            : null;
+        if (activeBanner) {
+          ctx.save();
+          ctx.font = '600 13px system-ui, -apple-system, sans-serif';
+          const tw = ctx.measureText(activeBanner).width;
+          const pw = Math.max(120, tw + 38);
+          const ph = 30;
+          const px = (w - pw) / 2;
+          const py = 18;
+          ctx.fillStyle = 'rgba(2, 6, 23, 0.76)';
+          ctx.beginPath();
+          if (typeof (ctx as any).roundRect === 'function') {
+            (ctx as any).roundRect(px, py, pw, ph, 15);
+          } else {
+            ctx.rect(px, py, pw, ph);
+          }
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = '#38bdf8';
+          ctx.beginPath();
+          ctx.arc(px + 16, py + ph / 2, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#f8fafc';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(activeBanner, px + 26, py + ph / 2);
+          ctx.restore();
+        }
+
+        // Draw EXACT 1:1 dark-glass teacher icon toolbar along bottom-center of recorded canvas (NO text chips)
+        if (!tp?.focusZenMode && !tp?.viewMode) {
+          ctx.save();
+          const rawTool = String(tp?.activeTool || 'pen').toLowerCase();
+          const rawPanel = String(tp?.activePanel || '').toLowerCase();
+          const activeCol = tp?.activeColor || '#2563eb';
+          type DockSlot = { id: string; bg?: string; color: string; dividerAfter?: boolean };
+          const isSelectOn = rawTool === 'select';
+          const isPenOn =
+            rawPanel === 'drawing' ||
+            ['pen', 'pencil', 'calligraphy', 'marker', 'brush', 'finepen', 'thickpen', 'highlighter', 'laser'].includes(rawTool);
+          const isEraserOn = rawPanel === 'eraser' || rawTool === 'eraser' || rawTool === 'areaeraser';
+          const isShapesOn =
+            rawPanel === 'geometry' ||
+            rawPanel === 'shapes' ||
+            ['line', 'dashedline', 'arrow', 'doublearrow', 'rect', 'circle', 'triangle', 'ellipse', 'polygon', 'compass'].includes(rawTool) ||
+            Boolean(ov?.ruler || ov?.protractor || ov?.setSquare);
+          const isMathOn = rawPanel === 'math' || rawPanel === 'equation' || Boolean(ov?.tableOpen);
+          const isCalcOn = Boolean(ov?.calculatorOpen || rawPanel.includes('calc'));
+          const isTextOn = rawTool === 'text';
+          const isPlusOn = rawPanel === 'insert';
+          const isWandOn = rawPanel === 'enhancer';
+          const isMoreOn = rawPanel === 'more';
+          const isLayersOn = rawPanel === 'layers';
+
+          const slots: DockSlot[] = [
+            { id: 'select', bg: isSelectOn ? '#2563eb' : undefined, color: isSelectOn ? '#ffffff' : '#e2e8f0' },
+            { id: 'pen', bg: isPenOn ? '#2563eb' : undefined, color: isPenOn ? '#ffffff' : '#e2e8f0' },
+            { id: 'eraser', bg: isEraserOn ? '#e11d48' : undefined, color: isEraserOn ? '#ffffff' : '#e2e8f0' },
+            { id: 'undo', color: 'rgba(226,232,240,0.75)' },
+            { id: 'redo', color: 'rgba(226,232,240,0.48)', dividerAfter: true },
+            { id: 'shapes', bg: isShapesOn ? '#2563eb' : undefined, color: isShapesOn ? '#ffffff' : '#e2e8f0' },
+            { id: 'sigma', bg: isMathOn ? '#4f46e5' : undefined, color: isMathOn ? '#ffffff' : '#fcd34d' },
+            { id: 'calc', bg: isCalcOn ? '#0891b2' : undefined, color: isCalcOn ? '#ffffff' : '#67e8f9' },
+            { id: 'text', bg: isTextOn ? '#2563eb' : undefined, color: isTextOn ? '#ffffff' : '#e2e8f0' },
+            { id: 'plus', bg: isPlusOn ? '#0d9488' : undefined, color: isPlusOn ? '#ffffff' : '#5eead4' },
+            { id: 'wand', bg: isWandOn ? '#4f46e5' : undefined, color: isWandOn ? '#ffffff' : '#a5b4fc' },
+            { id: 'eye', color: '#e2e8f0' },
+            { id: 'sliders', bg: isMoreOn ? '#2563eb' : undefined, color: isMoreOn ? '#ffffff' : '#e2e8f0', dividerAfter: true },
+            { id: 'layers', bg: isLayersOn ? '#9333ea' : undefined, color: isLayersOn ? '#ffffff' : '#e2e8f0' },
+            { id: 'search', color: '#7dd3fc' },
+          ];
+
+          const cell = 34;
+          const gap = 4;
+          const divW = 9;
+          const padX = 10;
+          const divCount = slots.filter((s) => s.dividerAfter).length;
+          const dockW = slots.length * cell + (slots.length - 1) * gap + divCount * divW + padX * 2;
+          const dockH = 44;
+          const dockX = (w - dockW) / 2;
+          const dockY = h - dockH - 16;
+
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.96)';
+          ctx.beginPath();
+          if (typeof (ctx as any).roundRect === 'function') {
+            (ctx as any).roundRect(dockX, dockY, dockW, dockH, 16);
+          } else {
+            ctx.rect(dockX, dockY, dockW, dockH);
+          }
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+
+          let curX = dockX + padX;
+          const cy = dockY + dockH / 2;
+          slots.forEach((slot) => {
+            const cx = curX + cell / 2;
+            if (slot.bg) {
+              ctx.fillStyle = slot.bg;
+              ctx.beginPath();
+              if (typeof (ctx as any).roundRect === 'function') {
+                (ctx as any).roundRect(curX, dockY + 5, cell, dockH - 10, 10);
+              } else {
+                ctx.rect(curX, dockY + 5, cell, dockH - 10);
+              }
+              ctx.fill();
+            }
+            ctx.strokeStyle = slot.color;
+            ctx.fillStyle = slot.color;
+            ctx.lineWidth = 1.75;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+
+            if (slot.id === 'select') {
+              ctx.beginPath();
+              ctx.moveTo(cx - 5, cy - 6);
+              ctx.lineTo(cx + 5, cy - 1);
+              ctx.lineTo(cx + 1, cy + 1);
+              ctx.lineTo(cx - 1, cy + 6);
+              ctx.closePath();
+              ctx.stroke();
+            } else if (slot.id === 'pen') {
+              ctx.beginPath();
+              ctx.moveTo(cx - 6, cy + 6);
+              ctx.lineTo(cx - 4, cy + 1);
+              ctx.lineTo(cx + 4, cy - 6);
+              ctx.lineTo(cx + 7, cy - 3);
+              ctx.lineTo(cx - 1, cy + 5);
+              ctx.closePath();
+              ctx.stroke();
+              // Active ink dot
+              ctx.fillStyle = activeCol;
+              ctx.beginPath();
+              ctx.arc(curX + cell - 7, dockY + dockH - 10, 3, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+              ctx.lineWidth = 1;
+              ctx.stroke();
+            } else if (slot.id === 'eraser') {
+              ctx.beginPath();
+              ctx.moveTo(cx - 6, cy + 2);
+              ctx.lineTo(cx + 1, cy - 5);
+              ctx.lineTo(cx + 7, cy + 1);
+              ctx.lineTo(cx + 1, cy + 6);
+              ctx.lineTo(cx - 4, cy + 6);
+              ctx.closePath();
+              ctx.stroke();
+            } else if (slot.id === 'undo') {
+              ctx.beginPath();
+              ctx.moveTo(cx - 6, cy - 1);
+              ctx.lineTo(cx - 2, cy - 5);
+              ctx.moveTo(cx - 6, cy - 1);
+              ctx.lineTo(cx - 2, cy + 3);
+              ctx.moveTo(cx - 5, cy - 1);
+              ctx.lineTo(cx + 3, cy - 1);
+              ctx.arc(cx + 3, cy + 2.5, 3.5, -Math.PI / 2, Math.PI / 2, false);
+              ctx.stroke();
+            } else if (slot.id === 'redo') {
+              ctx.beginPath();
+              ctx.moveTo(cx + 6, cy - 1);
+              ctx.lineTo(cx + 2, cy - 5);
+              ctx.moveTo(cx + 6, cy - 1);
+              ctx.lineTo(cx + 2, cy + 3);
+              ctx.moveTo(cx + 5, cy - 1);
+              ctx.lineTo(cx - 3, cy - 1);
+              ctx.arc(cx - 3, cy + 2.5, 3.5, -Math.PI / 2, Math.PI / 2, true);
+              ctx.stroke();
+            } else if (slot.id === 'shapes') {
+              ctx.beginPath();
+              ctx.moveTo(cx, cy - 6);
+              ctx.lineTo(cx - 4, cy - 1);
+              ctx.lineTo(cx + 4, cy - 1);
+              ctx.closePath();
+              ctx.stroke();
+              ctx.strokeRect(cx - 6, cy + 2, 5, 5);
+              ctx.beginPath();
+              ctx.arc(cx + 3.5, cy + 4.5, 2.5, 0, Math.PI * 2);
+              ctx.stroke();
+            } else if (slot.id === 'sigma') {
+              ctx.font = '700 15px system-ui, sans-serif';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText('Σ', cx, cy + 1);
+              ctx.textAlign = 'left';
+            } else if (slot.id === 'calc') {
+              ctx.strokeRect(cx - 5.5, cy - 7, 11, 14);
+              ctx.fillRect(cx - 3, cy - 4.5, 6, 2.5);
+              ctx.fillRect(cx - 3, cy + 0.5, 2, 2);
+              ctx.fillRect(cx + 1, cy + 0.5, 2, 2);
+              ctx.fillRect(cx - 3, cy + 3.5, 2, 2);
+              ctx.fillRect(cx + 1, cy + 3.5, 2, 2);
+            } else if (slot.id === 'text') {
+              ctx.font = '700 14px system-ui, sans-serif';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText('T', cx, cy + 0.5);
+              ctx.textAlign = 'left';
+            } else if (slot.id === 'plus') {
+              ctx.beginPath();
+              ctx.moveTo(cx - 5.5, cy);
+              ctx.lineTo(cx + 5.5, cy);
+              ctx.moveTo(cx, cy - 5.5);
+              ctx.lineTo(cx, cy + 5.5);
+              ctx.stroke();
+            } else if (slot.id === 'wand') {
+              ctx.beginPath();
+              ctx.moveTo(cx - 6, cy + 6);
+              ctx.lineTo(cx + 5, cy - 5);
+              ctx.moveTo(cx - 3, cy - 5);
+              ctx.lineTo(cx - 3, cy - 2);
+              ctx.moveTo(cx - 4.5, cy - 3.5);
+              ctx.lineTo(cx - 1.5, cy - 3.5);
+              ctx.stroke();
+            } else if (slot.id === 'eye') {
+              ctx.beginPath();
+              ctx.moveTo(cx - 7, cy);
+              ctx.quadraticCurveTo(cx, cy - 6, cx + 7, cy);
+              ctx.quadraticCurveTo(cx, cy + 6, cx - 7, cy);
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.arc(cx, cy, 2, 0, Math.PI * 2);
+              ctx.fill();
+            } else if (slot.id === 'sliders') {
+              ctx.beginPath();
+              ctx.moveTo(cx - 6, cy - 4);
+              ctx.lineTo(cx + 6, cy - 4);
+              ctx.moveTo(cx - 6, cy);
+              ctx.lineTo(cx + 6, cy);
+              ctx.moveTo(cx - 6, cy + 4);
+              ctx.lineTo(cx + 6, cy + 4);
+              ctx.stroke();
+              ctx.fillRect(cx - 3, cy - 5.5, 2.5, 3);
+              ctx.fillRect(cx + 1.5, cy - 1.5, 2.5, 3);
+              ctx.fillRect(cx - 2, cy + 2.5, 2.5, 3);
+            } else if (slot.id === 'layers') {
+              ctx.beginPath();
+              ctx.moveTo(cx, cy - 5.5);
+              ctx.lineTo(cx + 6.5, cy - 2);
+              ctx.lineTo(cx, cy + 1.5);
+              ctx.lineTo(cx - 6.5, cy - 2);
+              ctx.closePath();
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.moveTo(cx - 6.5, cy + 2);
+              ctx.lineTo(cx, cy + 5.5);
+              ctx.lineTo(cx + 6.5, cy + 2);
+              ctx.stroke();
+            } else if (slot.id === 'search') {
+              ctx.beginPath();
+              ctx.arc(cx - 1.5, cy - 1.5, 4.5, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.beginPath();
+              ctx.moveTo(cx + 2, cy + 2);
+              ctx.lineTo(cx + 6, cy + 6);
+              ctx.stroke();
+            }
+
+            curX += cell + gap;
+            if (slot.dividerAfter) {
+              ctx.fillStyle = 'rgba(255,255,255,0.16)';
+              ctx.fillRect(curX + 2, dockY + 11, 1, dockH - 22);
+              curX += divW;
+            }
+          });
+          ctx.restore();
+        }
         // Corner teacher webcam bubble if camera is ON
         if (liveCamEnabledRef.current && camVideo.readyState >= 2) {
           const bw = 220;
@@ -3459,23 +3869,39 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
     const outputStream = canvas.captureStream(15);
 
-    // Mix continuous live mic audio (+ screen audio if available) via AudioContext
+    // Mix continuous live mic audio via AudioContext — resumes immediately & attaches late-arriving mic tracks!
     let audioCtx: AudioContext | null = null;
+    let audioDest: MediaStreamAudioDestinationNode | null = null;
+    let connectedMicTrackId: string | null = null;
+    let audioWatchTimer: ReturnType<typeof setInterval> | null = null;
+
+    const tryAttachMicTrack = () => {
+      try {
+        if (!audioCtx || !audioDest) return;
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
+        const micTrack = liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live');
+        if (micTrack && micTrack.id !== connectedMicTrackId) {
+          const src = audioCtx.createMediaStreamSource(new MediaStream([micTrack]));
+          src.connect(audioDest);
+          connectedMicTrackId = micTrack.id;
+        }
+      } catch {
+        // ignore transient connect error
+      }
+    };
+
     try {
       const AC = window.AudioContext || (window as any).webkitAudioContext;
       audioCtx = new AC();
-      const dest = audioCtx.createMediaStreamDestination();
-      const micTrack = liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live');
-      if (micTrack) {
-        const src = audioCtx.createMediaStreamSource(new MediaStream([micTrack]));
-        src.connect(dest);
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
       }
-      const scrAudio = liveScreenStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live');
-      if (scrAudio) {
-        const src2 = audioCtx.createMediaStreamSource(new MediaStream([scrAudio]));
-        src2.connect(dest);
-      }
-      dest.stream.getAudioTracks().forEach((t) => outputStream.addTrack(t));
+      audioDest = audioCtx.createMediaStreamDestination();
+      tryAttachMicTrack();
+      audioDest.stream.getAudioTracks().forEach((t) => outputStream.addTrack(t));
+      audioWatchTimer = setInterval(tryAttachMicTrack, 800);
     } catch {
       // Fallback: attach mic track directly
       const micTrack = liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live');
@@ -3484,6 +3910,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
     const cleanup = () => {
       clearInterval(timer);
+      if (audioWatchTimer) clearInterval(audioWatchTimer);
       try {
         camVideo.srcObject = null;
         screenVideo.srcObject = null;
@@ -3498,19 +3925,26 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     return { stream: outputStream, cleanup };
   };
 
-  // Recording (Teacher only — captures FULL class: Whiteboard + Screen + Camera + Mic audio!)
+  // Recording (Teacher only — captures FULL class: Whiteboard + Camera + Mic audio!)
   const handleToggleRecording = async () => {
     if (!isTeacher) return;
+    if (recordingStatus === 'PROCESSING') return;
 
     if (recordingStatus === 'RECORDING') {
       userStoppedRecordingRef.current = true;
+      autoRecordStartedRef.current = true;
       if (recordingTimerRef.current) {
         clearInterval(recordingTimerRef.current);
         recordingTimerRef.current = null;
       }
-      const durationSec = recordingSecondsRef.current || recordingSeconds;
+      const durationSec = Math.max(1, recordingSecondsRef.current || recordingSeconds);
+      const activeRecorder = recorderRef.current;
+      const activeCleanup = compositorCleanupRef.current;
+      recorderRef.current = null;
+      compositorCleanupRef.current = null;
+
       setRecordingStatus('PROCESSING');
-      showToast('Saving full class recording...', 'info', 4000);
+      showToast('Saving class recording...', 'info', 4000);
 
       const processingPromise = setDoc(
         doc(db, 'liveClasses', liveClass.id),
@@ -3521,9 +3955,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         { merge: true }
       ).catch(() => {});
 
-      const blob = await recorderRef.current?.stop();
-      compositorCleanupRef.current?.();
-      compositorCleanupRef.current = null;
+      const blob = await activeRecorder?.stop();
+      activeCleanup?.();
       await processingPromise;
 
       if (!blob || blob.size === 0) {
@@ -3536,7 +3969,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           },
           { merge: true }
         ).catch(() => {});
-        showToast('Recording was empty. Please try again.', 'error');
+        showToast('Recording was empty. Please tap Record to try again.', 'error');
         return;
       }
 
@@ -3565,7 +3998,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           },
           { merge: true }
         );
-        fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/recording`, {
+        await fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/recording`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -3576,11 +4009,23 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             recordingStatus: 'READY',
             recordingUrl: data.url,
             recordingDurationSeconds: durationSec,
+            title: liveClass.title,
+            classLevel: liveClass.classLevel,
+            subjectId: liveClass.subjectId,
+            subjectName: liveClass.subjectName,
+            teacherId: liveClass.teacherId,
+            teacherName: liveClass.teacherName,
+            chapterTitle: liveClass.chapterTitle,
+            subjectFolderId: liveClass.subjectFolderId,
+            chapterFolderId: liveClass.chapterFolderId,
+            scheduledDate: liveClass.scheduledDate,
+            scheduledStartAt: liveClass.scheduledStartAt,
+            actualStartedAt: liveClass.actualStartedAt,
           }),
         }).catch(() => {});
         setRecordingStatus('READY');
         showToast(
-          `Full recording saved (${Math.round((blob.size / (1024 * 1024)) * 10) / 10} MB)!`,
+          `Recording saved (${Math.round((blob.size / (1024 * 1024)) * 10) / 10} MB)!`,
           'success',
           4500
         );
@@ -3602,6 +4047,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
     // Start FULL-CLASS composited recording
     userStoppedRecordingRef.current = false;
+    autoRecordStartedRef.current = true;
     const { stream, cleanup } = startRecordingCompositor();
     const recorder = new ClassroomRecorder();
     const ok = recorder.start(stream);
@@ -3615,6 +4061,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     recordingSecondsRef.current = 0;
     setRecordingSeconds(0);
     setRecordingStatus('RECORDING');
+    if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
     recordingTimerRef.current = setInterval(() => {
       recordingSecondsRef.current += 1;
       if (chromeVisibleRef.current) {
@@ -3629,7 +4076,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       },
       { merge: true }
     ).catch(() => {});
-    showToast('Recording started automatically (Camera + Board + Screen + Audio).', 'success', 3200);
+    showToast('Recording started (Camera + Board + Audio).', 'success', 3200);
   };
 
   // Auto-start class recording once the teacher enters the live classroom
@@ -3673,29 +4120,27 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         },
         { merge: true }
       ).catch(() => {});
-      showToast('Auto-recording started. Tap Stop Rec anytime to pause.', 'info', 3000);
-    }, 1400);
+      showToast('Auto-recording started. Tap Stop Rec anytime to save.', 'info', 3000);
+    }, 1500);
 
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, isTeacher, liveClass.id]);
 
-  // Switch teaching mode without disconnecting students (Teacher ONLY)
+  // Switch teaching mode without disconnecting students (Teacher ONLY — Camera or Digital Board)
   const handleSwitchTeachingMode = async (mode: TeachingMode) => {
     if (!isTeacher) return;
-    setTeachingMode(mode);
+    const safeMode: TeachingMode = mode === 'screen' ? 'camera' : mode;
+    setTeachingMode(safeMode);
     setDoc(
       doc(db, 'liveClasses', liveClass.id),
       {
-        teachingMode: mode,
+        teachingMode: safeMode,
         updatedAt: new Date().toISOString(),
       },
       { merge: true }
     ).catch(() => {});
-    if (mode === 'screen' && !media.screenShareEnabled) {
-      await media.toggleScreenShare();
-    }
-    if (mode === 'audio-only' && media.cameraEnabled) {
+    if (safeMode === 'audio-only' && media.cameraEnabled) {
       await media.toggleCamera();
     }
   };
@@ -3916,7 +4361,23 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         'x-edunova-role': role || 'teacher',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
-      body: JSON.stringify({ role: role || 'teacher', userId: currentUid, userName: currentDisplayName }),
+      body: JSON.stringify({
+        role: role || 'teacher',
+        userId: currentUid,
+        userName: currentDisplayName,
+        title: classroomData.title || liveClass.title,
+        classLevel: classroomData.classLevel || liveClass.classLevel,
+        subjectId: classroomData.subjectId || liveClass.subjectId,
+        subjectName: classroomData.subjectName || liveClass.subjectName,
+        teacherId: classroomData.teacherId || liveClass.teacherId,
+        teacherName: classroomData.teacherName || liveClass.teacherName,
+        chapterTitle: classroomData.chapterTitle || liveClass.chapterTitle,
+        subjectFolderId: classroomData.subjectFolderId || liveClass.subjectFolderId,
+        chapterFolderId: classroomData.chapterFolderId || liveClass.chapterFolderId,
+        scheduledDate: classroomData.scheduledDate || liveClass.scheduledDate,
+        scheduledStartAt: classroomData.scheduledStartAt || liveClass.scheduledStartAt,
+        actualStartedAt: classroomData.actualStartedAt || liveClass.actualStartedAt,
+      }),
     }).catch(() => {});
 
     // Run recording upload + Gemini AI Lecture Notes in the background after modal closes
@@ -3957,6 +4418,18 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 recordingStatus: 'READY',
                 recordingUrl: upData.url,
                 recordingDurationSeconds: durSec,
+                title: classroomData.title || liveClass.title,
+                classLevel: classroomData.classLevel || liveClass.classLevel,
+                subjectId: classroomData.subjectId || liveClass.subjectId,
+                subjectName: classroomData.subjectName || liveClass.subjectName,
+                teacherId: classroomData.teacherId || liveClass.teacherId,
+                teacherName: classroomData.teacherName || liveClass.teacherName,
+                chapterTitle: classroomData.chapterTitle || liveClass.chapterTitle,
+                subjectFolderId: classroomData.subjectFolderId || liveClass.subjectFolderId,
+                chapterFolderId: classroomData.chapterFolderId || liveClass.chapterFolderId,
+                scheduledDate: classroomData.scheduledDate || liveClass.scheduledDate,
+                scheduledStartAt: classroomData.scheduledStartAt || liveClass.scheduledStartAt,
+                actualStartedAt: classroomData.actualStartedAt || liveClass.actualStartedAt,
               }),
             }).catch(() => {});
           } catch (err) {
@@ -4094,7 +4567,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const renderMainStage = () => {
     const syncedMode = ((classroomData as any).teachingMode as TeachingMode) || teachingMode;
     // Students always follow the teacher's synced mode; only teacher can preview their own mode directly
-    const effectiveMode: TeachingMode = isTeacher ? teachingMode : syncedMode;
+    const rawEffectiveMode: TeachingMode = isTeacher ? teachingMode : syncedMode;
+    const effectiveMode: TeachingMode = rawEffectiveMode === 'screen' ? 'camera' : rawEffectiveMode;
     const effectiveStageLayout: StageLayoutMode = (classroomData.stageLayout as StageLayoutMode) || 'teacher';
 
     // Student/Teacher DVR playback overlay keeps live connection running underneath while showing historical state
@@ -4270,9 +4744,24 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             onBoardTextChange={handleBoardTextChange}
             onCanvasReady={handleCanvasReady}
             onBoardStateSnapshot={isTeacher ? handleBoardStateSnapshot : undefined}
+            teacherPipSize={teacherPipSize}
+            teacherPipCorner={teacherPipCorner}
+            sessionToken={sessionToken}
+            actorRole={role}
+            onTeacherPresenceChange={(p) => {
+              teacherToolPresenceRef.current = p;
+              if (!isTeacher && p) {
+                if (p.teacherPipSize && p.teacherPipSize !== teacherPipSize) {
+                  setTeacherPipSize(p.teacherPipSize);
+                }
+                if (p.teacherPipCorner && p.teacherPipCorner !== teacherPipCorner) {
+                  setTeacherPipCorner(p.teacherPipCorner);
+                }
+              }
+            }}
           />
           {renderDvrOverlay()}
-          {/* Floating resizable & corner-movable teacher camera bubble over whiteboard */}
+          {/* Floating resizable & corner-movable teacher camera bubble over whiteboard (synced 1:1 to students) */}
           {((isTeacher && media.cameraEnabled && media.localStream) ||
             (!isTeacher && remoteTeacherPeer?.stream && remoteTeacherPeer.hasVideo)) ? (() => {
               const sizeClass =
@@ -4312,36 +4801,38 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                       className="w-full h-full"
                     />
                   ) : null}
-                  <div className="absolute top-1 right-1 flex items-center gap-1 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        nextCorner();
-                      }}
-                      title="Move camera corner"
-                      aria-label="Move camera bubble corner"
-                      className="w-5 h-5 rounded-md bg-black/75 hover:bg-blue-600 text-white flex items-center justify-center cursor-pointer"
-                    >
-                      <RotateCw className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        nextSize();
-                      }}
-                      title={`Resize camera (${teacherPipSize.toUpperCase()})`}
-                      aria-label="Resize camera bubble"
-                      className="w-5 h-5 rounded-md bg-black/75 hover:bg-blue-600 text-white flex items-center justify-center cursor-pointer"
-                    >
-                      {teacherPipSize === 'lg' ? (
-                        <Minimize2 className="w-3 h-3" />
-                      ) : (
-                        <Maximize2 className="w-3 h-3" />
-                      )}
-                    </button>
-                  </div>
+                  {isTeacher && (
+                    <div className="absolute top-1 right-1 flex items-center gap-1 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          nextCorner();
+                        }}
+                        title="Move camera corner"
+                        aria-label="Move camera bubble corner"
+                        className="w-5 h-5 rounded-md bg-black/75 hover:bg-blue-600 text-white flex items-center justify-center cursor-pointer"
+                      >
+                        <RotateCw className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          nextSize();
+                        }}
+                        title={`Resize camera (${teacherPipSize.toUpperCase()})`}
+                        aria-label="Resize camera bubble"
+                        className="w-5 h-5 rounded-md bg-black/75 hover:bg-blue-600 text-white flex items-center justify-center cursor-pointer"
+                      >
+                        {teacherPipSize === 'lg' ? (
+                          <Minimize2 className="w-3 h-3" />
+                        ) : (
+                          <Maximize2 className="w-3 h-3" />
+                        )}
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })() : null}
@@ -4580,28 +5071,28 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
               setShowScrollBottom(!atBottom);
             }}
-            className="relative flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-2 overscroll-contain"
+            className="relative flex-1 min-h-0 overflow-y-auto px-2 py-1.5 space-y-1 overscroll-contain"
           >
             {hasOlder ? (
               <button
                 type="button"
                 onClick={() => setVisibleChatLimit((l) => l + 40)}
-                className="w-full py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-blue-200"
+                className="w-full py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[10px] font-semibold text-blue-200"
               >
-                Load older messages ({filteredMessages.length - visibleChatLimit} more)
+                Load older ({filteredMessages.length - visibleChatLimit} more)
               </button>
             ) : null}
 
             {visibleSlice.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-center text-slate-400 py-6">
-                <MessageSquare className="w-7 h-7 mb-1.5 opacity-40" />
-                <p className="text-xs sm:text-sm font-medium">
+              <div className="h-full flex flex-col items-center justify-center text-center text-slate-400 py-4">
+                <MessageSquare className="w-6 h-6 mb-1 opacity-40" />
+                <p className="text-xs font-medium">
                   {normalizedQuery ? 'No matching messages' : 'No messages yet'}
                 </p>
-                <p className="text-[11px] text-slate-500 mt-0.5">
+                <p className="text-[10.5px] text-slate-500 mt-0.5">
                   {normalizedQuery
-                    ? 'Try a different keyword or clear search.'
-                    : 'Say hello — academic doubts go in Doubts.'}
+                    ? 'Try a different keyword.'
+                    : 'Academic doubts go in Doubts.'}
                 </p>
               </div>
             ) : (
@@ -4616,52 +5107,52 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 return (
                   <div
                     key={m.id}
-                    className={`rounded-2xl px-3 py-2 border ${
+                    className={`rounded-xl px-2 py-1 border ${
                       isFailed
-                        ? 'bg-rose-950/50 border-rose-500/45 ml-5'
+                        ? 'bg-rose-950/50 border-rose-500/45 ml-3'
                         : isAnn
                         ? 'bg-blue-600/20 border-blue-400/35'
                         : isMine
-                        ? 'bg-white/[0.11] border-white/10 ml-5'
-                        : 'bg-white/[0.05] border-white/[0.07] mr-5'
+                        ? 'bg-white/[0.1] border-white/10 ml-3'
+                        : 'bg-white/[0.045] border-white/[0.07] mr-2'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 mb-0.5">
-                      <span className="text-[11px] font-bold text-slate-200 flex items-center gap-1.5 truncate">
-                        {m.senderName}
+                    <div className="flex items-center justify-between gap-1 leading-none">
+                      <span className="text-[10px] font-bold text-slate-200 flex items-center gap-1 truncate">
+                        <span className="truncate">{m.senderName}</span>
                         {m.senderRole === 'teacher' ? (
-                          <span className="px-1.5 py-0.5 rounded bg-blue-500/25 text-blue-200 text-[9px] uppercase font-bold">
-                            Teacher
+                          <span className="px-1 py-px rounded bg-blue-500/30 text-blue-200 text-[8.5px] uppercase font-bold shrink-0">
+                            T
                           </span>
                         ) : m.senderRole === 'moderator' ? (
-                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-200 text-[9px] uppercase font-bold">
-                            Mod
+                          <span className="px-1 py-px rounded bg-emerald-500/25 text-emerald-200 text-[8.5px] uppercase font-bold shrink-0">
+                            M
                           </span>
                         ) : null}
                         {isAnn ? (
-                          <span className="px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 text-[9px] uppercase font-bold">
+                          <span className="px-1 py-px rounded bg-amber-500/25 text-amber-200 text-[8.5px] uppercase font-bold shrink-0">
                             Notice
                           </span>
                         ) : null}
                         {timeStr ? (
-                          <span className="text-[9px] font-normal text-slate-400 tabular-nums">
+                          <span className="text-[8.5px] font-normal text-slate-400 tabular-nums shrink-0">
                             {timeStr}
                           </span>
                         ) : null}
                       </span>
                       {!isSending && !isFailed ? (
-                        <div className="flex items-center gap-0.5 shrink-0">
+                        <div className="flex items-center gap-0.5 shrink-0 opacity-70 hover:opacity-100">
                           <button
                             type="button"
                             onClick={() => {
                               setReplyingTo(m);
                               requestAnimationFrame(() => chatInputRef.current?.focus({ preventScroll: true }));
                             }}
-                            className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-sky-300"
+                            className="p-0.5 rounded hover:bg-white/10 text-slate-400 hover:text-sky-300"
                             title="Reply to message"
                             aria-label="Reply to message"
                           >
-                            <Reply className="w-3 h-3" />
+                            <Reply className="w-2.5 h-2.5" />
                           </button>
                           {isTeacher ? (
                             <>
@@ -4669,28 +5160,28 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => handleToggleChatMuteUser(m.senderId, m.senderName)}
-                                  className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-amber-300"
+                                  className="p-0.5 rounded hover:bg-white/10 text-slate-400 hover:text-amber-300"
                                   title="Mute/unmute student in chat"
                                   aria-label="Mute student in chat"
                                 >
-                                  <VolumeX className="w-3 h-3" />
+                                  <VolumeX className="w-2.5 h-2.5" />
                                 </button>
                               ) : null}
                               <button
                                 type="button"
                                 onClick={() => handleTogglePinMessage(m)}
-                                className={`p-1 rounded hover:bg-white/10 ${m.isPinned ? 'text-amber-300' : 'text-slate-400'}`}
+                                className={`p-0.5 rounded hover:bg-white/10 ${m.isPinned ? 'text-amber-300' : 'text-slate-400'}`}
                                 aria-label="Pin message"
                               >
-                                <Pin className="w-3 h-3" />
+                                <Pin className="w-2.5 h-2.5" />
                               </button>
                               <button
                                 type="button"
                                 onClick={() => handleDeleteMessage(m)}
-                                className="p-1 rounded hover:bg-white/10 text-slate-400 hover:text-rose-300"
+                                className="p-0.5 rounded hover:bg-white/10 text-slate-400 hover:text-rose-300"
                                 aria-label="Delete message"
                               >
-                                <Trash2 className="w-3 h-3" />
+                                <Trash2 className="w-2.5 h-2.5" />
                               </button>
                             </>
                           ) : null}
@@ -4698,7 +5189,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                       ) : null}
                     </div>
                     {m.replyToSnippet ? (
-                      <div className="mb-1 px-2 py-1 rounded-lg bg-black/30 border-l-2 border-sky-400 text-[10px] text-slate-300 truncate" dir="ltr">
+                      <div className="mt-0.5 px-1.5 py-0.5 rounded bg-black/30 border-l-2 border-sky-400 text-[9.5px] text-slate-300 truncate" dir="ltr">
                         <span className="font-bold text-sky-300 mr-1">{m.replyToSender || 'Reply'}:</span>
                         {m.replyToSnippet}
                       </div>
@@ -4706,21 +5197,21 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                     <p
                       dir="ltr"
                       style={{ direction: 'ltr', unicodeBidi: 'plaintext', textAlign: 'left' }}
-                      className="text-[13px] text-slate-100 break-words leading-snug"
+                      className="mt-0.5 text-[11.5px] text-slate-100 break-words leading-[1.28]"
                     >
                       {m.message}
                     </p>
                     {isSending ? (
-                      <p className="mt-1 text-[10px] text-slate-400 flex items-center gap-1">
+                      <p className="mt-0.5 text-[9px] text-slate-400 flex items-center gap-1">
                         <Loader2 className="w-2.5 h-2.5 animate-spin" /> Sending...
                       </p>
                     ) : isFailed ? (
-                      <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-rose-200">
-                        <span className="truncate">{m.error || 'Failed to send'}</span>
+                      <div className="mt-0.5 flex items-center justify-between gap-2 text-[9.5px] text-rose-200">
+                        <span className="truncate">{m.error || 'Failed'}</span>
                         <button
                           type="button"
                           onClick={() => handleRetryChatMessage(m)}
-                          className="shrink-0 px-2 py-0.5 rounded bg-rose-600 text-white font-bold"
+                          className="shrink-0 px-1.5 py-0.5 rounded bg-rose-600 text-white font-bold"
                         >
                           Retry
                         </button>
@@ -5124,60 +5615,114 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             </button>
           </div>
 
-          {/* Real Live Poll Leaderboard computed from ended polls with declared correct answers */}
+          {/* Real Top 10 Fastest Poll Leaderboard computed from ended polls with declared correct answers */}
           {(() => {
-            const gradedPolls = historyPollsList.filter((p) => Boolean(p.correctOptionId));
+            const gradedPolls = historyPollsList.filter(
+              (p) => Boolean(p.correctOptionId) || (p.correctOptionIds && p.correctOptionIds.length > 0)
+            );
             if (gradedPolls.length === 0) return null;
-            const scores = new Map<string, { uid: string; name: string; correct: number; total: number }>();
+            const scores = new Map<
+              string,
+              { uid: string; name: string; correct: number; total: number; totalTimeMs: number; timedCount: number }
+            >();
             for (const p of gradedPolls) {
               const resp = p.responses || {};
-              for (const [uid, optId] of Object.entries(resp)) {
+              const meta = p.responseMeta || {};
+              const cIds =
+                p.correctOptionIds && p.correctOptionIds.length > 0
+                  ? p.correctOptionIds
+                  : p.correctOptionId
+                  ? [p.correctOptionId]
+                  : [];
+              for (const [uid, rawVal] of Object.entries(resp)) {
+                if (!rawVal) continue;
                 const part = participants.find((pt) => pt.userId === uid);
+                const m = meta[uid];
                 const prev = scores.get(uid) || {
                   uid,
-                  name: part?.displayName || (uid === currentUid ? currentDisplayName : `Student ${uid.slice(0, 5)}`),
+                  name:
+                    m?.name ||
+                    part?.displayName ||
+                    (uid === currentUid ? currentDisplayName : `Student ${uid.slice(0, 5)}`),
                   correct: 0,
                   total: 0,
+                  totalTimeMs: 0,
+                  timedCount: 0,
                 };
+                if (!prev.name && m?.name) prev.name = m.name;
                 prev.total += 1;
-                if (optId === p.correctOptionId) prev.correct += 1;
+                const picked = p.pollType === 'multiple' ? String(rawVal).split(',').filter(Boolean) : [String(rawVal)];
+                const isHit =
+                  cIds.length > 0 &&
+                  picked.length === cIds.length &&
+                  cIds.every((id) => picked.includes(id));
+                if (isHit) prev.correct += 1;
+                if (m && Number.isFinite(m.timeMs) && m.timeMs > 0) {
+                  prev.totalTimeMs += m.timeMs;
+                  prev.timedCount += 1;
+                }
                 scores.set(uid, prev);
               }
             }
             const leaders = Array.from(scores.values())
-              .sort((a, b) => b.correct - a.correct || b.total - a.total)
-              .slice(0, 5);
+              .map((entry) => ({
+                ...entry,
+                avgMs: entry.timedCount > 0 ? entry.totalTimeMs / entry.timedCount : Number.POSITIVE_INFINITY,
+              }))
+              .sort((a, b) => b.correct - a.correct || a.avgMs - b.avgMs || b.total - a.total)
+              .slice(0, 10);
             if (leaders.length === 0) return null;
             return (
-              <div className="rounded-2xl bg-amber-500/10 border border-amber-400/25 p-3 space-y-2 shrink-0">
-                <div className="flex items-center justify-between">
+              <div className="rounded-2xl bg-amber-500/10 border border-amber-400/25 p-2.5 space-y-1.5 shrink-0">
+                <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-bold text-amber-200 flex items-center gap-1.5">
                     <Star className="w-3.5 h-3.5 fill-amber-300 text-amber-300" />
-                    Poll Leaderboard
+                    Top 10 Leaderboard
                   </span>
-                  <span className="text-[10px] text-amber-200/75 tabular-nums">
-                    {gradedPolls.length} graded poll{gradedPolls.length > 1 ? 's' : ''}
+                  <span className="text-[9.5px] text-amber-200/75 tabular-nums">
+                    {gradedPolls.length} poll{gradedPolls.length > 1 ? 's' : ''}
                   </span>
                 </div>
-                <div className="space-y-1">
-                  {leaders.map((entry, idx) => (
-                    <div
-                      key={entry.uid}
-                      className={`flex items-center justify-between text-[11px] px-2 py-1 rounded-lg ${
-                        entry.uid === currentUid
-                          ? 'bg-blue-600/25 text-white font-bold'
-                          : 'bg-black/25 text-slate-200'
-                      }`}
-                    >
-                      <span className="truncate flex items-center gap-1.5">
-                        <span className="w-4 text-amber-300 font-black tabular-nums">#{idx + 1}</span>
-                        <span className="truncate">{entry.name}</span>
-                      </span>
-                      <span className="tabular-nums font-bold text-emerald-300 shrink-0">
-                        {entry.correct}/{entry.total}
-                      </span>
-                    </div>
-                  ))}
+                <div className="space-y-1 max-h-48 overflow-y-auto pr-0.5">
+                  {leaders.map((entry, idx) => {
+                    const rankBadge =
+                      idx === 0
+                        ? 'text-amber-300'
+                        : idx === 1
+                        ? 'text-slate-200'
+                        : idx === 2
+                        ? 'text-orange-300'
+                        : 'text-slate-400';
+                    const avgLabel = Number.isFinite(entry.avgMs)
+                      ? `${(entry.avgMs / 1000).toFixed(1)}s`
+                      : null;
+                    return (
+                      <div
+                        key={entry.uid}
+                        className={`flex items-center justify-between gap-2 text-[10.5px] px-2 py-1 rounded-lg ${
+                          entry.uid === currentUid
+                            ? 'bg-blue-600/30 border border-blue-400/35 text-white font-bold'
+                            : 'bg-black/25 text-slate-200'
+                        }`}
+                      >
+                        <span className="truncate flex items-center gap-1.5 min-w-0">
+                          <span className={`w-5 font-black tabular-nums shrink-0 ${rankBadge}`}>#{idx + 1}</span>
+                          <span className="truncate">
+                            {entry.name}
+                            {entry.uid === currentUid ? ' (You)' : ''}
+                          </span>
+                        </span>
+                        <span className="flex items-center gap-1.5 shrink-0 tabular-nums">
+                          {avgLabel ? (
+                            <span className="text-[9.5px] text-sky-300 font-semibold">{avgLabel}</span>
+                          ) : null}
+                          <span className="font-bold text-emerald-300">
+                            {entry.correct}/{entry.total}
+                          </span>
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             );
@@ -5325,6 +5870,78 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                       );
                     })}
                   </div>
+
+                  {/* Per-poll Top 10 Fastest Correct Leaderboard after poll ends */}
+                  {isRevealed ? (() => {
+                    const meta = poll.responseMeta || {};
+                    const winners = Object.entries(responses)
+                      .filter(([, rawVal]) => {
+                        if (!rawVal) return false;
+                        const picked = poll.pollType === 'multiple' ? String(rawVal).split(',').filter(Boolean) : [String(rawVal)];
+                        return picked.length === correctIds.length && correctIds.every((id) => picked.includes(id));
+                      })
+                      .map(([uid]) => {
+                        const m = meta[uid];
+                        const part = participants.find((pt) => pt.userId === uid);
+                        return {
+                          uid,
+                          name:
+                            m?.name ||
+                            part?.displayName ||
+                            (uid === currentUid ? currentDisplayName : `Student ${uid.slice(0, 5)}`),
+                          timeMs: m && Number.isFinite(m.timeMs) && m.timeMs > 0 ? m.timeMs : Number.POSITIVE_INFINITY,
+                        };
+                      })
+                      .sort((a, b) => a.timeMs - b.timeMs)
+                      .slice(0, 10);
+                    if (winners.length === 0) return null;
+                    return (
+                      <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/25 p-2 space-y-1">
+                        <div className="flex items-center justify-between text-[10px] font-bold text-emerald-200">
+                          <span className="flex items-center gap-1">
+                            <Star className="w-3 h-3 fill-amber-300 text-amber-300" />
+                            Top 10 Fastest
+                          </span>
+                          <span className="text-emerald-200/75 tabular-nums">{winners.length} right</span>
+                        </div>
+                        <div className="space-y-0.5 max-h-36 overflow-y-auto pr-0.5">
+                          {winners.map((w, idx) => (
+                            <div
+                              key={w.uid}
+                              className={`flex items-center justify-between gap-2 px-1.5 py-0.5 rounded text-[10px] ${
+                                w.uid === currentUid
+                                  ? 'bg-blue-600/30 text-white font-bold'
+                                  : 'bg-black/25 text-slate-200'
+                              }`}
+                            >
+                              <span className="flex items-center gap-1.5 min-w-0 truncate">
+                                <span
+                                  className={`w-4 font-black tabular-nums shrink-0 ${
+                                    idx === 0
+                                      ? 'text-amber-300'
+                                      : idx === 1
+                                      ? 'text-slate-200'
+                                      : idx === 2
+                                      ? 'text-orange-300'
+                                      : 'text-slate-400'
+                                  }`}
+                                >
+                                  #{idx + 1}
+                                </span>
+                                <span className="truncate">
+                                  {w.name}
+                                  {w.uid === currentUid ? ' (You)' : ''}
+                                </span>
+                              </span>
+                              <span className="tabular-nums font-bold text-sky-300 shrink-0">
+                                {Number.isFinite(w.timeMs) ? `${(w.timeMs / 1000).toFixed(1)}s` : '—'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })() : null}
 
                   {/* Student waiting indicator when active */}
                   {!isTeacher && poll.status === 'active' && myVotes.length > 0 ? (
@@ -5696,16 +6313,16 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       {/* FLOATING AUTO-HIDING TOP BAR (Overlays stage — never shrinks Whiteboard!) */}
       <header
         data-no-autohide
-        className={`fixed top-0 inset-x-0 pt-safe px-2.5 sm:px-3 py-1.5 bg-gradient-to-b from-[#060b14]/96 via-[#060b14]/88 to-transparent flex items-center justify-between gap-2 z-30 transition-all duration-200 ${
+        className={`fixed top-0 inset-x-0 pt-safe px-2.5 sm:px-4 py-2 bg-gradient-to-b from-slate-950/75 via-slate-950/35 to-transparent flex items-center justify-between gap-2 z-30 transition-all duration-200 ${
           chromeVisible ? 'translate-y-0 opacity-100' : '-translate-y-full opacity-0 pointer-events-none'
         }`}
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 px-2 py-1 rounded-2xl bg-slate-950/50 backdrop-blur-xl border border-white/15 shadow-lg">
           <button
             type="button"
             onClick={handleLeaveClass}
             aria-label="Leave classroom"
-            className="w-8 h-8 rounded-full bg-white/[0.1] hover:bg-white/[0.18] text-white flex items-center justify-center shrink-0 transition-colors"
+            className="w-8 h-8 rounded-xl hover:bg-white/15 text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
           >
             <ChevronLeft className="w-4 h-4" />
           </button>
@@ -5742,14 +6359,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           </div>
         </div>
 
-        {/* Center Teacher-Only Sleek 3-Mode Switcher (Cam / Board / Screen) */}
+        {/* Center Teacher-Only Sleek 2-Mode Switcher (Cam / Board) */}
         {isTeacher ? (
           <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-white/[0.1] border border-white/15 shrink-0">
             {(
               [
                 { id: 'camera', label: 'Cam', icon: <Video className="w-3.5 h-3.5" /> },
                 { id: 'whiteboard', label: 'Board', icon: <PenTool className="w-3.5 h-3.5" /> },
-                { id: 'screen', label: 'Screen', icon: <Monitor className="w-3.5 h-3.5" /> },
               ] as Array<{ id: TeachingMode; label: string; icon: React.ReactNode }>
             ).map((m) => {
               const active = teachingMode === m.id;
@@ -5758,7 +6374,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   key={m.id}
                   type="button"
                   onClick={() => handleSwitchTeachingMode(m.id)}
-                  className={`h-7 px-2.5 rounded-full text-[11px] font-semibold flex items-center gap-1 transition-colors ${
+                  className={`h-7 px-3 rounded-full text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer ${
                     active ? 'bg-blue-600 text-white shadow' : 'text-slate-300 hover:bg-white/10'
                   }`}
                 >
@@ -5835,33 +6451,27 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         <main className="flex-1 min-w-0 min-h-0 w-full h-full flex flex-col relative">
           <div ref={mainStageRef} className="relative flex-1 min-h-0 w-full overflow-hidden bg-[#0a101d]">
             {!isTeacher ? (
-              <RemoteAudioTrack
-                stream={!dvrBehindLive ? remoteTeacherPeer?.stream || null : null}
-                muted={teacherAudioMuted}
-                volume={teacherAudioVolume}
-                audioOutputDevice={media.audioOutputDevice}
-                audioRef={remoteTeacherAudioRef}
-                onAutoplayChange={setAudioAutoplayBlocked}
-              />
+              <>
+                <RemoteAudioTrack
+                  stream={!dvrBehindLive ? remoteTeacherPeer?.stream || null : null}
+                  muted={teacherAudioMuted}
+                  volume={teacherAudioVolume}
+                  audioOutputDevice={media.audioOutputDevice}
+                  audioRef={remoteTeacherAudioRef}
+                  onAutoplayChange={setAudioAutoplayBlocked}
+                />
+                <audio ref={relayAudioElRef} playsInline muted={teacherAudioMuted} className="hidden" aria-hidden="true" />
+              </>
             ) : null}
             {!isTeacher && audioAutoplayBlocked && !dvrBehindLive ? (
               <button
                 type="button"
                 data-no-autohide
-                onClick={() => {
-                  const el = remoteTeacherAudioRef.current;
-                  if (el) {
-                    el.play()
-                      .then(() => setAudioAutoplayBlocked(false))
-                      .catch(() => {});
-                  } else {
-                    setAudioAutoplayBlocked(false);
-                  }
-                }}
-                className="absolute top-14 left-1/2 -translate-x-1/2 z-[45] px-4 py-2 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow-2xl border border-white/25 flex items-center gap-2 cursor-pointer animate-pulse"
+                onClick={unlockAllStudentAudio}
+                className="absolute top-14 left-1/2 -translate-x-1/2 z-[45] px-4 py-2 rounded-full bg-blue-600/90 backdrop-blur-xl hover:bg-blue-500 text-white text-xs font-bold shadow-[0_10px_30px_rgba(37,99,235,0.5)] border border-white/25 flex items-center gap-2 cursor-pointer animate-pulse"
               >
                 <Volume2 className="w-4 h-4" />
-                Tap to turn on sound
+                Tap to enable teacher sound
               </button>
             ) : null}
             {renderMainStage()}
@@ -6281,17 +6891,75 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                         : 'Tap an option to submit your answer.'}
                     </p>
                   ) : (
-                    <div className="mt-2.5 flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-slate-300">
-                        {totalVotes} vote{totalVotes === 1 ? '' : 's'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setDismissedPollKeys((prev) => ({ ...prev, [dismissKey]: true }))}
-                        className="px-3 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-bold text-white"
-                      >
-                        Got it
-                      </button>
+                    <div className="mt-2.5 space-y-2">
+                      {isRevealed ? (() => {
+                        const cIds =
+                          popupPoll.correctOptionIds && popupPoll.correctOptionIds.length > 0
+                            ? popupPoll.correctOptionIds
+                            : popupPoll.correctOptionId
+                            ? [popupPoll.correctOptionId]
+                            : [];
+                        const meta = popupPoll.responseMeta || {};
+                        const winners = Object.entries(responses)
+                          .filter(([, rawVal]) => {
+                            if (!rawVal) return false;
+                            const picked = popupPoll.pollType === 'multiple' ? String(rawVal).split(',').filter(Boolean) : [String(rawVal)];
+                            return picked.length === cIds.length && cIds.every((id) => picked.includes(id));
+                          })
+                          .map(([uid]) => {
+                            const m = meta[uid];
+                            const part = participants.find((pt) => pt.userId === uid);
+                            return {
+                              uid,
+                              name:
+                                m?.name ||
+                                part?.displayName ||
+                                (uid === currentUid ? currentDisplayName : `Student ${uid.slice(0, 5)}`),
+                              timeMs: m && Number.isFinite(m.timeMs) && m.timeMs > 0 ? m.timeMs : Number.POSITIVE_INFINITY,
+                            };
+                          })
+                          .sort((a, b) => a.timeMs - b.timeMs)
+                          .slice(0, 10);
+                        if (winners.length === 0) return null;
+                        return (
+                          <div className="rounded-xl bg-black/35 border border-emerald-400/25 p-2 space-y-1">
+                            <p className="text-[10px] font-bold text-amber-200 flex items-center gap-1">
+                              <Star className="w-3 h-3 fill-amber-300 text-amber-300" />
+                              Top 10 Fastest
+                            </p>
+                            <div className="space-y-0.5 max-h-28 overflow-y-auto pr-0.5">
+                              {winners.map((w, idx) => (
+                                <div
+                                  key={w.uid}
+                                  className={`flex items-center justify-between gap-2 px-1.5 py-0.5 rounded text-[10px] ${
+                                    w.uid === currentUid ? 'bg-blue-600/35 text-white font-bold' : 'text-slate-200'
+                                  }`}
+                                >
+                                  <span className="truncate flex items-center gap-1 min-w-0">
+                                    <span className="font-black text-amber-300 tabular-nums w-4 shrink-0">#{idx + 1}</span>
+                                    <span className="truncate">{w.name}{w.uid === currentUid ? ' (You)' : ''}</span>
+                                  </span>
+                                  <span className="tabular-nums font-bold text-sky-300 shrink-0">
+                                    {Number.isFinite(w.timeMs) ? `${(w.timeMs / 1000).toFixed(1)}s` : '—'}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })() : null}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-300 tabular-nums">
+                          {totalVotes} vote{totalVotes === 1 ? '' : 's'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setDismissedPollKeys((prev) => ({ ...prev, [dismissKey]: true }))}
+                          className="px-3 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-bold text-white cursor-pointer"
+                        >
+                          Got it
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -6336,16 +7004,16 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           ) : null}
         </main>
 
-        {/* TRUE DOCKED RIGHT-SIDE SIDEBAR — Flex sibling so whiteboard is NEVER covered */}
+        {/* TRUE DOCKED RIGHT-SIDE SIDEBAR — Ed-tech ~70/30 landscape ratio so board & side panel stay readable together */}
         {activeDrawer && isSideDrawerLayout && !(activeDrawer === 'chat' && chatMinimized) ? (
           <aside
             data-no-autohide
             style={{
               width: chatExpanded
-                ? `min(74vw, ${Math.max(640, sidebarWidth + 160)}px)`
-                : `min(66vw, ${sidebarWidth}px)`,
+                ? `min(40vw, ${Math.max(320, sidebarWidth + 60)}px)`
+                : `min(30vw, ${Math.min(sidebarWidth, 300)}px)`,
             }}
-            className="relative h-full shrink-0 min-w-[320px] max-w-[74vw] bg-[#0a1120] border-l border-white/12 shadow-2xl z-30 flex flex-col overflow-hidden"
+            className="relative h-full shrink-0 min-w-[216px] max-w-[300px] lg:min-w-[270px] lg:max-w-[380px] bg-[#0a1120]/96 backdrop-blur-xl border-l border-white/12 shadow-2xl z-30 flex flex-col overflow-hidden"
           >
             {/* Left-edge drag resize handle */}
             <div
@@ -6631,21 +7299,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    handleSwitchTeachingMode('screen');
-                    setDockGroupOpen(null);
-                  }}
-                  className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-[11px] font-semibold ${
-                    teachingMode === 'screen'
-                      ? 'bg-blue-600/35 border-blue-400 text-white'
-                      : 'bg-white/[0.06] border-white/10 text-slate-100 hover:bg-white/[0.12]'
-                  }`}
-                >
-                  <Monitor className="w-4 h-4" />
-                  <span>Screen</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
                     setDockGroupOpen(null);
                     liveFileInputRef.current?.click();
                   }}
@@ -6753,17 +7406,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         onPointerMove={handleBarPointerMove}
         onPointerUp={handleBarPointerUp}
         onPointerCancel={handleBarPointerUp}
-        className={`fixed bottom-0 inset-x-0 pb-safe px-2.5 sm:px-4 z-30 transition-all duration-200 ${
-          !isTeacher
-            ? 'pt-5 pb-2.5 bg-gradient-to-t from-black/90 via-black/65 to-transparent flex items-center justify-between gap-2'
-            : 'py-2 flex items-center justify-center pointer-events-none'
-        } ${chromeVisible ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0'}`}
+        className={`fixed bottom-0 inset-x-0 pb-safe px-2.5 sm:px-4 pb-2.5 sm:pb-3 pt-4 z-30 transition-all duration-200 flex items-center justify-center pointer-events-none ${
+          chromeVisible ? 'translate-y-0 opacity-100' : 'translate-y-full opacity-0'
+        }`}
         style={{ touchAction: 'none' }}
       >
         {!isTeacher ? (
-          <>
-            {/* STUDENT: Clean YouTube-Style Live Bar (Left: LIVE/DVR, Sound Mute, Raise Hand) */}
-            <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2">
+          <div className="pointer-events-auto w-full max-w-4xl rounded-2xl bg-slate-950/60 backdrop-blur-xl border border-white/15 shadow-[0_14px_44px_rgba(0,0,0,0.5)] px-2 sm:px-3 py-1.5 flex items-center justify-between gap-1.5 sm:gap-2">
+            {/* STUDENT: Unified Frosted-Glass Live Bar (Left: LIVE/DVR, Sound Mute, Mic/Cam, Raise Hand) */}
+            <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
               <button
                 type="button"
                 onClick={() => {
@@ -6774,9 +7425,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 }}
                 aria-label={dvrBehindLive ? 'Go back to live' : 'Live indicator and DVR rewind'}
                 title={dvrBehindLive ? 'Return to Live' : 'Live — tap to rewind DVR'}
-                className={`h-9 px-3 rounded-full flex items-center gap-1.5 text-xs font-extrabold tracking-wide transition-all active:scale-95 cursor-pointer ${
+                className={`h-9 sm:h-10 px-3 rounded-xl flex items-center gap-1.5 text-xs font-extrabold tracking-wide whitespace-nowrap shrink-0 transition-transform duration-150 active:scale-95 cursor-pointer ${
                   dvrBehindLive
-                    ? 'bg-amber-500 text-slate-950'
+                    ? 'bg-amber-400 text-slate-950 shadow-lg shadow-amber-900/35'
                     : 'bg-rose-600/95 hover:bg-rose-500 text-white shadow-lg shadow-rose-900/40'
                 }`}
               >
@@ -6791,8 +7442,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setTeacherAudioMuted((m) => !m);
-                  setAudioAutoplayBlocked(false);
+                  setTeacherAudioMuted((m) => {
+                    const next = !m;
+                    if (!next) {
+                      unlockAllStudentAudio();
+                    }
+                    return next;
+                  });
                 }}
                 aria-label={teacherAudioMuted ? 'Unmute instructor audio' : 'Mute instructor audio'}
                 title={teacherAudioMuted ? 'Unmute sound' : 'Mute sound'}
@@ -6939,14 +7595,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 onClick={handleToggleFullscreen}
                 aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
                 title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-all active:scale-95 cursor-pointer"
+                className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-transform duration-150 active:scale-95 cursor-pointer"
               >
                 {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
               </button>
             </div>
-          </>
+          </div>
         ) : (
-        <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 rounded-full bg-[#0b1325]/96 border border-white/15 shadow-2xl">
+        <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 rounded-2xl bg-slate-950/65 backdrop-blur-xl border border-white/15 shadow-[0_14px_44px_rgba(0,0,0,0.5)]">
           {/* Mic (Teacher) */}
           {canControlOwnMic ? (
             <button

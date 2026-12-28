@@ -100,6 +100,7 @@ export interface UseLiveMediaReturn {
   ) => Promise<{ ok: boolean; status?: number; error?: string }>;
   clearMediaError: () => void;
   retryMedia: () => Promise<void>;
+  unlockAudio: () => Promise<void>;
   cleanupAll: () => void;
 }
 
@@ -168,7 +169,15 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   const [audioOutputDevice, setAudioOutputDevice] = useState<string>('default');
   const [selectedAudioInputId, setSelectedAudioInputId] = useState<string>('');
   const [selectedVideoInputId, setSelectedVideoInputId] = useState<string>('');
-  const [videoQuality, setVideoQuality] = useState<VideoQualityPreset>('auto');
+  const [videoQuality, setVideoQuality] = useState<VideoQualityPreset>(() => {
+    try {
+      const saved = localStorage.getItem('edunova_player_quality_v1');
+      if (saved === '720p' || saved === '480p' || saved === '360p' || saved === 'auto' || saved === 'audio-board') {
+        return saved as VideoQualityPreset;
+      }
+    } catch {}
+    return 'auto';
+  });
   const [connectionState, setConnectionState] = useState<LiveConnectionState>('GOOD');
   const [connectionStats, setConnectionStats] = useState<LiveConnectionStats>(DEFAULT_STATS);
   const [transportMode, setTransportMode] = useState<'livekit' | 'webrtc_p2p'>('webrtc_p2p');
@@ -1177,9 +1186,19 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       // Check server for real LiveKit SFU token (built-in TURN/TLS — no manual TURN needed!)
       let connectedViaLiveKit = false;
       try {
+        let sessionTok = '';
+        try {
+          sessionTok = localStorage.getItem('edunova_session_token') || '';
+        } catch {
+          sessionTok = '';
+        }
         const tokenRes = await fetch('/api/live/token', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(sessionTok ? { Authorization: `Bearer ${sessionTok}` } : {}),
+          },
           body: JSON.stringify({ roomId, userId, userName, role }),
         });
         const tokenData = await tokenRes.json().catch(() => null);
@@ -1635,6 +1654,11 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     async (preset: VideoQualityPreset) => {
       qualityRef.current = preset;
       setVideoQuality(preset);
+      try {
+        if (preset !== 'audio-board') {
+          localStorage.setItem('edunova_player_quality_v1', preset);
+        }
+      } catch {}
       adaptiveAppliedRef.current = preset === '360p' ? 'low' : 'high';
       await applyQualityConstraints(preset);
     },
@@ -1896,6 +1920,17 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     await initializeLocalMedia(true, initialVideoEnabled || camEnabledRef.current);
   }, [initialVideoEnabled, initializeLocalMedia]);
 
+  const unlockAudio = useCallback(async () => {
+    const lk = livekitRoomRef.current;
+    if (lk && typeof lk.startAudio === 'function') {
+      try {
+        await lk.startAudio();
+      } catch {
+        // ignore if already running or blocked
+      }
+    }
+  }, []);
+
   const canSwitchCamera = devices.videoInputs.length >= 2 || isLikelyMobileDevice();
 
   return {
@@ -1939,6 +1974,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     sendSignal,
     clearMediaError,
     retryMedia,
+    unlockAudio,
     cleanupAll,
   };
 }

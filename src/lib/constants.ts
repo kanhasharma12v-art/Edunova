@@ -97,16 +97,52 @@ export const LIVE_CLASS_STATUS_RANK: Record<string, number> = {
 export function mergeLiveClassLists<
   T extends {
     id: string;
+    title?: string;
+    classLevel?: string;
+    subjectName?: string;
+    subjectId?: string;
+    teacherName?: string;
+    teacherId?: string;
+    chapterTitle?: string;
     status?: string;
     updatedAt?: string;
     actualEndedAt?: string;
     actualStartedAt?: string;
+    scheduledDate?: string;
     scheduledStartAt?: string;
     createdAt?: string;
     recordingUrl?: string;
   }
 >(firestoreList: T[], serverList: T[]): T[] {
   const rank = (s?: string) => LIVE_CLASS_STATUS_RANK[String(s || 'SCHEDULED')] || 1;
+  const isStubTitle = (t?: string) => {
+    const v = String(t || '').trim().toLowerCase();
+    return !v || v === 'live class' || v === 'live lecture' || v === 'untitled' || v === 'untitled class';
+  };
+  const isSpecificClass = (c?: string) => {
+    const v = String(c || '').trim().toLowerCase();
+    return Boolean(v && v !== 'all' && v !== 'all classes' && v !== 'all class');
+  };
+  const preserveRealFields = (primary: T, secondary: T): T => {
+    const out: T = { ...secondary, ...primary };
+    if (isStubTitle(primary.title) && !isStubTitle(secondary.title)) {
+      out.title = secondary.title;
+    }
+    if (!isSpecificClass(primary.classLevel) && isSpecificClass(secondary.classLevel)) {
+      out.classLevel = secondary.classLevel;
+    }
+    if ((!primary.subjectName || primary.subjectName === 'General') && secondary.subjectName && secondary.subjectName !== 'General') {
+      out.subjectName = secondary.subjectName;
+    }
+    if ((!primary.teacherName || primary.teacherName === 'Instructor') && secondary.teacherName && secondary.teacherName !== 'Instructor') {
+      out.teacherName = secondary.teacherName;
+    }
+    if (!primary.actualStartedAt && secondary.actualStartedAt) out.actualStartedAt = secondary.actualStartedAt;
+    if (!primary.actualEndedAt && secondary.actualEndedAt) out.actualEndedAt = secondary.actualEndedAt;
+    if (!primary.recordingUrl && secondary.recordingUrl) out.recordingUrl = secondary.recordingUrl;
+    if (!primary.chapterTitle && secondary.chapterTitle) out.chapterTitle = secondary.chapterTitle;
+    return out;
+  };
   const pickWinner = (a: T, b: T): T => {
     const rA = rank(a.status);
     const rB = rank(b.status);
@@ -115,29 +151,27 @@ export function mergeLiveClassLists<
 
     // Terminal ALWAYS beats non-terminal (never let a stale LIVE overwrite ENDED/AVAILABLE/CANCELLED)
     if (aTerminal && !bTerminal) {
-      return { ...b, ...a, status: a.recordingUrl || b.recordingUrl ? (a.status === 'ENDED' ? 'AVAILABLE' : a.status) : a.status };
+      const m = preserveRealFields(a, b);
+      return { ...m, status: m.recordingUrl ? (m.status === 'ENDED' ? 'AVAILABLE' : m.status) : m.status };
     }
     if (bTerminal && !aTerminal) {
-      return { ...a, ...b, status: a.recordingUrl || b.recordingUrl ? (b.status === 'ENDED' ? 'AVAILABLE' : b.status) : b.status };
+      const m = preserveRealFields(b, a);
+      return { ...m, status: m.recordingUrl ? (m.status === 'ENDED' ? 'AVAILABLE' : m.status) : m.status };
     }
 
     // Both terminal: highest terminal rank wins (CANCELLED > AVAILABLE > ENDED > PROCESSING)
     if (aTerminal && bTerminal && rA !== rB) {
-      return rA > rB ? { ...b, ...a } : { ...a, ...b };
+      return rA > rB ? preserveRealFields(a, b) : preserveRealFields(b, a);
     }
 
     // Both non-terminal: LIVE beats SCHEDULED, otherwise newer timestamp wins
     if (!aTerminal && !bTerminal && rA !== rB) {
-      return rA > rB ? { ...b, ...a } : { ...a, ...b };
+      return rA > rB ? preserveRealFields(a, b) : preserveRealFields(b, a);
     }
 
     const tA = new Date(a.updatedAt || a.actualEndedAt || a.actualStartedAt || a.createdAt || 0).getTime();
     const tB = new Date(b.updatedAt || b.actualEndedAt || b.actualStartedAt || b.createdAt || 0).getTime();
-    const merged = tB >= tA ? { ...a, ...b } : { ...b, ...a };
-    if (!merged.recordingUrl && (a.recordingUrl || b.recordingUrl)) {
-      merged.recordingUrl = a.recordingUrl || b.recordingUrl;
-    }
-    return merged;
+    return tB >= tA ? preserveRealFields(b, a) : preserveRealFields(a, b);
   };
 
   const map = new Map<string, T>();
@@ -153,10 +187,9 @@ export function mergeLiveClassLists<
   merged.sort((a, b) => {
     if (a.status === 'LIVE' && b.status !== 'LIVE') return -1;
     if (b.status === 'LIVE' && a.status !== 'LIVE') return 1;
-    return (
-      new Date(b.scheduledStartAt || b.createdAt || 0).getTime() -
-      new Date(a.scheduledStartAt || a.createdAt || 0).getTime()
-    );
+    const aTime = new Date(a.actualStartedAt || a.scheduledStartAt || a.createdAt || 0).getTime();
+    const bTime = new Date(b.actualStartedAt || b.scheduledStartAt || b.createdAt || 0).getTime();
+    return bTime - aTime;
   });
   return merged;
 }

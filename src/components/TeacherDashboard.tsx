@@ -148,12 +148,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     scopedDoubts.length > 0 ? Math.round((solvedDoubts.length / scopedDoubts.length) * 100) : 100;
 
   return (
-    <div className="space-y-5 pb-28">
+    <div className="space-y-5 pb-28 animate-slide-up">
       {/* Top-of-Home Quick Class Switcher Bar (when assigned multiple classes) */}
       {teacherAssignments.length > 1 && (
-        <div className="bg-white dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 px-3 py-2.5 flex items-center justify-between gap-2 overflow-x-auto scrollbar-none">
+        <div className="glass-panel rounded-2xl px-3 py-2 flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
           <div className="flex items-center gap-1.5 min-w-0">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 px-1.5 whitespace-nowrap shrink-0">
+            <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 px-1.5 whitespace-nowrap shrink-0">
               Switch Class
             </span>
             {teacherAssignments.map((a) => {
@@ -164,10 +164,10 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   type="button"
                   disabled={switching}
                   onClick={() => handleAssignmentSwitch(a.id)}
-                  className={`h-8 px-3 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  className={`h-8 px-3 rounded-xl text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 press-spring ${
                     isCurrent
-                      ? 'bg-emerald-700 text-white'
-                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      ? 'btn-edunova'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-800/70'
                   }`}
                 >
                   {a.classLevel}
@@ -181,7 +181,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           <button
             type="button"
             onClick={openClassPicker}
-            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-800/70 transition-colors cursor-pointer whitespace-nowrap shrink-0 press-spring"
             title="Open full Class Picker"
           >
             <LayoutGrid className="w-3.5 h-3.5" />
@@ -190,18 +190,18 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         </div>
       )}
 
-      {/* Editorial Header + Actions */}
-      <section className="bg-white dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+      {/* Luminous Frosted Faculty Header + Connected Actions */}
+      <section className="glass-panel rounded-3xl overflow-hidden">
         <div className="p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <p className="text-xs font-semibold uppercase tracking-widest text-emerald-700 dark:text-emerald-400">
+          <div className="space-y-1 min-w-0">
+            <p className="text-xs font-semibold text-blue-600 dark:text-sky-400">
               {classLevel} · {stream} · {batchId}
             </p>
-            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
               {subjectName} Workspace
             </h1>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              {activeAssignment.teacherName || userProfile?.displayName} · Restricted to {subjectName} ({activeAssignment.roleType})
+            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+              {activeAssignment.teacherName || userProfile?.displayName} · {activeAssignment.roleType}
             </p>
           </div>
 
@@ -210,7 +210,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigateTab('live')}
-                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 text-white text-xs font-semibold transition cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-xl btn-edunova text-xs font-semibold cursor-pointer whitespace-nowrap press-spring"
               >
                 <Radio className="w-3.5 h-3.5" />
                 <span>Start Live</span>
@@ -220,7 +220,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigateTab('live')}
-                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold transition cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-xl glass-subtle text-slate-700 dark:text-slate-200 hover:border-blue-300 dark:hover:border-sky-500/40 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap press-spring"
               >
                 <Calendar className="w-3.5 h-3.5" />
                 <span>Schedule</span>
@@ -229,8 +229,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             <button
               type="button"
               onClick={() => (onOpenNotifications ? onOpenNotifications() : setSection('notifications'))}
-              className="relative w-9 h-9 flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer"
+              className="relative w-9 h-9 flex items-center justify-center rounded-xl glass-subtle text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-sky-300 transition-colors cursor-pointer press-spring"
               title="Alerts"
+              aria-label="Open faculty alerts"
             >
               <Bell className="w-4 h-4" />
               {unreadNotifs > 0 && (
@@ -241,36 +242,36 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         </div>
 
         {/* Hairline-divided KPI Strip */}
-        <div className="border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 sm:grid-cols-6 divide-x divide-y sm:divide-y-0 divide-slate-100 dark:divide-slate-800 tabular-nums">
+        <div className="border-t border-slate-200/60 dark:border-indigo-300/12 grid grid-cols-3 sm:grid-cols-6 divide-x divide-y sm:divide-y-0 divide-slate-200/60 dark:divide-indigo-300/12 tabular-nums">
           <div className="p-3.5 sm:p-4">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">Pending</div>
-            <div className="text-xl font-bold text-amber-700 dark:text-amber-400 mt-0.5">{pendingDoubts.length}</div>
+            <div className="text-xl font-extrabold text-amber-700 dark:text-amber-400 mt-0.5">{pendingDoubts.length}</div>
           </div>
           <div className="p-3.5 sm:p-4">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">Today</div>
-            <div className="text-xl font-bold text-slate-900 dark:text-white mt-0.5">{todaysClasses.length}</div>
+            <div className="text-xl font-extrabold text-slate-900 dark:text-white mt-0.5">{todaysClasses.length}</div>
           </div>
           <div className="p-3.5 sm:p-4">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">Upcoming</div>
-            <div className="text-xl font-bold text-slate-900 dark:text-white mt-0.5">{upcomingClasses.length}</div>
+            <div className="text-xl font-extrabold text-slate-900 dark:text-white mt-0.5">{upcomingClasses.length}</div>
           </div>
           <div className="p-3.5 sm:p-4">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">Live Now</div>
-            <div className="text-xl font-bold text-rose-600 dark:text-rose-400 mt-0.5">{activeLiveClasses.length}</div>
+            <div className="text-xl font-extrabold text-rose-600 dark:text-rose-400 mt-0.5">{activeLiveClasses.length}</div>
           </div>
           <div className="p-3.5 sm:p-4">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">Solved</div>
-            <div className="text-xl font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">{solvedDoubts.length}</div>
+            <div className="text-xl font-extrabold text-emerald-700 dark:text-emerald-400 mt-0.5">{solvedDoubts.length}</div>
           </div>
           <div className="p-3.5 sm:p-4">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">Recordings</div>
-            <div className="text-xl font-bold text-slate-900 dark:text-white mt-0.5">{scopedRecordings.length}</div>
+            <div className="text-xl font-extrabold text-slate-900 dark:text-white mt-0.5">{scopedRecordings.length}</div>
           </div>
         </div>
       </section>
 
       {/* Clean Underline Navigation Tabs */}
-      <nav className="flex items-center gap-4 overflow-x-auto scrollbar-none border-b border-slate-200 dark:border-slate-800 px-1">
+      <nav className="flex items-center gap-4 overflow-x-auto no-scrollbar border-b border-slate-200/70 dark:border-indigo-300/15 px-1">
         {navItems
           .filter((item) => item.show)
           .map((item) => {
@@ -280,9 +281,9 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => setSection(item.id)}
-                className={`pb-2.5 pt-1 text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 border-b-2 transition cursor-pointer ${
+                className={`pb-2.5 pt-1 text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 border-b-2 transition-colors cursor-pointer ${
                   active
-                    ? 'border-emerald-600 dark:border-emerald-400 text-slate-900 dark:text-white'
+                    ? 'border-blue-600 dark:border-sky-400 text-blue-700 dark:text-sky-300'
                     : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
@@ -350,7 +351,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               description={`Questions from ${classLevel} (${batchId}) students in ${subjectName} will appear automatically.`}
             />
           ) : (
-            <div className="bg-white dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+            <div className="glass-panel rounded-2xl overflow-hidden divide-y divide-slate-200/60 dark:divide-indigo-300/12">
               {filteredDoubts.map((doubt) => {
                 const isPending = doubt.status === 'pending';
                 const isSolved = doubt.status === 'solved';
@@ -446,7 +447,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               description={`Schedule a class for ${classLevel} (${stream}) · ${batchId}.`}
             />
           ) : (
-            <div className="bg-white dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+            <div className="glass-panel rounded-2xl overflow-hidden divide-y divide-slate-200/60 dark:divide-indigo-300/12">
               {scopedClasses.map((cls) => (
                 <div key={cls.id} className="p-4 flex items-center justify-between gap-3">
                   <div>
@@ -484,7 +485,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               description="Finished live class recordings and AI notes appear here automatically."
             />
           ) : (
-            <div className="bg-white dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+            <div className="glass-panel rounded-2xl overflow-hidden divide-y divide-slate-200/60 dark:divide-indigo-300/12">
               {scopedRecordings.map((rec) => (
                 <div key={rec.id} className="p-4 flex items-center justify-between gap-3">
                   <div>
@@ -510,7 +511,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       {/* Section: Attendance */}
       {section === 'attendance' && perms.canViewAttendance && (
-        <div className="bg-white dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-2">
+        <div className="glass-panel rounded-2xl p-5 space-y-2">
           <h2 className="text-sm font-bold text-slate-900 dark:text-white">{subjectName} Attendance</h2>
           <p className="text-xs text-slate-600 dark:text-slate-300 tabular-nums">
             Cohort: <strong>{classLevel} ({stream}) · {batchId}</strong> · Sessions tracked:{' '}
@@ -542,7 +543,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               description="Upload notes, formulas, or diagrams for your students."
             />
           ) : (
-            <div className="bg-white dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+            <div className="glass-panel rounded-2xl overflow-hidden divide-y divide-slate-200/60 dark:divide-indigo-300/12">
               {scopedMaterials.map((m) => (
                 <div key={m.id} className="p-4 flex items-center justify-between gap-3">
                   <div>
@@ -560,7 +561,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       {/* Section: Progress */}
       {section === 'progress' && perms.canViewProgress && (
-        <div className="bg-white dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 grid grid-cols-3 divide-x divide-slate-100 dark:divide-slate-800 tabular-nums">
+        <div className="glass-panel rounded-2xl grid grid-cols-3 divide-x divide-slate-200/60 dark:divide-indigo-300/12 tabular-nums">
           <div className="p-5">
             <div className="text-xs text-slate-500 dark:text-slate-400">Total Doubts</div>
             <div className="text-2xl font-bold text-slate-900 dark:text-white mt-1">{scopedDoubts.length}</div>
@@ -598,7 +599,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               description="Targeted updates for your assigned class will appear here."
             />
           ) : (
-            <div className="bg-white dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+            <div className="glass-panel rounded-2xl overflow-hidden divide-y divide-slate-200/60 dark:divide-indigo-300/12">
               {notifications.slice(0, 20).map((n) => (
                 <div key={n.id} className="p-4 text-xs space-y-1">
                   <div className="flex items-center justify-between gap-2">
@@ -617,7 +618,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       {/* Section: Profile & Class Switch */}
       {section === 'profile' && (
-        <div className="bg-white dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 text-xs">
+        <div className="glass-panel rounded-2xl p-5 space-y-4 text-xs">
           <h2 className="text-sm font-bold text-slate-900 dark:text-white">Active Assignment</h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-slate-100 dark:divide-slate-800 border-y border-slate-100 dark:border-slate-800">
             <div className="py-3 sm:pr-4 space-y-1">

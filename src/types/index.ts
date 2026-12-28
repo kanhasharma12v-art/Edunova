@@ -277,7 +277,6 @@ export interface CommunityGroup {
   classLevel: string; // 'All Classes' | 'Class 9' | ...
   termsAndConditions: string;
   chatEnabled: boolean;
-  repliesEnabled: boolean;
   bannedKeywords: string[];
   createdBy: string;
   createdByName: string;
@@ -797,6 +796,7 @@ export interface LivePoll {
   createdAt: string;
   endedAt?: string;
   responses?: Record<string, string>; // studentId -> optionId (or comma-joined / numeric string)
+  responseMeta?: Record<string, { name: string; timeMs: number; answeredAt: string }>;
 }
 
 export interface LiveResource {

@@ -422,6 +422,16 @@ export class LiveDvrEngine {
     zoom?: number;
     pan?: { x: number; y: number };
     ts?: number;
+    teacherPresence?: {
+      activeTool?: string;
+      activeColor?: string;
+      activeWidth?: number;
+      activePanel?: string | null;
+      cursorX?: number;
+      cursorY?: number;
+      cursorDown?: boolean;
+      updatedAt?: number;
+    } | null;
   }): DvrWbSnapshotEntry | null {
     const classId = sanitizeDvrId(params.classId);
     if (!classId || !Array.isArray(params.pages)) return null;
@@ -444,6 +454,29 @@ export class LiveDvrEngine {
     const fullPath = path.resolve(this.getClassDir(classId), 'wb', fileName);
     if (!fullPath.startsWith(this.getClassDir(classId) + path.sep)) return null;
 
+    const rawTp = params.teacherPresence && typeof params.teacherPresence === 'object' ? params.teacherPresence : null;
+    const sanitizedPresence = rawTp
+      ? {
+          ...(typeof rawTp.activeTool === 'string' ? { activeTool: rawTp.activeTool.slice(0, 40) } : {}),
+          ...(typeof rawTp.activeColor === 'string' ? { activeColor: rawTp.activeColor.slice(0, 24) } : {}),
+          ...(typeof rawTp.activeWidth === 'number' && Number.isFinite(rawTp.activeWidth)
+            ? { activeWidth: Math.max(1, Math.min(80, rawTp.activeWidth)) }
+            : {}),
+          ...(rawTp.activePanel === null
+            ? { activePanel: null }
+            : typeof rawTp.activePanel === 'string'
+            ? { activePanel: rawTp.activePanel.slice(0, 48) }
+            : {}),
+          ...(typeof rawTp.cursorX === 'number' && Number.isFinite(rawTp.cursorX)
+            ? { cursorX: Math.max(0, Math.min(1, rawTp.cursorX)) }
+            : {}),
+          ...(typeof rawTp.cursorY === 'number' && Number.isFinite(rawTp.cursorY)
+            ? { cursorY: Math.max(0, Math.min(1, rawTp.cursorY)) }
+            : {}),
+          ...(typeof rawTp.cursorDown === 'boolean' ? { cursorDown: rawTp.cursorDown } : {}),
+        }
+      : undefined;
+
     const payload = JSON.stringify({
       ts: now,
       offsetMs: Math.max(0, now - m.startedAtTs),
@@ -451,6 +484,7 @@ export class LiveDvrEngine {
       zoom: typeof params.zoom === 'number' ? params.zoom : 1,
       pan: params.pan && typeof params.pan.x === 'number' && typeof params.pan.y === 'number' ? params.pan : { x: 0, y: 0 },
       pages: params.pages,
+      ...(sanitizedPresence ? { teacherPresence: sanitizedPresence } : {}),
     });
     const bytes = Buffer.byteLength(payload, 'utf8');
     if (bytes > 2 * 1024 * 1024) return null; // safety cap per snapshot
@@ -727,7 +761,7 @@ export function registerLiveDvrRoutes(app: Express, opts: LiveDvrOptions): LiveD
     if (actor.role !== 'teacher' && actor.role !== 'admin') {
       return res.status(403).json({ error: 'Only teachers or admins can publish whiteboard snapshots.' });
     }
-    const { pages, activePageIndex = 0, zoom = 1, pan = { x: 0, y: 0 }, ts } = req.body || {};
+    const { pages, activePageIndex = 0, zoom = 1, pan = { x: 0, y: 0 }, ts, teacherPresence } = req.body || {};
     if (!Array.isArray(pages)) return res.status(400).json({ error: 'pages array is required.' });
     const entry = engine.appendWhiteboardSnapshot({
       classId: String(req.params.classId),
@@ -736,6 +770,7 @@ export function registerLiveDvrRoutes(app: Express, opts: LiveDvrOptions): LiveD
       zoom: typeof zoom === 'number' ? zoom : 1,
       pan,
       ts: typeof ts === 'number' ? ts : undefined,
+      teacherPresence,
     });
     if (!entry) return res.status(400).json({ error: 'Could not store whiteboard snapshot.' });
     return res.json({ ok: true, entry });

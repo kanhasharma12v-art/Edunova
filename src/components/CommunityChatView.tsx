@@ -134,15 +134,14 @@ function normalizeCommunityClassClient(value?: string | null): string {
 
 function matchesGroupClassClient(
   groupClass: string | undefined | null,
-  myClass: string,
+  allowedClasses: 'all' | string[],
   isAdminUser: boolean
 ): boolean {
-  if (isAdminUser) return true;
+  if (isAdminUser || allowedClasses === 'all') return true;
   const normGroup = normalizeCommunityClassClient(groupClass || 'All Classes');
-  const normMe = normalizeCommunityClassClient(myClass);
   if (!normGroup || normGroup === 'all') return true;
-  if (!normMe || normMe === 'all') return false;
-  return normGroup === normMe;
+  if (allowedClasses.length === 0) return false;
+  return allowedClasses.includes(normGroup);
 }
 
 function toFirestoreGroup(group: CommunityGroup): Record<string, unknown> {
@@ -213,18 +212,63 @@ interface CommunityChatViewProps {
 }
 
 export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose }) => {
-  const { userProfile, currentUser, role, sessionToken, activeAssignment } = useAuth();
+  const { userProfile, currentUser, role, sessionToken, activeAssignment, teacherAssignments } = useAuth();
   const userId = userProfile?.id || currentUser?.uid || 'student-guest';
   const userName = userProfile?.displayName || currentUser?.displayName || 'Student';
   const userPhoto = userProfile?.photoURL || currentUser?.photoURL || '';
   const isPrivileged = role === 'admin' || role === 'teacher';
   const isAdmin = role === 'admin';
+  const teacherClassInfo = useMemo(() => {
+    if (role !== 'teacher') return { scope: [] as 'all' | string[], labels: [] as string[] };
+    const sourceList =
+      Array.isArray(teacherAssignments) && teacherAssignments.length > 0
+        ? teacherAssignments
+        : activeAssignment
+          ? [activeAssignment]
+          : [];
+    const labels: string[] = [];
+    const norms = new Set<string>();
+    for (const a of sourceList) {
+      const raw = String(a?.classLevel || '').trim();
+      if (!raw) continue;
+      const n = normalizeCommunityClassClient(raw);
+      if (n === 'all' || raw.toLowerCase().includes('all class')) {
+        return { scope: 'all' as const, labels: CLASS_OPTIONS };
+      }
+      if (n && !norms.has(n)) {
+        norms.add(n);
+        labels.push(raw);
+      }
+    }
+    const core = ['class 9', 'class 10', 'class 11', 'class 12'];
+    if (core.every((g) => norms.has(g))) {
+      return { scope: 'all' as const, labels: CLASS_OPTIONS };
+    }
+    return { scope: Array.from(norms), labels };
+  }, [role, teacherAssignments, activeAssignment]);
+
+  const allowedClassScope: 'all' | string[] = useMemo(() => {
+    if (role === 'admin') return 'all';
+    if (role === 'teacher') return teacherClassInfo.scope;
+    const n = normalizeCommunityClassClient(userProfile?.grade || '');
+    return n ? [n] : [];
+  }, [role, teacherClassInfo.scope, userProfile?.grade]);
+
   const activeClassLevel =
     role === 'teacher'
-      ? (activeAssignment?.classLevel || '')
+      ? (activeAssignment?.classLevel || teacherClassInfo.labels[0] || '')
       : role === 'student'
         ? (userProfile?.grade || '')
         : '';
+
+  const creatableClassOptions =
+    isAdmin || allowedClassScope === 'all'
+      ? CLASS_OPTIONS
+      : teacherClassInfo.labels.length > 0
+        ? teacherClassInfo.labels
+        : activeClassLevel
+          ? [activeClassLevel]
+          : [];
 
   const authHeaders = useMemo(() => {
     let tok = sessionToken || '';
@@ -312,7 +356,25 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
   const [drawerConfirmDeleteId, setDrawerConfirmDeleteId] = useState<string | null>(null);
 
-  const deletedGroupIdsRef = useRef<Set<string>>(new Set());
+  const deletedGroupIdsRef = useRef<Set<string>>(
+    (() => {
+      try {
+        const raw = localStorage.getItem('edunova_deleted_community_groups_v1');
+        const arr = raw ? JSON.parse(raw) : [];
+        return new Set<string>(Array.isArray(arr) ? arr.map(String) : []);
+      } catch {
+        return new Set<string>();
+      }
+    })()
+  );
+  const persistDeletedGroupIds = useCallback(() => {
+    try {
+      localStorage.setItem(
+        'edunova_deleted_community_groups_v1',
+        JSON.stringify(Array.from(deletedGroupIdsRef.current).slice(-500))
+      );
+    } catch {}
+  }, []);
   const deletedPostIdsRef = useRef<Set<string>>(new Set());
   const deletedTtIdsRef = useRef<Set<string>>(new Set());
   const groupsRef = useRef<CommunityGroup[]>([]);
@@ -351,7 +413,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
   const fetchGroups = useCallback(async () => {
     try {
       const qs = new URLSearchParams({ userId });
-      if (activeClassLevel) qs.set('classLevel', activeClassLevel);
+      if (role === 'student' && activeClassLevel) qs.set('classLevel', activeClassLevel);
 
       let serverGroups: CommunityGroup[] = [];
       let serverDeletedIds: string[] = [];
@@ -370,7 +432,10 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         }
       } catch {}
 
-      for (const id of serverDeletedIds) deletedGroupIdsRef.current.add(id);
+      if (serverOk && serverDeletedIds.length > 0) {
+        for (const id of serverDeletedIds) deletedGroupIdsRef.current.add(id);
+        persistDeletedGroupIds();
+      }
 
       let cloudGroups: CommunityGroup[] = [];
       if (currentUser) {
@@ -409,9 +474,8 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         }
       }
 
-      const myNorm = normalizeCommunityClassClient(activeClassLevel);
       const list = Array.from(mergedMap.values())
-        .filter((g) => matchesGroupClassClient(g.classLevel, activeClassLevel, isAdmin))
+        .filter((g) => matchesGroupClassClient(g.classLevel, allowedClassScope, isAdmin))
         .map((g) => ({
           ...g,
           blockedMembers: Array.isArray(g.blockedMembers) ? g.blockedMembers : [],
@@ -427,9 +491,9 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
               : Array.isArray(g.acceptedTermsBy) && g.acceptedTermsBy.includes(userId),
         }))
         .sort((a, b) => {
-          if (myNorm && myNorm !== 'all') {
-            const aExact = normalizeCommunityClassClient(a.classLevel) === myNorm ? 1 : 0;
-            const bExact = normalizeCommunityClassClient(b.classLevel) === myNorm ? 1 : 0;
+          if (allowedClassScope !== 'all' && allowedClassScope.length > 0) {
+            const aExact = allowedClassScope.includes(normalizeCommunityClassClient(a.classLevel)) ? 1 : 0;
+            const bExact = allowedClassScope.includes(normalizeCommunityClassClient(b.classLevel)) ? 1 : 0;
             if (aExact !== bExact) return bExact - aExact;
           }
           return new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime();
@@ -438,11 +502,27 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
       setGroups(list);
 
       // Re-hydrate server store from Firestore if admin/teacher sees cloud groups missing locally
+      // AND permanently purge any tombstoned cloud groups that failed deletion earlier
       if (isPrivileged && currentUser) {
+        if (isAdmin && serverDeletedIds.length > 0) {
+          for (const g of cloudGroups) {
+            if (g?.id && deletedGroupIdsRef.current.has(g.id)) {
+              deleteDoc(doc(db, 'communityGroups', g.id)).catch(() => {});
+            }
+          }
+        }
         const missingInServer = cloudGroups.filter(
           (g) => !serverIds.has(g.id) && !deletedGroupIdsRef.current.has(g.id)
         );
-        if (missingInServer.length > 0) {
+        if (missingInServer.length > 0 && !serverOk) {
+          // Only re-hydrate server when server isn't authoritatively missing them
+          fetch('/api/community/sync', {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({ groups: missingInServer }),
+          }).catch(() => {});
+        } else if (missingInServer.length > 0 && isAdmin) {
+          // Admin syncs legitimate cloud-only groups that were never tombstoned
           fetch('/api/community/sync', {
             method: 'POST',
             headers: authHeaders,
@@ -460,26 +540,38 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         }
       }
 
-      setSelectedGroupId((prev) => {
-        if (prev && list.some((g) => g.id === prev)) return prev;
-        let saved: string | null = null;
+      if (list.length === 0) {
+        setActiveGroup(null);
+        setPosts([]);
+        setTimetable([]);
+        setViolations([]);
+        setSelectedGroupId(null);
+        loadedGroupIdRef.current = null;
         try {
-          saved = localStorage.getItem(selectedGroupStorageKey);
+          localStorage.removeItem(selectedGroupStorageKey);
         } catch {}
-        if (saved && list.some((g) => g.id === saved)) return saved;
-        const nextId = list[0]?.id || null;
-        try {
-          if (nextId) localStorage.setItem(selectedGroupStorageKey, nextId);
-          else localStorage.removeItem(selectedGroupStorageKey);
-        } catch {}
-        return nextId;
-      });
+      } else {
+        setSelectedGroupId((prev) => {
+          if (prev && list.some((g) => g.id === prev)) return prev;
+          let saved: string | null = null;
+          try {
+            saved = localStorage.getItem(selectedGroupStorageKey);
+          } catch {}
+          if (saved && list.some((g) => g.id === saved)) return saved;
+          const nextId = list[0]?.id || null;
+          try {
+            if (nextId) localStorage.setItem(selectedGroupStorageKey, nextId);
+            else localStorage.removeItem(selectedGroupStorageKey);
+          } catch {}
+          return nextId;
+        });
+      }
     } catch (err: any) {
       showToast('error', err?.message || 'Could not load groups.');
     } finally {
       setLoadingGroups(false);
     }
-  }, [userId, activeClassLevel, authHeaders, currentUser, isAdmin, isPrivileged, selectedGroupStorageKey, showToast]);
+  }, [userId, role, activeClassLevel, allowedClassScope, authHeaders, currentUser, isAdmin, isPrivileged, selectedGroupStorageKey, persistDeletedGroupIds, showToast]);
 
   const fetchGroupData = useCallback(
     async (groupId: string, silent = false) => {
@@ -499,7 +591,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
 
       try {
         const qs = new URLSearchParams({ userId });
-        if (activeClassLevel) qs.set('classLevel', activeClassLevel);
+        if (role === 'student' && activeClassLevel) qs.set('classLevel', activeClassLevel);
 
         let serverGroup: CommunityGroup | null = null;
         let serverPosts: CommunityPost[] = [];
@@ -569,7 +661,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
           postMap.set(p.id, p);
         }
         const mergedPosts = Array.from(postMap.values())
-          .filter((p) => isAdmin || isPrivileged || matchesGroupClassClient(p.classLevel || grp.classLevel, activeClassLevel, isAdmin))
+          .filter((p) => isAdmin || isPrivileged || matchesGroupClassClient(p.classLevel || grp.classLevel, allowedClassScope, isAdmin))
           .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
 
         // Merge timetable entries
@@ -641,7 +733,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         if (!silent) setLoadingWorkspace(false);
       }
     },
-    [userId, activeClassLevel, authHeaders, currentUser, isAdmin, isPrivileged, showToast]
+    [userId, role, activeClassLevel, allowedClassScope, authHeaders, currentUser, isAdmin, isPrivileged, showToast]
   );
 
   useEffect(() => {
@@ -1062,7 +1154,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
     } catch {}
   };
 
-  const handleToggleSetting = async (patch: Partial<Pick<CommunityGroup, 'chatEnabled' | 'repliesEnabled'>>) => {
+  const handleToggleSetting = async (patch: Partial<Pick<CommunityGroup, 'chatEnabled'>>) => {
     if (!activeGroup) return;
     try {
       const res = await fetch(`/api/community/groups/${encodeURIComponent(activeGroup.id)}`, {
@@ -1088,7 +1180,10 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
     if (!newGroupName.trim()) return;
     setCreatingGroup(true);
     try {
-      const chosenClass = isAdmin ? newGroupClass : (activeClassLevel || newGroupClass);
+      const chosenClass =
+        isAdmin || allowedClassScope === 'all' || creatableClassOptions.length > 1
+          ? (creatableClassOptions.includes(newGroupClass) ? newGroupClass : (creatableClassOptions[0] || activeClassLevel || 'All Classes'))
+          : (creatableClassOptions[0] || activeClassLevel || newGroupClass);
       const res = await fetch('/api/community/groups', {
         method: 'POST',
         headers: authHeaders,
@@ -1167,9 +1262,11 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         throw new Error(d.error || 'Could not delete group.');
       }
       deletedGroupIdsRef.current.add(idToDelete);
+      persistDeletedGroupIds();
       if (currentUser) {
         await deleteDoc(doc(db, 'communityGroups', idToDelete)).catch(() => {});
       }
+      setGroups((prev) => prev.filter((g) => g.id !== idToDelete));
       setConfirmDeleteGroup(false);
       setDrawerConfirmDeleteId(null);
       if (selectedGroupId === idToDelete) {
@@ -1178,6 +1275,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         setPosts([]);
         setTimetable([]);
         setViolations([]);
+        loadedGroupIdRef.current = null;
         setScreenMode('feed');
       }
       await fetchGroups();
@@ -1542,7 +1640,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
                 <p className="text-xs text-slate-500 p-4 text-center">Loading groups...</p>
               ) : groups.length === 0 ? (
                 <p className="text-xs text-slate-500 p-4 text-center leading-relaxed">
-                  No community groups found for {activeClassLevel || 'your class'} yet.
+                  No groups available.
                 </p>
               ) : (
                 groups.map((g) => {
@@ -1575,7 +1673,6 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
                             <span className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 font-semibold text-slate-700 dark:text-slate-200">
                               {g.classLevel}
                             </span>
-                            {!g.repliesEnabled && <span>· Replies Off</span>}
                           </div>
                         </button>
 
@@ -1851,15 +1948,13 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
                             >
                               <ThumbsUp className="w-3 h-3" /> {(c.likes || []).length}
                             </button>
-                            {(activeGroup?.repliesEnabled || isPrivileged) && (
-                              <button
-                                type="button"
-                                onClick={() => setReplyTargetComment(c)}
-                                className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 hover:text-[#5b4ce2] cursor-pointer"
-                              >
-                                <Reply className="w-3.5 h-3.5" /> Reply
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => setReplyTargetComment(c)}
+                              className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 hover:text-[#5b4ce2] cursor-pointer"
+                            >
+                              <Reply className="w-3.5 h-3.5" /> Reply
+                            </button>
                           </div>
                           <div className="flex items-center gap-2">
                             {(isPrivileged || c.userId === userId) && (
@@ -1912,9 +2007,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
                 placeholder={
                   activeGroup?.isBlockedForMe && !isPrivileged
                     ? 'You are blocked from commenting'
-                    : !activeGroup?.repliesEnabled && !isPrivileged
-                      ? 'Replies are currently turned off'
-                      : 'Add comment here...'
+                    : 'Add comment here...'
                 }
                 className="flex-1 bg-transparent text-sm text-slate-900 dark:text-white focus:outline-none"
               />
@@ -2108,12 +2201,16 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
           <form onSubmit={handleCreateGroup} className="flex-1 overflow-y-auto p-4 sm:p-6 max-w-2xl mx-auto w-full space-y-4">
             <input required value={newGroupName} onChange={(e) => setNewGroupName(e.target.value)} placeholder="Group Name" className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-3 text-sm" />
             <select
-              value={isAdmin ? newGroupClass : (activeClassLevel || newGroupClass)}
-              disabled={!isAdmin && Boolean(activeClassLevel)}
+              value={
+                isAdmin || allowedClassScope === 'all' || creatableClassOptions.length > 1
+                  ? (creatableClassOptions.includes(newGroupClass) ? newGroupClass : (creatableClassOptions[0] || newGroupClass))
+                  : (creatableClassOptions[0] || activeClassLevel || newGroupClass)
+              }
+              disabled={!isAdmin && allowedClassScope !== 'all' && creatableClassOptions.length <= 1}
               onChange={(e) => setNewGroupClass(e.target.value)}
               className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-3 text-sm disabled:opacity-70"
             >
-              {CLASS_OPTIONS.map((c) => <option key={c} value={c}>{c}</option>)}
+              {creatableClassOptions.map((c) => <option key={c} value={c}>{c}</option>)}
             </select>
             <input value={newGroupDesc} onChange={(e) => setNewGroupDesc(e.target.value)} placeholder="Description" className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-3 text-sm" />
             <textarea rows={4} value={newGroupTerms} onChange={(e) => setNewGroupTerms(e.target.value)} placeholder="Terms & Conditions (optional)" className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-3 text-sm" />
@@ -2147,7 +2244,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
                 </h1>
                 <div className="flex items-center gap-1.5 min-w-0">
                   <p className="text-[11.5px] text-slate-500 dark:text-slate-400 truncate leading-tight">
-                    {activeGroup ? activeGroup.name : 'Loading...'}
+                    {loadingGroups ? 'Loading...' : activeGroup ? activeGroup.name : 'No groups'}
                   </p>
                   {activeGroup?.classLevel && (
                     <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800 shrink-0 leading-none">
@@ -2159,17 +2256,19 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => setScreenMode(isPrivileged ? 'moderation' : 'rules')}
-                className="relative p-2 rounded-full text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                title={isPrivileged ? 'Moderation alerts' : 'Group rules'}
-              >
-                <Bell className="w-5 h-5" />
-                {isPrivileged && violations.length > 0 && (
-                  <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-rose-500" />
-                )}
-              </button>
+              {activeGroup && (
+                <button
+                  type="button"
+                  onClick={() => setScreenMode(isPrivileged ? 'moderation' : 'rules')}
+                  className="relative p-2 rounded-full text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  title={isPrivileged ? 'Moderation alerts' : 'Group rules'}
+                >
+                  <Bell className="w-5 h-5" />
+                  {isPrivileged && violations.length > 0 && (
+                    <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-rose-500" />
+                  )}
+                </button>
+              )}
               {onClose && (
                 <button
                   type="button"
@@ -2183,47 +2282,39 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
             </div>
           </header>
 
-          {/* Underline Tab Bar (All Posts | My Posts | Timetable) */}
-          <nav className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 flex items-center gap-5 overflow-x-auto scrollbar-none shrink-0">
-            {(
-              [
-                { id: 'all', label: 'All Posts' },
-                { id: 'mine', label: 'My Posts' },
-                { id: 'timetable', label: 'Timetable' },
-              ] as Array<{ id: FeedTab; label: string }>
-            ).map((t) => {
-              const active = feedTab === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setFeedTab(t.id)}
-                  className={`relative py-3 text-sm whitespace-nowrap cursor-pointer transition ${
-                    active
-                      ? 'font-bold text-[#5b4ce2] dark:text-indigo-300'
-                      : 'font-medium text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  {t.label}
-                  {active && <span className="absolute left-0 right-0 bottom-0 h-[3px] rounded-t-full bg-[#5b4ce2]" />}
-                </button>
-              );
-            })}
-          </nav>
+          {/* Underline Tab Bar — ONLY shown when at least one group exists */}
+          {!loadingGroups && activeGroup && (
+            <nav className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 flex items-center gap-5 overflow-x-auto scrollbar-none shrink-0">
+              {(
+                [
+                  { id: 'all', label: 'All Posts' },
+                  { id: 'mine', label: 'My Posts' },
+                  { id: 'timetable', label: 'Timetable' },
+                ] as Array<{ id: FeedTab; label: string }>
+              ).map((t) => {
+                const active = feedTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setFeedTab(t.id)}
+                    className={`relative py-3 text-sm whitespace-nowrap cursor-pointer transition ${
+                      active
+                        ? 'font-bold text-[#5b4ce2] dark:text-indigo-300'
+                        : 'font-medium text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {t.label}
+                    {active && <span className="absolute left-0 right-0 bottom-0 h-[3px] rounded-t-full bg-[#5b4ce2]" />}
+                  </button>
+                );
+              })}
+            </nav>
+          )}
 
           {/* Slim Admin Controls Strip */}
           {isPrivileged && activeGroup && (
             <div className="bg-indigo-50/70 dark:bg-indigo-950/30 border-b border-indigo-100 dark:border-indigo-900/50 px-3 py-1.5 flex items-center gap-2 overflow-x-auto scrollbar-none shrink-0 text-[11px] font-bold">
-              <button
-                type="button"
-                onClick={() => void handleToggleSetting({ repliesEnabled: !activeGroup.repliesEnabled })}
-                className={`px-2.5 py-1 rounded-lg inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${
-                  activeGroup.repliesEnabled ? 'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300' : 'bg-slate-200 text-slate-700'
-                }`}
-              >
-                <Reply className="w-3 h-3" />
-                Replies {activeGroup.repliesEnabled ? 'ON' : 'OFF'}
-              </button>
               <button
                 type="button"
                 onClick={() => setScreenMode('rules')}
@@ -2241,10 +2332,38 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
             </div>
           )}
 
-          {/* FEED BODY (All Posts / My Posts) */}
-          {(feedTab === 'all' || feedTab === 'mine') && (
+          {/* EMPTY STATE: No Groups Available (no tabs, no post button, no timetable composer) */}
+          {!loadingGroups && groups.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center px-6 py-16 text-center space-y-4">
+              <div className="w-16 h-16 rounded-3xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-400">
+                <MessageSquare className="w-8 h-8" />
+              </div>
+              <div className="space-y-1.5 max-w-sm">
+                <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">
+                  No Groups
+                </h2>
+                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
+                  {isPrivileged
+                    ? 'There are no community groups right now. Create a group to start class discussions.'
+                    : 'There are no community groups available for your class right now.'}
+                </p>
+              </div>
+              {isPrivileged && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewGroupClass(isAdmin ? 'Class 11' : (activeClassLevel || 'Class 11'));
+                    setScreenMode('create_group');
+                  }}
+                  className="px-5 h-11 rounded-xl bg-[#5b4ce2] hover:bg-[#4c3ed1] text-white text-sm font-bold inline-flex items-center gap-2 shadow-lg shadow-indigo-600/25 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" /> Create Group
+                </button>
+              )}
+            </div>
+          ) : (feedTab === 'all' || feedTab === 'mine') && (
             <div className="flex-1 overflow-y-auto pb-24">
-              {loadingWorkspace ? (
+              {loadingGroups || loadingWorkspace ? (
                 <div className="flex items-center justify-center py-16 text-sm text-slate-500 gap-2">
                   <Loader2 className="w-4 h-4 animate-spin" /> Loading discussion...
                 </div>
@@ -2260,12 +2379,12 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
                 </div>
               )}
 
-              {/* Floating Purple + Button (Screenshot 3) */}
-              {!activeGroup?.isBlockedForMe && (
+              {/* Floating Purple + Button — ONLY rendered when an active group exists & user isn't blocked */}
+              {activeGroup && !activeGroup.isBlockedForMe && (
                 <button
                   type="button"
                   onClick={() => {
-                    if (!isPrivileged && activeGroup && !activeGroup.hasAcceptedTermsForMe) {
+                    if (!isPrivileged && !activeGroup.hasAcceptedTermsForMe) {
                       setScreenMode('rules');
                       showToast('error', 'Please accept group Terms & Conditions first.');
                       return;

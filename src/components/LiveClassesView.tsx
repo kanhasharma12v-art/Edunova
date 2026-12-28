@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import {
   Radio,
   Calendar,
@@ -13,11 +13,17 @@ import {
   Loader2,
   RefreshCw,
   Square,
+  Trash2,
+  Video,
+  VideoOff,
+  Upload,
 } from 'lucide-react';
 import {
   collection,
   onSnapshot,
   setDoc,
+  updateDoc,
+  deleteDoc,
   addDoc,
   doc,
 } from 'firebase/firestore';
@@ -27,12 +33,39 @@ import { useAuth } from '../context/AuthContext';
 import { useDebounce } from '../hooks/useDebounce';
 import { matchesStudentClass, mergeLiveClassLists, normalizeClassLevel } from '../lib/constants';
 import { PaginationControls } from './ui/ProductionUI';
-import { CreateLiveClassModal, type PreClassAttachmentDraft } from './CreateLiveClassModal';
-import { LiveWaitingRoomModal } from './LiveWaitingRoomModal';
-import { LiveClassroomModal } from './LiveClassroomModal';
-import { ReplayClassPage } from './ReplayClassPage';
-import { TestRunnerPage, type TestCompletionResult } from './TestRunnerPage';
-import { PdfViewerPage } from './PdfViewerPage';
+import type { PreClassAttachmentDraft } from './CreateLiveClassModal';
+import type { TestCompletionResult } from './TestRunnerPage';
+
+const CreateLiveClassModal = lazy(() =>
+  import('./CreateLiveClassModal').then((m) => ({ default: m.CreateLiveClassModal }))
+);
+const UploadRecordingModal = lazy(() =>
+  import('./UploadRecordingModal').then((m) => ({ default: m.UploadRecordingModal }))
+);
+const LiveWaitingRoomModal = lazy(() =>
+  import('./LiveWaitingRoomModal').then((m) => ({ default: m.LiveWaitingRoomModal }))
+);
+const LiveClassroomModal = lazy(() =>
+  import('./LiveClassroomModal').then((m) => ({ default: m.LiveClassroomModal }))
+);
+const ReplayClassPage = lazy(() =>
+  import('./ReplayClassPage').then((m) => ({ default: m.ReplayClassPage }))
+);
+const TestRunnerPage = lazy(() =>
+  import('./TestRunnerPage').then((m) => ({ default: m.TestRunnerPage }))
+);
+const PdfViewerPage = lazy(() =>
+  import('./PdfViewerPage').then((m) => ({ default: m.PdfViewerPage }))
+);
+
+const ModalLazyFallback: React.FC = () => (
+  <div className="fixed inset-0 z-[140] bg-slate-950/60 backdrop-blur-sm flex items-center justify-center">
+    <div className="px-5 py-3.5 rounded-2xl bg-slate-900 border border-white/10 text-white text-xs font-bold flex items-center gap-2.5 shadow-2xl">
+      <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+      <span>Loading view...</span>
+    </div>
+  </div>
+);
 import {
   LectureCard,
   QuizResultModal,
@@ -98,7 +131,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
   onRecordMistake,
   onAddMaterial,
 }) => {
-  const { userProfile, currentUser, role, activeAssignment, sessionToken } = useAuth();
+  const { userProfile, currentUser, role, activeAssignment, teacherAssignments, sessionToken } = useAuth();
   const isTeacher = role === 'teacher' || role === 'admin';
   const currentUid = currentUser?.uid || userProfile?.id || '';
   const lockedAssignment = role === 'teacher' ? activeAssignment : null;
@@ -117,6 +150,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
 
   // Modals / Full-page viewers state
   const [isCreateOpen, setIsCreateOpen] = useState(false);
+  const [isUploadRecordingOpen, setIsUploadRecordingOpen] = useState(false);
   const [selectedClassForWaiting, setSelectedClassForWaiting] = useState<LiveClass | null>(null);
   const [selectedClassForRoom, setSelectedClassForRoom] = useState<LiveClass | null>(null);
   const [selectedClassForReplay, setSelectedClassForReplay] = useState<LiveClass | null>(null);
@@ -130,6 +164,68 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
   const [successToast, setSuccessToast] = useState<string | null>(null);
   const [confirmEndClassId, setConfirmEndClassId] = useState<string | null>(null);
   const [endingClassId, setEndingClassId] = useState<string | null>(null);
+  const [pendingDeleteAction, setPendingDeleteAction] = useState<{
+    mode: 'class' | 'recording';
+    cls: LiveClass;
+  } | null>(null);
+  const [deletingBusy, setDeletingBusy] = useState(false);
+  const deletedClassIdsRef = useRef<Set<string>>((() => {
+    try {
+      const raw = localStorage.getItem('edunova_deleted_live_classes_v1');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return new Set(Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : []);
+    } catch {
+      return new Set();
+    }
+  })());
+  const replayRestoredRef = useRef(false);
+
+  const persistDeletedClassIds = () => {
+    try {
+      localStorage.setItem(
+        'edunova_deleted_live_classes_v1',
+        JSON.stringify(Array.from(deletedClassIdsRef.current).slice(-250))
+      );
+    } catch {}
+  };
+
+  const openReplayWithUrl = (target: LiveClass) => {
+    setSelectedClassForReplay(target);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('replay', target.id);
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+    } catch {}
+  };
+
+  const closeReplayWithUrl = () => {
+    setSelectedClassForReplay(null);
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('replay')) {
+        url.searchParams.delete('replay');
+        window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      }
+    } catch {}
+  };
+
+  // Restore open replay lecture across page refreshes using ?replay=<id>
+  useEffect(() => {
+    if (replayRestoredRef.current || selectedClassForReplay || liveClasses.length === 0) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const rid = params.get('replay');
+      if (!rid) {
+        replayRestoredRef.current = true;
+        return;
+      }
+      const match = liveClasses.find((c) => c.id === rid && !deletedClassIdsRef.current.has(c.id));
+      if (match) {
+        setSelectedClassForReplay(match);
+        replayRestoredRef.current = true;
+      }
+    } catch {}
+  }, [liveClasses, selectedClassForReplay]);
 
   // Load persistent per-student Watch Progress across page reloads & devices
   useEffect(() => {
@@ -183,12 +279,27 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
     }
   };
 
-  // Inform App shell to hide Navbar + BottomNav while inside live classroom or full-page replay/quiz
+  // Inform App shell to hide Navbar + BottomNav while inside live classroom, full-screen Schedule/Upload, replay, or quiz
   useEffect(() => {
     onLiveSessionChange?.(
-      Boolean(selectedClassForRoom || selectedClassForReplay || runningQuiz || viewingMaterial)
+      Boolean(
+        selectedClassForRoom ||
+          selectedClassForReplay ||
+          runningQuiz ||
+          viewingMaterial ||
+          isCreateOpen ||
+          isUploadRecordingOpen
+      )
     );
-  }, [selectedClassForRoom, selectedClassForReplay, runningQuiz, viewingMaterial, onLiveSessionChange]);
+  }, [
+    selectedClassForRoom,
+    selectedClassForReplay,
+    runningQuiz,
+    viewingMaterial,
+    isCreateOpen,
+    isUploadRecordingOpen,
+    onLiveSessionChange,
+  ]);
 
   // Safety cleanup when leaving the Live tab
   useEffect(() => {
@@ -196,6 +307,12 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
       onLiveSessionChange?.(false);
     };
   }, [onLiveSessionChange]);
+
+  // Keep parent MainApp liveClasses state synchronized after render (never inside setState updaters)
+  useEffect(() => {
+    writeCachedLiveClasses(liveClasses);
+    onLiveClassesSync?.(liveClasses);
+  }, [liveClasses, onLiveClassesSync]);
 
   // Terminal status priority so stale snapshots never downgrade ENDED/AVAILABLE/CANCELLED back to LIVE
   const mergeClassLists = (firestoreList: LiveClass[], serverList: LiveClass[]): LiveClass[] =>
@@ -209,10 +326,59 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
 
     const commitMerged = (fsList: LiveClass[], srvList: LiveClass[]) => {
       if (!isSubscribed) return;
-      const merged = mergeClassLists(fsList, srvList);
-      writeCachedLiveClasses(merged);
+      const merged = mergeClassLists(fsList, srvList).filter(
+        (c) => c?.id && !deletedClassIdsRef.current.has(c.id)
+      );
       setLiveClasses(merged);
-      onLiveClassesSync?.(merged);
+    };
+
+    const backfilledToFirestore = new Set<string>();
+    const backfilledToServer = new Set<string>();
+    let fsSnapshotReceived = false;
+    let srvSnapshotReceived = false;
+
+    const reconcileBidirectional = () => {
+      if (!isSubscribed || !fsSnapshotReceived || !srvSnapshotReceived) return;
+      if (role !== 'teacher' && role !== 'admin') return;
+      const fsIds = new Set(latestFirestore.map((c) => c.id));
+      const srvIds = new Set(latestServer.map((c) => c.id));
+
+      // Push any server-only classes (e.g., recovered from backups) into Firestore so students everywhere see them
+      const missingInFs = latestServer.filter(
+        (c) => c?.id && !deletedClassIdsRef.current.has(c.id) && !fsIds.has(c.id) && !backfilledToFirestore.has(c.id)
+      );
+      if (missingInFs.length > 0) {
+        missingInFs.slice(0, 25).forEach((cls) => {
+          backfilledToFirestore.add(cls.id);
+          const clean: Record<string, any> = {};
+          for (const [k, v] of Object.entries(cls)) {
+            if (v !== undefined) clean[k] = v;
+          }
+          setDoc(doc(db, 'liveClasses', cls.id), clean, { merge: true }).catch(() => {});
+        });
+      }
+
+      // Push any Firestore-only classes into the persistent server store
+      const missingOnServer = latestFirestore.filter(
+        (c) => c?.id && !deletedClassIdsRef.current.has(c.id) && !srvIds.has(c.id) && !backfilledToServer.has(c.id)
+      );
+      if (missingOnServer.length > 0) {
+        const batch = missingOnServer.slice(0, 25);
+        batch.forEach((c) => backfilledToServer.add(c.id));
+        const token = sessionToken || localStorage.getItem('edunova_session_token') || '';
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-edunova-role': role,
+          'x-edunova-uid': currentUid || '',
+        };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        void fetch('/api/live/classes/sync', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ liveClasses: batch }),
+        }).catch(() => {});
+      }
     };
 
     const safeFetchServerClasses = async () => {
@@ -230,10 +396,18 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
         }
         const data = await res.json();
         if (!isSubscribed) return;
+        if (Array.isArray(data?.deletedIds)) {
+          data.deletedIds.forEach((id: unknown) => {
+            if (typeof id === 'string' && id) deletedClassIdsRef.current.add(id);
+          });
+          persistDeletedClassIds();
+        }
         latestServer = Array.isArray(data?.liveClasses) ? data.liveClasses : [];
+        srvSnapshotReceived = true;
         setLoadError(null);
         setLoadingClasses(false);
         commitMerged(latestFirestore, latestServer);
+        reconcileBidirectional();
       } catch (err: any) {
         if (isSubscribed && latestFirestore.length === 0) {
           setLoadError(err?.message || 'Unable to reach class schedule server.');
@@ -253,9 +427,11 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
           loaded.push({ id: snap.id, ...(snap.data() as any) });
         });
         latestFirestore = loaded;
+        fsSnapshotReceived = true;
         setLoadError(null);
         setLoadingClasses(false);
         commitMerged(latestFirestore, latestServer);
+        reconcileBidirectional();
       },
       () => {
         void safeFetchServerClasses();
@@ -271,7 +447,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
       window.clearInterval(refreshTimer);
       unsub();
     };
-  }, [onLiveClassesSync, retryTick]);
+  }, [retryTick, role, currentUid, sessionToken]);
 
   // Strict class-level filtering:
   // - Teachers see ONLY their active assigned subject & normalized classLevel
@@ -284,12 +460,13 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
           normalizeClassLevel(c.classLevel) === normalizeClassLevel(lockedAssignment.classLevel)
       )
     : role === 'student'
-    ? liveClasses.filter((c) =>
-        matchesStudentClass(c.classLevel ? [c.classLevel] : [], userProfile?.grade, {
+    ? liveClasses.filter((c) => {
+        if (!c.classLevel || c.classLevel.trim().toLowerCase() === 'all classes') return false;
+        return matchesStudentClass([c.classLevel], userProfile?.grade, {
           allowUnscoped: false,
           requireTargetClass: true,
-        })
-      )
+        });
+      })
     : liveClasses;
 
   const filteredClasses = visibleClasses.filter((c) => {
@@ -324,18 +501,24 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
     }
     const { preClassResources = [], ...classCore } = classData;
     const nowIso = new Date().toISOString();
+    const chosenAssignment =
+      role === 'teacher'
+        ? (classCore.assignmentId
+            ? teacherAssignments.find((a) => a.id === classCore.assignmentId)
+            : null) || lockedAssignment
+        : null;
     const rawPayload: any = {
       ...classCore,
-      teacherId: lockedAssignment?.teacherId || currentUser?.uid || userProfile?.id || classCore.teacherId,
-      teacherName: lockedAssignment?.teacherName || userProfile?.displayName || classCore.teacherName,
-      ...(lockedAssignment
+      teacherId: chosenAssignment?.teacherId || currentUser?.uid || userProfile?.id || classCore.teacherId,
+      teacherName: chosenAssignment?.teacherName || userProfile?.displayName || classCore.teacherName,
+      ...(chosenAssignment
         ? {
-            subjectId: lockedAssignment.subjectId,
-            subjectName: lockedAssignment.subjectName,
-            classLevel: lockedAssignment.classLevel,
-            stream: lockedAssignment.stream,
-            batchId: lockedAssignment.batchId,
-            assignmentId: lockedAssignment.id,
+            subjectId: chosenAssignment.subjectId,
+            subjectName: chosenAssignment.subjectName,
+            classLevel: chosenAssignment.classLevel,
+            stream: chosenAssignment.stream,
+            batchId: chosenAssignment.batchId,
+            assignmentId: chosenAssignment.id,
           }
         : {}),
       recordingStatus: 'NOT_STARTED',
@@ -390,12 +573,10 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
       if (v !== undefined) sanitizedForFirestore[k] = v;
     }
 
-    setLiveClasses((prev) => {
-      const next = [authoritativeClass!, ...prev.filter((c) => c.id !== authoritativeClass!.id)];
-      writeCachedLiveClasses(next);
-      onLiveClassesSync?.(next);
-      return next;
-    });
+    setLiveClasses((prev) => [
+      authoritativeClass!,
+      ...prev.filter((c) => c.id !== authoritativeClass!.id),
+    ]);
 
     // AWAIT Firestore write so joined users always find the class immediately
     if (authoritativeClass.id) {
@@ -497,12 +678,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
     }
 
     // Open classroom immediately so user experiences instant fullscreen landscape transition
-    setLiveClasses((prev) => {
-      const next = prev.map((c) => (c.id === cls.id ? updatedCls : c));
-      writeCachedLiveClasses(next);
-      onLiveClassesSync?.(next);
-      return next;
-    });
+    setLiveClasses((prev) => prev.map((c) => (c.id === cls.id ? updatedCls : c)));
     setSelectedClassForRoom(updatedCls);
 
     try {
@@ -549,12 +725,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
       actualEndedAt: cls.actualEndedAt || endedAtIso,
       updatedAt: endedAtIso,
     };
-    setLiveClasses((prev) => {
-      const next = prev.map((c) => (c.id === cls.id ? endedObj : c));
-      writeCachedLiveClasses(next);
-      onLiveClassesSync?.(next);
-      return next;
-    });
+    setLiveClasses((prev) => prev.map((c) => (c.id === cls.id ? endedObj : c)));
     return endedObj;
   };
 
@@ -579,6 +750,18 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
             role: role || 'teacher',
             userId: currentUser?.uid || userProfile?.id || '',
             userName: userProfile?.displayName || cls.teacherName || 'Teacher',
+            title: cls.title,
+            classLevel: cls.classLevel,
+            subjectId: cls.subjectId,
+            subjectName: cls.subjectName,
+            teacherId: cls.teacherId,
+            teacherName: cls.teacherName,
+            chapterTitle: cls.chapterTitle,
+            subjectFolderId: cls.subjectFolderId,
+            chapterFolderId: cls.chapterFolderId,
+            scheduledDate: cls.scheduledDate,
+            scheduledStartAt: cls.scheduledStartAt,
+            actualStartedAt: cls.actualStartedAt,
           }),
         }),
         setDoc(
@@ -606,6 +789,93 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
     }
   };
 
+  const handleConfirmDeleteAction = async () => {
+    if (!pendingDeleteAction || deletingBusy) return;
+    const { mode, cls } = pendingDeleteAction;
+    setDeletingBusy(true);
+    try {
+      const idToken = currentUser ? await currentUser.getIdToken().catch(() => null) : null;
+      const bearer = idToken || sessionToken || '';
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (bearer) headers.Authorization = `Bearer ${bearer}`;
+      headers['x-edunova-role'] = role || 'teacher';
+      headers['x-edunova-uid'] = currentUid;
+      headers['x-edunova-name'] = encodeURIComponent(userProfile?.displayName || currentUser?.displayName || 'Instructor');
+
+      if (mode === 'recording') {
+        const [srvRes] = await Promise.allSettled([
+          fetch(`/api/classes/${encodeURIComponent(cls.id)}/recording`, {
+            method: 'DELETE',
+            headers,
+          }),
+          updateDoc(doc(db, 'liveClasses', cls.id), {
+            recordingUrl: '',
+            recordingStatus: 'NOT_STARTED',
+            recordingDurationSeconds: 0,
+            status: cls.status === 'AVAILABLE' ? 'ENDED' : cls.status,
+            updatedAt: new Date().toISOString(),
+          }).catch(() => {}),
+        ]);
+        if (srvRes.status === 'fulfilled' && !srvRes.value.ok) {
+          const errJson = await srvRes.value.json().catch(() => ({}));
+          throw new Error(errJson?.error || 'Could not remove recording.');
+        }
+        setLiveClasses((prev) =>
+          prev.map((c) =>
+            c.id === cls.id
+              ? {
+                  ...c,
+                  recordingUrl: '',
+                  recordingStatus: 'NOT_STARTED',
+                  recordingDurationSeconds: 0,
+                  status: c.status === 'AVAILABLE' ? 'ENDED' : c.status,
+                }
+              : c
+          )
+        );
+        if (selectedClassForReplay?.id === cls.id) {
+          setSelectedClassForReplay((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  recordingUrl: '',
+                  recordingStatus: 'NOT_STARTED',
+                  recordingDurationSeconds: 0,
+                  status: prev.status === 'AVAILABLE' ? 'ENDED' : prev.status,
+                }
+              : null
+          );
+        }
+        setSuccessToast(`Recording video removed from "${cls.title}".`);
+      } else {
+        const [srvRes] = await Promise.allSettled([
+          fetch(`/api/live/classes/${encodeURIComponent(cls.id)}`, {
+            method: 'DELETE',
+            headers,
+          }),
+          deleteDoc(doc(db, 'liveClasses', cls.id)).catch(() => {}),
+        ]);
+        if (srvRes.status === 'fulfilled' && !srvRes.value.ok) {
+          const errJson = await srvRes.value.json().catch(() => ({}));
+          throw new Error(errJson?.error || 'Could not delete class.');
+        }
+        deletedClassIdsRef.current.add(cls.id);
+        persistDeletedClassIds();
+        setLiveClasses((prev) => prev.filter((c) => c.id !== cls.id));
+        if (selectedClassForReplay?.id === cls.id) {
+          closeReplayWithUrl();
+        }
+        setSuccessToast(`"${cls.title}" was deleted permanently.`);
+      }
+      setPendingDeleteAction(null);
+      setTimeout(() => setSuccessToast(null), 4000);
+    } catch (err: any) {
+      setLoadError(err?.message || 'Delete action failed. Please try again.');
+    } finally {
+      setDeletingBusy(false);
+    }
+  };
+
   // Counts (scoped strictly to visibleClasses for teachers)
   const liveCount = visibleClasses.filter((c) => c.status === 'LIVE').length;
   const upcomingCount = visibleClasses.filter((c) => c.status === 'SCHEDULED').length;
@@ -630,17 +900,28 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             {canSchedule && (
-              <button
-                type="button"
-                onClick={() => setIsCreateOpen(true)}
-                className="h-11 px-5 rounded-xl bg-white text-blue-700 hover:bg-sky-50 font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg transition cursor-pointer shrink-0 active:scale-95"
-                title="Schedule a new live lecture"
-              >
-                <Plus className="w-4 h-4 stroke-[2.5]" />
-                <span>Schedule Class</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setIsUploadRecordingOpen(true)}
+                  className="h-11 px-4 rounded-xl bg-white/18 hover:bg-white/28 border border-white/35 text-white font-bold text-xs sm:text-sm flex items-center gap-2 transition cursor-pointer shrink-0 active:scale-95 backdrop-blur-sm"
+                  title="Upload a standalone recorded video lecture"
+                >
+                  <Upload className="w-4 h-4 stroke-[2.2]" />
+                  <span>Upload Video</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsCreateOpen(true)}
+                  className="h-11 px-5 rounded-xl bg-white text-blue-700 hover:bg-sky-50 font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg transition cursor-pointer shrink-0 active:scale-95"
+                  title="Schedule a new live lecture"
+                >
+                  <Plus className="w-4 h-4 stroke-[2.5]" />
+                  <span>Schedule Class</span>
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -877,11 +1158,22 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
                 assignedQuiz={matchedQuiz}
                 quizAttempts={matchedAttempts}
                 quizDraft={matchedDraft}
-                onWatch={(target) => setSelectedClassForReplay(target)}
+                onWatch={(target) => openReplayWithUrl(target)}
                 onOpenMaterial={(mat) => setViewingMaterial(mat)}
                 onStartQuiz={(quiz) => setRunningQuiz(quiz)}
                 onViewQuizResult={(quiz) => setResultQuiz(quiz)}
                 isTeacher={isTeacher}
+                canManage={isTeacher}
+                onDeleteRecording={
+                  isTeacher
+                    ? (target) => setPendingDeleteAction({ mode: 'recording', cls: target })
+                    : undefined
+                }
+                onDeleteClass={
+                  isTeacher
+                    ? (target) => setPendingDeleteAction({ mode: 'class', cls: target })
+                    : undefined
+                }
               />
             );
           };
@@ -994,6 +1286,17 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
                               )}
                             </>
                           )}
+                          {isTeacher && (
+                            <button
+                              type="button"
+                              onClick={() => setPendingDeleteAction({ mode: 'class', cls })}
+                              title="Delete this class"
+                              aria-label={`Delete ${cls.title}`}
+                              className="min-h-[42px] w-[42px] rounded-xl border border-rose-200 dark:border-rose-900/70 bg-rose-50/70 dark:bg-rose-950/35 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-600 dark:text-rose-300 flex items-center justify-center cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -1033,85 +1336,125 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
         />
       </div>
 
-      {/* MODALS */}
-      {/* 1. Schedule New Live Class (Teacher/Admin ONLY) */}
-      {canSchedule && (
-        <CreateLiveClassModal
-          isOpen={isCreateOpen}
-          onClose={() => setIsCreateOpen(false)}
-          onSubmit={handleScheduleClass}
-          lockedAssignment={lockedAssignment}
-          subjectFolders={subjectFolders}
-          chapterFolders={chapterFolders}
-        />
+      {/* MODALS (Lazy-loaded so each screen stays lightweight under high traffic) */}
+      {/* 1. Full-Screen Schedule Live Class Page (Teacher/Admin ONLY) */}
+      {canSchedule && isCreateOpen && (
+        <Suspense fallback={<ModalLazyFallback />}>
+          <CreateLiveClassModal
+            isOpen={isCreateOpen}
+            onClose={() => setIsCreateOpen(false)}
+            onSubmit={handleScheduleClass}
+            lockedAssignment={lockedAssignment}
+            teacherAssignments={role === 'teacher' ? teacherAssignments : []}
+            subjectFolders={subjectFolders}
+            chapterFolders={chapterFolders}
+          />
+        </Suspense>
+      )}
+
+      {/* 1b. Full-Screen Upload Recorded Video Page (Teacher/Admin ONLY) */}
+      {canSchedule && isUploadRecordingOpen && (
+        <Suspense fallback={<ModalLazyFallback />}>
+          <UploadRecordingModal
+            isOpen={isUploadRecordingOpen}
+            onClose={() => setIsUploadRecordingOpen(false)}
+            onUploaded={(created) => {
+              setLiveClasses((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
+              setSuccessToast(`"${created.title}" published to ${created.classLevel} recordings!`);
+              setTimeout(() => setSuccessToast(null), 4000);
+            }}
+            lockedAssignment={lockedAssignment}
+            teacherAssignments={role === 'teacher' ? teacherAssignments : []}
+            subjectFolders={subjectFolders}
+            chapterFolders={chapterFolders}
+          />
+        </Suspense>
       )}
 
       {/* 2. Device Testing Waiting Room */}
       {selectedClassForWaiting && (
-        <LiveWaitingRoomModal
-          isOpen={true}
-          liveClass={selectedClassForWaiting}
-          onClose={() => setSelectedClassForWaiting(null)}
-          onEnterClassroom={handleEnterClassroomFromWaiting}
-        />
+        <Suspense fallback={<ModalLazyFallback />}>
+          <LiveWaitingRoomModal
+            isOpen={true}
+            liveClass={selectedClassForWaiting}
+            onClose={() => setSelectedClassForWaiting(null)}
+            onEnterClassroom={handleEnterClassroomFromWaiting}
+          />
+        </Suspense>
       )}
 
       {/* 3. Live Video Classroom Modal */}
       {selectedClassForRoom && (
-        <LiveClassroomModal
-          isOpen={true}
-          liveClass={selectedClassForRoom}
-          initialAudioEnabled={initialAudioState}
-          initialVideoEnabled={initialVideoState}
-          onClose={() => {
-            void exitLiveFullscreenAndLandscape();
-            setSelectedClassForRoom(null);
-          }}
-          onClassEnded={() => {
-            void exitLiveFullscreenAndLandscape();
-            const endedCls = markClassEndedLocally(selectedClassForRoom);
-            setSelectedClassForReplay(endedCls);
-            setSelectedClassForRoom(null);
-          }}
-        />
+        <Suspense fallback={<ModalLazyFallback />}>
+          <LiveClassroomModal
+            isOpen={true}
+            liveClass={selectedClassForRoom}
+            initialAudioEnabled={initialAudioState}
+            initialVideoEnabled={initialVideoState}
+            onClose={() => {
+              void exitLiveFullscreenAndLandscape();
+              setSelectedClassForRoom(null);
+            }}
+            onClassEnded={() => {
+              void exitLiveFullscreenAndLandscape();
+              const endedCls = markClassEndedLocally(selectedClassForRoom);
+              openReplayWithUrl(endedCls);
+              setSelectedClassForRoom(null);
+            }}
+          />
+        </Suspense>
       )}
 
-      {/* 4. Dedicated Full-Page Replay Class Experience (Replaces bulky Post-Class Hub modal) */}
+      {/* 4. Dedicated Full-Page Replay Class Experience */}
       {selectedClassForReplay && !runningQuiz && !viewingMaterial && (
-        <ReplayClassPage
-          liveClass={selectedClassForReplay}
-          relatedMaterials={matchLectureMaterials(selectedClassForReplay, materials)}
-          assignedQuiz={matchAssignedQuiz(selectedClassForReplay, quizzes)}
-          quizAttempts={(() => {
-            const q = matchAssignedQuiz(selectedClassForReplay, quizzes);
-            return q ? quizAttempts.filter((a) => a.quizId === q.id) : [];
-          })()}
-          quizDraft={(() => {
-            const q = matchAssignedQuiz(selectedClassForReplay, quizzes);
-            return q ? quizDrafts[q.id] || null : null;
-          })()}
-          onStartQuiz={(quiz) => setRunningQuiz(quiz)}
-          onViewQuizResult={(quiz) => setResultQuiz(quiz)}
-          onOpenMaterial={(mat) => setViewingMaterial(mat)}
-          onWatchProgressUpdated={handleWatchProgressUpdated}
-          onClose={() => setSelectedClassForReplay(null)}
-        />
+        <Suspense fallback={<ModalLazyFallback />}>
+          <ReplayClassPage
+            liveClass={selectedClassForReplay}
+            relatedMaterials={matchLectureMaterials(selectedClassForReplay, materials)}
+            assignedQuiz={matchAssignedQuiz(selectedClassForReplay, quizzes)}
+            quizAttempts={(() => {
+              const q = matchAssignedQuiz(selectedClassForReplay, quizzes);
+              return q ? quizAttempts.filter((a) => a.quizId === q.id) : [];
+            })()}
+            quizDraft={(() => {
+              const q = matchAssignedQuiz(selectedClassForReplay, quizzes);
+              return q ? quizDrafts[q.id] || null : null;
+            })()}
+            onStartQuiz={(quiz) => setRunningQuiz(quiz)}
+            onViewQuizResult={(quiz) => setResultQuiz(quiz)}
+            onOpenMaterial={(mat) => setViewingMaterial(mat)}
+            onWatchProgressUpdated={handleWatchProgressUpdated}
+            onDeleteRecording={
+              isTeacher
+                ? (target) => setPendingDeleteAction({ mode: 'recording', cls: target })
+                : undefined
+            }
+            onDeleteClass={
+              isTeacher
+                ? (target) => setPendingDeleteAction({ mode: 'class', cls: target })
+                : undefined
+            }
+            onClose={closeReplayWithUrl}
+          />
+        </Suspense>
       )}
 
       {/* 5. Full-Page Assigned Quiz Runner */}
       {runningQuiz && (
-        <TestRunnerPage
-          quiz={runningQuiz}
-          initialAnswers={quizDrafts[runningQuiz.id]?.answers}
-          initialIndex={quizDrafts[runningQuiz.id]?.currentIndex}
-          onDraftChange={
-            onSaveQuizDraft
-              ? (answers, idx) => onSaveQuizDraft(runningQuiz.id, answers, idx)
-              : undefined
-          }
-          onClose={() => setRunningQuiz(null)}
-          onComplete={handleQuizComplete}
-        />
+        <Suspense fallback={<ModalLazyFallback />}>
+          <TestRunnerPage
+            quiz={runningQuiz}
+            initialAnswers={quizDrafts[runningQuiz.id]?.answers}
+            initialIndex={quizDrafts[runningQuiz.id]?.currentIndex}
+            onDraftChange={
+              onSaveQuizDraft
+                ? (answers, idx) => onSaveQuizDraft(runningQuiz.id, answers, idx)
+                : undefined
+            }
+            onClose={() => setRunningQuiz(null)}
+            onComplete={handleQuizComplete}
+          />
+        </Suspense>
       )}
 
       {/* 6. Quiz Result History Modal */}
@@ -1126,13 +1469,85 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
 
       {/* 7. Full-Screen PDF Material Viewer */}
       {viewingMaterial && viewingMaterial.fileUrl && (
-        <PdfViewerPage
-          url={viewingMaterial.fileUrl}
-          title={viewingMaterial.title}
-          subtitle={`${viewingMaterial.subject} · ${viewingMaterial.chapter}`}
-          fileName={viewingMaterial.fileName}
-          onClose={() => setViewingMaterial(null)}
-        />
+        <Suspense fallback={<ModalLazyFallback />}>
+          <PdfViewerPage
+            url={viewingMaterial.fileUrl}
+            title={viewingMaterial.title}
+            subtitle={`${viewingMaterial.subject} · ${viewingMaterial.chapter}`}
+            fileName={viewingMaterial.fileName}
+            onClose={() => setViewingMaterial(null)}
+          />
+        </Suspense>
+      )}
+
+      {/* 8. In-App Confirmation Modal for Delete Recording / Delete Class */}
+      {pendingDeleteAction && (
+        <div
+          className="fixed inset-0 z-[150] bg-slate-950/65 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => !deletingBusy && setPendingDeleteAction(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3.5">
+              <div
+                className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${
+                  pendingDeleteAction.mode === 'recording'
+                    ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                    : 'bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-300'
+                }`}
+              >
+                {pendingDeleteAction.mode === 'recording' ? (
+                  <VideoOff className="w-5 h-5" />
+                ) : (
+                  <Trash2 className="w-5 h-5" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                  {pendingDeleteAction.mode === 'recording'
+                    ? 'Delete recording video?'
+                    : 'Delete entire class?'}
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">
+                  {pendingDeleteAction.mode === 'recording'
+                    ? `This will permanently remove the video file from "${pendingDeleteAction.cls.title}". The lecture card and notes remain saved.`
+                    : `This will permanently delete "${pendingDeleteAction.cls.title}" and its recording file for everyone. This cannot be undone.`}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={deletingBusy}
+                onClick={() => setPendingDeleteAction(null)}
+                className="h-10 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingBusy}
+                onClick={() => void handleConfirmDeleteAction()}
+                className={`h-10 px-4 rounded-xl text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+                  pendingDeleteAction.mode === 'recording'
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-rose-600 hover:bg-rose-700'
+                }`}
+              >
+                {deletingBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {deletingBusy
+                    ? 'Deleting...'
+                    : pendingDeleteAction.mode === 'recording'
+                    ? 'Remove Video'
+                    : 'Delete Class'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -28,7 +28,6 @@ interface CommunityGroupRecord {
   classLevel: string;
   termsAndConditions: string;
   chatEnabled: boolean;
-  repliesEnabled: boolean;
   bannedKeywords: string[];
   createdBy: string;
   createdByName: string;
@@ -209,8 +208,9 @@ export function registerCommunityChatRoutes(deps: {
   dataDir: string;
   resolveRequesterRole: (req: Request) => ResolvedActor;
   resolveRequesterClassLevel?: (req: Request) => string;
+  resolveRequesterClassLevels?: (req: Request) => string[] | 'all';
 }) {
-  const { app, dataDir, resolveRequesterRole, resolveRequesterClassLevel } = deps;
+  const { app, dataDir, resolveRequesterRole, resolveRequesterClassLevel, resolveRequesterClassLevels } = deps;
   const storeFile = path.join(dataDir, 'community_store.json');
 
   const createInitialStore = (): CommunityStore => {
@@ -225,7 +225,6 @@ export function registerCommunityChatRoutes(deps: {
           classLevel: 'All Classes',
           termsAndConditions: DEFAULT_TERMS,
           chatEnabled: true,
-          repliesEnabled: true,
           bannedKeywords: [],
           createdBy: 'system',
           createdByName: 'Edunova Admin',
@@ -354,20 +353,40 @@ export function registerCommunityChatRoutes(deps: {
   const isPrivileged = (actor: ResolvedActor) => actor.role === 'admin' || actor.role === 'teacher';
   const getGroup = (groupId: string) => store.groups.find((g) => g.id === groupId) || null;
 
-  const getActorClass = (req: Request, actor: ResolvedActor): string => {
+  type ActorClassScope = 'all' | string[];
+
+  const getActorClass = (req: Request, actor: ResolvedActor): ActorClassScope => {
     if (actor.role === 'admin') return 'all';
+    if (resolveRequesterClassLevels) {
+      const fromMulti = resolveRequesterClassLevels(req);
+      if (fromMulti === 'all') return 'all';
+      if (Array.isArray(fromMulti) && fromMulti.length > 0) {
+        const normed = Array.from(
+          new Set(fromMulti.map((c) => normalizeCommunityClass(c)).filter(Boolean))
+        );
+        if (normed.includes('all')) return 'all';
+        return normed;
+      }
+      // Teachers with zero active assignments fail closed rather than trusting query params
+      if (actor.role === 'teacher') return [];
+    }
     const fromSession = resolveRequesterClassLevel ? resolveRequesterClassLevel(req) : '';
-    if (fromSession) return normalizeCommunityClass(fromSession);
+    if (fromSession) {
+      const n = normalizeCommunityClass(fromSession);
+      return n === 'all' ? 'all' : n ? [n] : [];
+    }
+    if (actor.role === 'teacher') return [];
     const fromParam = cleanText(req.query?.classLevel ?? req.body?.classLevel, 40);
-    return normalizeCommunityClass(fromParam);
+    const n = normalizeCommunityClass(fromParam);
+    if (!n) return [];
+    return n === 'all' ? 'all' : [n];
   };
 
-  const canAccessGroup = (group: CommunityGroupRecord, actor: ResolvedActor, actorClass: string): boolean => {
-    if (actor.role === 'admin') return true;
+  const canAccessGroup = (group: CommunityGroupRecord, actor: ResolvedActor, actorClass: ActorClassScope): boolean => {
+    if (actor.role === 'admin' || actorClass === 'all') return true;
     const gClass = normalizeCommunityClass(group.classLevel);
     if (!gClass || gClass === 'all') return true;
-    if (!actorClass) return false;
-    return gClass === actorClass;
+    return actorClass.includes(gClass);
   };
 
   const isItemVisibleToClass = (
@@ -375,17 +394,40 @@ export function registerCommunityChatRoutes(deps: {
     itemUserId: string,
     groupClass: string,
     actor: ResolvedActor,
-    actorClass: string
+    actorClass: ActorClassScope
   ): boolean => {
-    if (actor.role === 'admin') return true;
+    if (actor.role === 'admin' || actorClass === 'all') return true;
     if (itemUserId === 'system') return true;
     const iClass = normalizeCommunityClass(itemClass);
     const gClass = normalizeCommunityClass(groupClass);
     if (iClass === 'all') return true;
-    if (iClass) return Boolean(actorClass && iClass === actorClass);
+    if (iClass) return actorClass.includes(iClass);
     // Legacy items without classLevel inherit group class; inside All Classes groups hide from other classes
-    if (gClass && gClass !== 'all') return Boolean(actorClass && gClass === actorClass);
+    if (gClass && gClass !== 'all') return actorClass.includes(gClass);
     return false;
+  };
+
+  const resolveWriteClassLabel = (
+    req: Request,
+    group: CommunityGroupRecord,
+    actor: ResolvedActor,
+    actorClass: ActorClassScope
+  ): string => {
+    if (normalizeCommunityClass(group.classLevel) !== 'all') {
+      return formatCommunityClassLabel(group.classLevel);
+    }
+    const requestedRaw = cleanText(req.body?.classLevel, 40);
+    const requestedNorm = normalizeCommunityClass(requestedRaw);
+    if (actor.role === 'admin' || actorClass === 'all') {
+      return formatCommunityClassLabel(requestedRaw || 'All Classes');
+    }
+    if (requestedNorm && actorClass.includes(requestedNorm)) {
+      return formatCommunityClassLabel(requestedRaw);
+    }
+    if (actorClass.length > 0) {
+      return formatCommunityClassLabel(actorClass[0]);
+    }
+    return 'All Classes';
   };
 
   const formatGroupForUser = (g: CommunityGroupRecord, userId: string) => {
@@ -479,9 +521,9 @@ export function registerCommunityChatRoutes(deps: {
       .filter((g) => !deletedGroupIds.includes(g.id) && canAccessGroup(g, actor, actorClass))
       .slice()
       .sort((a, b) => {
-        if (actor.role !== 'admin' && actorClass && actorClass !== 'all') {
-          const aExact = normalizeCommunityClass(a.classLevel) === actorClass ? 1 : 0;
-          const bExact = normalizeCommunityClass(b.classLevel) === actorClass ? 1 : 0;
+        if (actor.role !== 'admin' && actorClass !== 'all' && actorClass.length > 0) {
+          const aExact = actorClass.includes(normalizeCommunityClass(a.classLevel)) ? 1 : 0;
+          const bExact = actorClass.includes(normalizeCommunityClass(b.classLevel)) ? 1 : 0;
           if (aExact !== bExact) return bExact - aExact;
         }
         return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
@@ -534,7 +576,8 @@ export function registerCommunityChatRoutes(deps: {
       const name = cleanText(g?.name, 80);
       if (!id || !name || deletedGroups.has(id)) continue;
       const gClass = formatCommunityClassLabel(g?.classLevel || 'All Classes');
-      if (actor.role === 'teacher' && actorClass && actorClass !== 'all' && normalizeCommunityClass(gClass) !== actorClass) {
+      const normG = normalizeCommunityClass(gClass);
+      if (actor.role === 'teacher' && actorClass !== 'all' && normG !== 'all' && !actorClass.includes(normG)) {
         continue;
       }
       const existing = getGroup(id);
@@ -547,7 +590,6 @@ export function registerCommunityChatRoutes(deps: {
           classLevel: gClass,
           termsAndConditions: cleanText(g?.termsAndConditions, 2500) || DEFAULT_TERMS,
           chatEnabled: g?.chatEnabled !== false,
-          repliesEnabled: g?.repliesEnabled !== false,
           bannedKeywords: Array.isArray(g?.bannedKeywords)
             ? g.bannedKeywords.map((k) => cleanText(k, 40).toLowerCase()).filter(Boolean).slice(0, 50)
             : [],
@@ -651,14 +693,22 @@ export function registerCommunityChatRoutes(deps: {
       return res.status(400).json({ error: 'Group name must be at least 2 characters.' });
     }
     const description = cleanText(req.body?.description, 320);
-    const teacherClass = actor.role === 'teacher' ? getActorClass(req, actor) : '';
-    const classLevel =
-      actor.role === 'teacher' && teacherClass && teacherClass !== 'all'
-        ? formatCommunityClassLabel(teacherClass)
-        : formatCommunityClassLabel(req.body?.classLevel || 'All Classes');
+    const teacherScope: ActorClassScope = actor.role === 'teacher' ? getActorClass(req, actor) : 'all';
+    const requestedClassRaw = cleanText(req.body?.classLevel, 40);
+    const requestedClassNorm = normalizeCommunityClass(requestedClassRaw);
+    let classLevel = formatCommunityClassLabel(requestedClassRaw || 'All Classes');
+    if (actor.role === 'teacher' && teacherScope !== 'all') {
+      if (teacherScope.length === 0) {
+        return res.status(403).json({ error: 'No classes are currently assigned to your teacher account.' });
+      }
+      if (requestedClassNorm && teacherScope.includes(requestedClassNorm)) {
+        classLevel = formatCommunityClassLabel(requestedClassRaw);
+      } else {
+        classLevel = formatCommunityClassLabel(teacherScope[0]);
+      }
+    }
     const termsAndConditions = cleanText(req.body?.termsAndConditions, 2500) || DEFAULT_TERMS;
     const chatEnabled = req.body?.chatEnabled !== false;
-    const repliesEnabled = req.body?.repliesEnabled !== false;
     const rawKeywords = Array.isArray(req.body?.bannedKeywords)
       ? req.body.bannedKeywords
       : typeof req.body?.bannedKeywords === 'string'
@@ -678,7 +728,6 @@ export function registerCommunityChatRoutes(deps: {
       classLevel,
       termsAndConditions,
       chatEnabled,
-      repliesEnabled,
       bannedKeywords,
       createdBy: actor.uid,
       createdByName: actor.name || (actor.role === 'admin' ? 'Admin' : 'Teacher'),
@@ -738,9 +787,6 @@ export function registerCommunityChatRoutes(deps: {
     if (typeof req.body?.chatEnabled === 'boolean') {
       group.chatEnabled = req.body.chatEnabled;
     }
-    if (typeof req.body?.repliesEnabled === 'boolean') {
-      group.repliesEnabled = req.body.repliesEnabled;
-    }
     if (req.body?.bannedKeywords !== undefined) {
       const rawKeywords = Array.isArray(req.body.bannedKeywords)
         ? req.body.bannedKeywords
@@ -774,7 +820,7 @@ export function registerCommunityChatRoutes(deps: {
     delete store.violations[id];
     addTombstone('deletedGroupIds', id);
     saveStore();
-    return res.json({ ok: true, deletedId: id });
+    return res.json({ ok: true, deletedId: id, deletedGroupIds: store.deletedGroupIds || [] });
   });
 
   // Fetch full group workspace data (strictly filtered by class)
@@ -879,9 +925,6 @@ export function registerCommunityChatRoutes(deps: {
     if (!text) return res.status(400).json({ error: 'Message text cannot be empty.' });
 
     const replyToId = typeof req.body?.replyToId === 'string' && req.body.replyToId.trim() ? req.body.replyToId.trim() : null;
-    if (replyToId && !group.repliesEnabled && !privileged) {
-      return res.status(403).json({ error: 'Replies are currently turned off by the group admin.' });
-    }
 
     if (actor.role !== 'admin') {
       const violationTerm = detectViolation(text, group.bannedKeywords || []);
@@ -905,12 +948,7 @@ export function registerCommunityChatRoutes(deps: {
       }
     }
 
-    const msgClass =
-      normalizeCommunityClass(group.classLevel) !== 'all'
-        ? formatCommunityClassLabel(group.classLevel)
-        : actor.role === 'admin'
-          ? formatCommunityClassLabel(req.body?.classLevel || 'All Classes')
-          : formatCommunityClassLabel(actorClass || 'All Classes');
+    const msgClass = resolveWriteClassLabel(req, group, actor, actorClass);
     const msg: CommunityMessageRecord = {
       id: `cmsg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       groupId: group.id,
@@ -1001,12 +1039,7 @@ export function registerCommunityChatRoutes(deps: {
       }
     }
 
-    const postClass =
-      normalizeCommunityClass(group.classLevel) !== 'all'
-        ? formatCommunityClassLabel(group.classLevel)
-        : actor.role === 'admin'
-          ? formatCommunityClassLabel(req.body?.classLevel || 'All Classes')
-          : formatCommunityClassLabel(actorClass || 'All Classes');
+    const postClass = resolveWriteClassLabel(req, group, actor, actorClass);
     const post: CommunityPostRecord = {
       id: `cpost_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       groupId: group.id,
@@ -1130,9 +1163,7 @@ export function registerCommunityChatRoutes(deps: {
     if (!privileged && group.blockedMembers.some((b) => b.userId === userId)) {
       return res.status(403).json({ error: 'You are blocked from commenting in this group.', terminated: true });
     }
-    if (!privileged && !group.repliesEnabled) {
-      return res.status(403).json({ error: 'Comments/replies are currently turned off by the group admin.' });
-    }
+
     if (!privileged && !group.acceptedTermsBy.includes(userId)) {
       return res.status(403).json({ error: 'Please accept the group Terms & Conditions first.', requiresTerms: true });
     }
@@ -1306,12 +1337,7 @@ export function registerCommunityChatRoutes(deps: {
         return res.status(403).json({ error: `Account blocked for violating Terms & Conditions (${violationTerm}).`, terminated: true });
       }
     }
-    const ttClass =
-      normalizeCommunityClass(group.classLevel) !== 'all'
-        ? formatCommunityClassLabel(group.classLevel)
-        : actor.role === 'admin'
-          ? formatCommunityClassLabel(req.body?.classLevel || 'All Classes')
-          : formatCommunityClassLabel(actorClass || 'All Classes');
+    const ttClass = resolveWriteClassLabel(req, group, actor, actorClass);
     const entry: CommunityTimetableRecord = {
       id: `ctt_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       groupId: group.id,
@@ -1405,5 +1431,51 @@ export function registerCommunityChatRoutes(deps: {
     group.updatedAt = new Date().toISOString();
     saveStore();
     return res.json({ group: formatGroupForUser(group, actor.uid) });
+  });
+
+  // Admin/Teacher aggregated reports & violations across accessible groups
+  app.get('/api/community/reports', (req: Request, res: Response) => {
+    const actor = resolveRequesterRole(req);
+    const actorClass = getActorClass(req, actor);
+    if (!isPrivileged(actor)) {
+      return res.status(403).json({ error: 'Only admins and teachers can view moderation reports.' });
+    }
+    const reports: Array<{
+      id: string;
+      groupId: string;
+      groupName: string;
+      groupClassLevel: string;
+      userId: string;
+      userName: string;
+      userRole: string;
+      excerpt: string;
+      matchedTerm: string;
+      actionTaken: 'auto_blocked' | 'reported';
+      createdAt: string;
+      isBlocked: boolean;
+    }> = [];
+    for (const group of store.groups) {
+      if (!canAccessGroup(group, actor, actorClass)) continue;
+      const blockedSet = new Set((group.blockedMembers || []).map((b) => b.userId));
+      const list = store.violations[group.id] || [];
+      for (const v of list) {
+        reports.push({
+          id: v.id,
+          groupId: group.id,
+          groupName: group.name,
+          groupClassLevel: group.classLevel,
+          userId: v.userId,
+          userName: v.userName,
+          userRole: v.userRole,
+          excerpt: v.excerpt,
+          matchedTerm: v.matchedTerm,
+          actionTaken: v.actionTaken,
+          createdAt: v.createdAt,
+          isBlocked: blockedSet.has(v.userId),
+        });
+      }
+    }
+    reports.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+    return res.json({ ok: true, reports });
   });
 }

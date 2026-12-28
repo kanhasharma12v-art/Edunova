@@ -28,6 +28,8 @@ interface StudentDashboardProps {
   doubts: Doubt[];
   liveClasses?: LiveClass[];
   mistakes?: MistakeItem[];
+  subjectFoldersCount?: number;
+  materialsCount?: number;
   stats: {
     doubtsAsked: number;
     doubtsSolved: number;
@@ -76,6 +78,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   doubts,
   liveClasses = [],
   mistakes = [],
+  subjectFoldersCount = 0,
+  materialsCount = 0,
   stats,
 }) => {
   const { userProfile } = useAuth();
@@ -393,6 +397,81 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             </button>
           ))}
         </div>
+
+        {/* Connected Study Snapshot — 1 unified glass bar linking every study area */}
+        <div className="glass-panel rounded-2xl grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-200/60 dark:divide-indigo-300/12 overflow-hidden tabular-nums">
+          <button
+            type="button"
+            onClick={() => onNavigateTab('live')}
+            className="p-3.5 sm:p-4 text-left hover:bg-white/60 dark:hover:bg-slate-800/40 transition-colors cursor-pointer group"
+          >
+            <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              Live &amp; Upcoming
+            </span>
+            <span className="mt-0.5 flex items-baseline justify-between gap-2">
+              <span className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">
+                {activeLiveClass ? 1 + upcomingLiveClasses.length : upcomingLiveClasses.length}
+              </span>
+              <span className="text-[11px] font-semibold text-blue-600 dark:text-sky-400 group-hover:translate-x-0.5 transition-transform">
+                Open →
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigateTab('doubts')}
+            className="p-3.5 sm:p-4 text-left hover:bg-white/60 dark:hover:bg-slate-800/40 transition-colors cursor-pointer group"
+          >
+            <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              Doubts Solved
+            </span>
+            <span className="mt-0.5 flex items-baseline justify-between gap-2">
+              <span className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">
+                {stats.doubtsSolved}/{stats.doubtsAsked}
+              </span>
+              <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                {resolutionPercent}%
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigateTab('learn')}
+            className="p-3.5 sm:p-4 text-left hover:bg-white/60 dark:hover:bg-slate-800/40 transition-colors cursor-pointer group"
+          >
+            <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              Library Items
+            </span>
+            <span className="mt-0.5 flex items-baseline justify-between gap-2">
+              <span className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">
+                {materialsCount}
+              </span>
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                {subjectFoldersCount} subj
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenAITutor(undefined, 'quiz')}
+            className="p-3.5 sm:p-4 text-left hover:bg-white/60 dark:hover:bg-slate-800/40 transition-colors cursor-pointer group"
+          >
+            <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              Quizzes &amp; Cards
+            </span>
+            <span className="mt-0.5 flex items-baseline justify-between gap-2">
+              <span className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">
+                {stats.quizzesAttempted}
+              </span>
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                {stats.flashcardsReviewed} cards
+              </span>
+            </span>
+          </button>
+        </div>
       </section>
 
       {/* 5. MAIN 2-COLUMN WORKSPACE: Recent Doubts + Live Schedule */}
@@ -518,13 +597,13 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                         </p>
                       </div>
                       <span
-                        className={`text-[11px] font-bold px-2.5 py-1 rounded-full shrink-0 whitespace-nowrap ${
+                        className={`text-xs font-semibold shrink-0 whitespace-nowrap tabular-nums ${
                           streaming
-                            ? 'bg-rose-500 text-white shadow-sm shadow-rose-500/40'
-                            : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-sky-300 tabular-nums'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-blue-600 dark:text-sky-400'
                         }`}
                       >
-                        {streaming ? 'LIVE' : formatScheduledTime(cls.scheduledStartAt)}
+                        {streaming ? 'Live Now' : formatScheduledTime(cls.scheduledStartAt)}
                       </span>
                     </button>
                   );

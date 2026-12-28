@@ -308,14 +308,7 @@ export const LiveControlSheet: React.FC<LiveControlSheetProps> = ({
                 </>
               ) : null}
 
-              {hasRemoteScreenShare || screenShareEnabled ? (
-                <ControlTile
-                  icon={<Eye className="w-5 h-5" />}
-                  label={viewingSharedScreen ? 'Hide Screen' : 'View Screen'}
-                  active={viewingSharedScreen}
-                  onClick={() => runAndClose(onToggleViewSharedScreen)}
-                />
-              ) : null}
+
 
               <ControlTile
                 icon={<FolderDown className="w-5 h-5" />}
@@ -349,12 +342,7 @@ export const LiveControlSheet: React.FC<LiveControlSheetProps> = ({
                 Host Controls
               </p>
               <div className="grid grid-cols-3 gap-2">
-                <ControlTile
-                  icon={screenShareEnabled ? <MonitorOff className="w-5 h-5" /> : <Monitor className="w-5 h-5" />}
-                  label={screenShareEnabled ? 'Stop Share' : 'Share Screen'}
-                  active={screenShareEnabled}
-                  onClick={() => runAndClose(onToggleScreenShare)}
-                />
+
                 {onToggleRecording ? (
                   <ControlTile
                     icon={

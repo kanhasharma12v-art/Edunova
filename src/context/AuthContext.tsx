@@ -44,6 +44,9 @@ interface AuthContextType {
     stream?: 'PCM' | 'PCB' | 'PCMB';
     photoURL?: string;
   }) => Promise<{ success: boolean; error?: string }>;
+  continueWithCode: (
+    code: string
+  ) => Promise<{ success: boolean; role?: UserRole; error?: string; remainingAttempts?: number }>;
   loginWithRoleCode: (
     role: 'teacher' | 'admin',
     code: string
@@ -66,8 +69,6 @@ interface AuthContextType {
   ) => Promise<{ success: boolean; error?: string; message?: string; assignment?: TeacherAssignment; codeStatus?: string }>;
   selectAssignment: (assignmentId: string) => Promise<{ success: boolean; error?: string }>;
   refreshAssignments: () => Promise<void>;
-  createAppHandoffCode: () => Promise<{ success: boolean; code?: string; expiresInSeconds?: number; error?: string }>;
-  redeemAppHandoffCode: (code: string) => Promise<{ success: boolean; error?: string }>;
   signOut: () => Promise<void>;
 }
 
@@ -598,6 +599,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setAuthError(null);
       setAuthErrorCode(null);
 
+      // Ensure any prior Firebase Auth session is cleanly settled before opening a new popup
       const user = await loginWithGoogle();
 
       safeStorageRemove(SESSION_TOKEN_KEY);
@@ -751,6 +753,95 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const message = err?.message || 'Failed to save student profile. Please try again.';
       setAuthError(message);
       return { success: false, error: message };
+    }
+  };
+
+  // Unified Fast Access Code Login ("Continue") — server strictly determines role (admin / teacher / student)
+  const continueWithCode = async (
+    code: string
+  ): Promise<{ success: boolean; role?: UserRole; error?: string; remainingAttempts?: number }> => {
+    const cleanCode = code.trim();
+    if (!cleanCode) {
+      return { success: false, error: 'Please enter your access code.' };
+    }
+    roleLoginInProgressRef.current = true;
+    try {
+      setAuthError(null);
+      const res = await fetchWithRetry(
+        '/api/auth/continue-code',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ code: cleanCode }),
+        },
+        0,
+        10000
+      );
+
+      const { okJson, data } = await safeReadJson(res);
+      if (!okJson || !data) {
+        const errMsg =
+          res.status === 502 || res.status === 503 || res.status === 504
+            ? 'Server is restarting. Please try again in a moment.'
+            : 'Unable to verify code right now. Please try again.';
+        setAuthError(errMsg);
+        return { success: false, error: errMsg };
+      }
+
+      if (
+        !res.ok ||
+        !data.success ||
+        !data.token ||
+        !data.userProfile ||
+        (data.role !== 'admin' && data.role !== 'teacher' && data.role !== 'student')
+      ) {
+        const errMsg = data.error || 'Invalid access code.';
+        setAuthError(errMsg);
+        return { success: false, error: errMsg, remainingAttempts: data.remainingAttempts };
+      }
+
+      if (currentUser) {
+        void logoutUser().catch(() => {});
+        setCurrentUser(null);
+      }
+
+      const verifiedRole: UserRole = data.role;
+      safeStorageSet(SESSION_TOKEN_KEY, data.token);
+      safeStorageSet(SESSION_ROLE_KEY, verifiedRole);
+      setSessionToken(data.token);
+      setUserProfile(data.userProfile);
+      setRole(verifiedRole);
+      setNeedsOnboarding(false);
+
+      if (verifiedRole === 'teacher') {
+        applyAssignmentSnapshot(data.assignments, data.activeAssignmentId, data.permissionStatus);
+      } else {
+        setTeacherAssignments([]);
+        setActiveAssignment(null);
+        setPermissionStatus('active');
+      }
+
+      // Background Firestore sync only when a Firebase Auth user is active (never triggers PERMISSION_DENIED)
+      if (auth.currentUser) {
+        setDoc(doc(db, 'users', data.userProfile.id), data.userProfile, { merge: true }).catch(() => {});
+        if (verifiedRole === 'admin') {
+          setDoc(doc(db, 'admins', data.userProfile.id), { role: 'admin', active: true }, { merge: true }).catch(() => {});
+        }
+      }
+
+      return { success: true, role: verifiedRole };
+    } catch (err: any) {
+      const errMsg =
+        err?.name === 'AbortError'
+          ? 'Verification timed out. Please check your connection and try again.'
+          : 'Unable to reach verification server. Please try again.';
+      setAuthError(errMsg);
+      return { success: false, error: errMsg };
+    } finally {
+      roleLoginInProgressRef.current = false;
     }
   };
 
@@ -916,12 +1007,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Verified Owner Google Account -> Admin Console direct sign-in
   const enterAdminAsOwner = async (): Promise<{ success: boolean; error?: string }> => {
-    if (!currentUser) {
+    const fbUser = currentUser || auth.currentUser;
+    if (!fbUser) {
       return { success: false, error: 'Please sign in with your owner Google account first.' };
     }
     roleLoginInProgressRef.current = true;
     try {
-      const idToken = await currentUser.getIdToken();
+      const idToken = await fbUser.getIdToken();
       const res = await fetchWithRetry(
         '/api/auth/owner-admin-login',
         {
@@ -1195,14 +1287,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
 
-      // Sign out of Firebase Auth
-      if (currentUser) {
+      // Always sign out of Firebase Auth even if React state had drifted
+      if (currentUser || auth.currentUser) {
         await logoutUser();
       }
+      googleLoginInProgressRef.current = false;
 
       // Clear storage safely
       safeStorageRemove(SESSION_TOKEN_KEY);
       safeStorageRemove(SESSION_ROLE_KEY);
+      safeStorageRemove('edunova_google_redirect_pending_ts');
       safeStorageRemove('studyflow_persona');
       safeStorageRemove('studyflow_auth_entered');
       safeSessionRemove(SESSION_CLASS_PICKED_KEY);
@@ -1223,111 +1317,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setLoading(false);
     }
   };
-
-  const createAppHandoffCode = async (): Promise<{
-    success: boolean;
-    code?: string;
-    expiresInSeconds?: number;
-    error?: string;
-  }> => {
-    try {
-      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      const tok = sessionToken || safeStorageGet(SESSION_TOKEN_KEY);
-      if (tok) headers.Authorization = `Bearer ${tok}`;
-      const res = await fetch('/api/auth/app-handoff', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          idToken: idToken || undefined,
-          displayName: userProfile?.displayName || auth.currentUser?.displayName || undefined,
-          photoURL: userProfile?.photoURL || auth.currentUser?.photoURL || undefined,
-          grade: userProfile?.grade || undefined,
-          stream: userProfile?.stream || undefined,
-          onboarded: Boolean(userProfile?.onboarded && userProfile?.grade),
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.code) {
-        return { success: false, error: data?.error || 'Could not generate app sync code.' };
-      }
-      return { success: true, code: data.code, expiresInSeconds: data.expiresInSeconds };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Could not reach server.' };
-    }
-  };
-
-  const redeemAppHandoffCode = async (code: string): Promise<{ success: boolean; error?: string }> => {
-    const clean = String(code || '').replace(/\D/g, '').slice(0, 6);
-    if (clean.length !== 6) {
-      return { success: false, error: 'Please enter the 6-digit app sync code.' };
-    }
-    try {
-      const res = await fetch('/api/auth/app-handoff/redeem', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: clean }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.token || !data?.user) {
-        return { success: false, error: data?.error || 'Sync code invalid or expired.' };
-      }
-      const nextRole = (data.user.role || 'student') as UserRole;
-      safeStorageSet(SESSION_TOKEN_KEY, data.token);
-      safeStorageSet(SESSION_ROLE_KEY, nextRole);
-      setSessionToken(data.token);
-
-      let cachedProfile: Partial<UserProfile> | null = null;
-      const rawCached = safeStorageGet(`edunova_cached_profile_${data.user.uid}`);
-      if (rawCached) {
-        try { cachedProfile = JSON.parse(rawCached) as UserProfile; } catch { cachedProfile = null; }
-      }
-      const resolvedGrade = data.user.grade || cachedProfile?.grade || undefined;
-      const resolvedStream = data.user.stream || cachedProfile?.stream || undefined;
-      const resolvedOnboarded =
-        nextRole !== 'student' ? true : Boolean(resolvedGrade && (data.user.onboarded || cachedProfile?.onboarded));
-
-      const syncedProfile: UserProfile = {
-        ...(cachedProfile || {}),
-        id: data.user.uid,
-        email: data.user.email || '',
-        displayName: data.user.displayName || cachedProfile?.displayName || 'Student',
-        ...(data.user.photoURL ? { photoURL: data.user.photoURL } : {}),
-        ...(resolvedGrade ? { grade: resolvedGrade } : {}),
-        ...(resolvedStream ? { stream: resolvedStream } : {}),
-        role: nextRole,
-        onboarded: resolvedOnboarded,
-        createdAt: cachedProfile?.createdAt || new Date().toISOString(),
-      };
-      safeStorageSet(`edunova_cached_profile_${data.user.uid}`, JSON.stringify(syncedProfile));
-      setUserProfile(syncedProfile);
-      setRole(nextRole);
-      setNeedsOnboarding(nextRole === 'student' && !resolvedOnboarded);
-      setAuthError(null);
-      setAuthErrorCode(null);
-      setLoading(false);
-      return { success: true };
-    } catch (err: any) {
-      return { success: false, error: err?.message || 'Failed to redeem app sync code.' };
-    }
-  };
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const params = new URLSearchParams(window.location.search);
-      const code = params.get('app_handoff');
-      if (code && /^\d{6}$/.test(code.trim())) {
-        params.delete('app_handoff');
-        const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
-        window.history.replaceState({}, '', nextUrl);
-        void redeemAppHandoffCode(code.trim());
-      }
-    } catch {
-      // ignore URL parsing errors
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   return (
     <AuthContext.Provider
@@ -1352,6 +1341,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         signInWithGoogle,
         signInWithGoogleRedirect,
         completeStudentOnboarding,
+        continueWithCode,
         loginWithRoleCode,
         setupAdminPassword,
         enterAdminAsOwner,
@@ -1359,8 +1349,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         verifyAssignmentCode,
         selectAssignment,
         refreshAssignments,
-        createAppHandoffCode,
-        redeemAppHandoffCode,
         signOut: handleSignOut,
       }}
     >

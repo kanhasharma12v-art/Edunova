@@ -1,3 +1,5 @@
+import { auth } from './firebase';
+
 export interface UploadProgressCallback {
   (progress: number): void;
 }
@@ -11,24 +13,34 @@ export interface UploadMediaOptions {
   allowLocalPreviewFallback?: boolean;
 }
 
-function getAuthToken(): string {
+async function getAuthToken(): Promise<string> {
   try {
-    return localStorage.getItem('edunova_session_token') || '';
+    const sess = localStorage.getItem('edunova_session_token') || '';
+    if (sess) return sess;
   } catch {
-    return '';
+    // ignore storage errors
   }
+  try {
+    if (auth.currentUser) {
+      return await auth.currentUser.getIdToken();
+    }
+  } catch {
+    // ignore token errors
+  }
+  return '';
 }
 
-function uploadWithXhr(
+async function uploadWithXhr(
   payload: string,
   onProgress?: UploadProgressCallback,
   signal?: AbortSignal
 ): Promise<{ status: number; ok: boolean; body: any }> {
+  const token = await getAuthToken();
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/upload/media', true);
+    xhr.withCredentials = true;
     xhr.setRequestHeader('Content-Type', 'application/json');
-    const token = getAuthToken();
     if (token) {
       xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     }

@@ -40,6 +40,28 @@ export interface SetSquareState {
   size: number;
 }
 
+export interface SpotlightState {
+  x: number; // percentage 0..100
+  y: number; // percentage 0..100
+  radius: number;
+  shape: 'circle' | 'band';
+}
+
+export interface CurtainState {
+  revealPct: number;
+  fromTop: boolean;
+}
+
+export interface TimerSyncState {
+  mode: 'countdown' | 'stopwatch';
+  secondsVal: number;
+  configuredSeconds: number;
+  running: boolean;
+  alarmActive?: boolean;
+  x?: number;
+  y?: number;
+}
+
 /** Converts screen pointer delta into local container delta when CSS-rotated 90deg clockwise. */
 export function mapRotatedDelta(
   screenDx: number,
@@ -123,6 +145,7 @@ interface InteractiveRulerProps {
   onChange: (next: RulerState) => void;
   onClose: () => void;
   forceRotated?: boolean;
+  readOnly?: boolean;
 }
 
 export const InteractiveRuler: React.FC<InteractiveRulerProps> = ({
@@ -130,6 +153,7 @@ export const InteractiveRuler: React.FC<InteractiveRulerProps> = ({
   onChange,
   onClose,
   forceRotated,
+  readOnly = false,
 }) => {
   const dragRef = useRef<{
     mode: 'move' | 'rotate' | 'resize';
@@ -211,14 +235,14 @@ export const InteractiveRuler: React.FC<InteractiveRulerProps> = ({
         transform: `rotate(${state.angle}deg)`,
         touchAction: 'none',
       }}
-      className="z-30 select-none pointer-events-auto"
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
+      className={`z-30 select-none ${readOnly ? 'pointer-events-none opacity-95' : 'pointer-events-auto'}`}
+      onPointerMove={readOnly ? undefined : handlePointerMove}
+      onPointerUp={readOnly ? undefined : handlePointerUp}
+      onPointerCancel={readOnly ? undefined : handlePointerUp}
     >
       <div
-        onPointerDown={(e) => handlePointerDown(e, 'move')}
-        className="w-full h-full rounded-md border border-amber-500/70 bg-amber-50/90 shadow-xl cursor-grab active:cursor-grabbing relative overflow-hidden"
+        onPointerDown={readOnly ? undefined : (e) => handlePointerDown(e, 'move')}
+        className={`w-full h-full rounded-md border border-amber-500/70 bg-amber-50/90 shadow-xl ${readOnly ? '' : 'cursor-grab active:cursor-grabbing'} relative overflow-hidden`}
       >
         {/* Top cm/mm ticks */}
         <svg
@@ -285,46 +309,51 @@ export const InteractiveRuler: React.FC<InteractiveRulerProps> = ({
           </span>
         </div>
 
-        {/* Close */}
-        <button
-          type="button"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            onClose();
-          }}
-          className="absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center shadow hover:bg-rose-700 cursor-pointer"
-          title="Close Ruler"
-        >
-          <X className="w-3.5 h-3.5" />
-        </button>
+        {/* Close & Resize (Teacher only) */}
+        {!readOnly && (
+          <>
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onClose();
+              }}
+              className="absolute right-1 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center shadow hover:bg-rose-700 cursor-pointer"
+              title="Close Ruler"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
 
-        {/* Resize Handle */}
-        <button
-          type="button"
-          onPointerDown={(e) => handlePointerDown(e, 'resize')}
-          className="absolute right-8 top-1/2 -translate-y-1/2 w-5 h-6 rounded bg-amber-600/80 text-white flex items-center justify-center cursor-ew-resize hover:bg-amber-700"
-          title="Resize Ruler Length"
-        >
-          <GripHorizontal className="w-3 h-3" />
-        </button>
+            <button
+              type="button"
+              onPointerDown={(e) => handlePointerDown(e, 'resize')}
+              className="absolute right-8 top-1/2 -translate-y-1/2 w-5 h-6 rounded bg-amber-600/80 text-white flex items-center justify-center cursor-ew-resize hover:bg-amber-700"
+              title="Resize Ruler Length"
+            >
+              <GripHorizontal className="w-3 h-3" />
+            </button>
+          </>
+        )}
       </div>
 
-      {/* Rotate Handle floating past the right edge */}
-      <button
-        type="button"
-        onPointerDown={(e) => handlePointerDown(e, 'rotate')}
-        className="w-7 h-7 rounded-full bg-indigo-600 border-2 border-white text-white shadow-lg flex items-center justify-center cursor-grab active:cursor-grabbing hover:bg-indigo-700"
-        style={{
-          position: 'absolute',
-          right: '-34px',
-          top: '50%',
-          transform: 'translateY(-50%)',
-        }}
-        title="Rotate Ruler (snaps to 30°/45°/60°/90°)"
-      >
-        <RotateCw className="w-3.5 h-3.5" />
-      </button>
+      {/* Rotate Handle floating past the right edge (Teacher only) */}
+      {!readOnly && (
+        <button
+          type="button"
+          onPointerDown={(e) => handlePointerDown(e, 'rotate')}
+          className="w-7 h-7 rounded-full bg-indigo-600 border-2 border-white text-white shadow-lg flex items-center justify-center cursor-grab active:cursor-grabbing hover:bg-indigo-700"
+          style={{
+            position: 'absolute',
+            right: '-34px',
+            top: '50%',
+            transform: 'translateY(-50%)',
+          }}
+          title="Rotate Ruler (snaps to 30°/45°/60°/90°)"
+        >
+          <RotateCw className="w-3.5 h-3.5" />
+        </button>
+      )}
     </div>
   );
 };
@@ -335,6 +364,7 @@ interface InteractiveProtractorProps {
   onChange: (next: ProtractorState) => void;
   onClose: () => void;
   forceRotated?: boolean;
+  readOnly?: boolean;
 }
 
 export const InteractiveProtractor: React.FC<InteractiveProtractorProps> = ({
@@ -342,6 +372,7 @@ export const InteractiveProtractor: React.FC<InteractiveProtractorProps> = ({
   onChange,
   onClose,
   forceRotated,
+  readOnly = false,
 }) => {
   const dragRef = useRef<{
     mode: 'move' | 'rotate';
@@ -477,30 +508,33 @@ export const InteractiveProtractor: React.FC<InteractiveProtractorProps> = ({
         </text>
       </svg>
 
-      {/* Close */}
-      <button
-        type="button"
-        onPointerDown={(e) => e.stopPropagation()}
-        onClick={(e) => {
-          e.stopPropagation();
-          onClose();
-        }}
-        className="absolute left-1/2 -translate-x-1/2 top-1/2 w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center shadow hover:bg-rose-700 cursor-pointer"
-        title="Close Protractor"
-      >
-        <X className="w-3.5 h-3.5" />
-      </button>
+      {/* Close & Rotate (Teacher only) */}
+      {!readOnly && (
+        <>
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onClose();
+            }}
+            className="absolute left-1/2 -translate-x-1/2 top-1/2 w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center shadow hover:bg-rose-700 cursor-pointer"
+            title="Close Protractor"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
 
-      {/* Rotate handle */}
-      <button
-        type="button"
-        onPointerDown={(e) => handlePointerDown(e, 'rotate')}
-        className="w-7 h-7 rounded-full bg-sky-600 border-2 border-white text-white shadow-lg flex items-center justify-center cursor-grab active:cursor-grabbing hover:bg-sky-700"
-        style={{ position: 'absolute', right: '-14px', top: `${r - 14}px` }}
-        title="Rotate Protractor"
-      >
-        <RotateCw className="w-3.5 h-3.5" />
-      </button>
+          <button
+            type="button"
+            onPointerDown={(e) => handlePointerDown(e, 'rotate')}
+            className="w-7 h-7 rounded-full bg-sky-600 border-2 border-white text-white shadow-lg flex items-center justify-center cursor-grab active:cursor-grabbing hover:bg-sky-700"
+            style={{ position: 'absolute', right: '-14px', top: `${r - 14}px` }}
+            title="Rotate Protractor"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+          </button>
+        </>
+      )}
     </div>
   );
 };
@@ -511,6 +545,7 @@ interface InteractiveSetSquareProps {
   onChange: (next: SetSquareState) => void;
   onClose: () => void;
   forceRotated?: boolean;
+  readOnly?: boolean;
 }
 
 export const InteractiveSetSquare: React.FC<InteractiveSetSquareProps> = ({
@@ -518,6 +553,7 @@ export const InteractiveSetSquare: React.FC<InteractiveSetSquareProps> = ({
   onChange,
   onClose,
   forceRotated,
+  readOnly = false,
 }) => {
   const dragRef = useRef<{
     mode: 'move' | 'rotate';
@@ -603,28 +639,32 @@ export const InteractiveSetSquare: React.FC<InteractiveSetSquareProps> = ({
         <text x={s - 38} y={s - 8} fontSize="9" fontWeight="700" fill="#065f46">45°</text>
       </svg>
 
-      <button
-        type="button"
-        onPointerDown={(e) => e.stopPropagation()}
-        onClick={(e) => {
-          e.stopPropagation();
-          onClose();
-        }}
-        className="w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center shadow hover:bg-rose-700 cursor-pointer"
-        style={{ position: 'absolute', left: `${s * 0.28}px`, bottom: `${s * 0.22}px` }}
-        title="Close Set Square"
-      >
-        <X className="w-3.5 h-3.5" />
-      </button>
-      <button
-        type="button"
-        onPointerDown={(e) => handlePointerDown(e, 'rotate')}
-        className="w-7 h-7 rounded-full bg-emerald-600 border-2 border-white text-white shadow-lg flex items-center justify-center cursor-grab active:cursor-grabbing hover:bg-emerald-700"
-        style={{ position: 'absolute', right: '-10px', bottom: '-10px' }}
-        title="Rotate Set Square"
-      >
-        <RotateCw className="w-3.5 h-3.5" />
-      </button>
+      {!readOnly && (
+        <>
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onClose();
+            }}
+            className="w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center shadow hover:bg-rose-700 cursor-pointer"
+            style={{ position: 'absolute', left: `${s * 0.28}px`, bottom: `${s * 0.22}px` }}
+            title="Close Set Square"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onPointerDown={(e) => handlePointerDown(e, 'rotate')}
+            className="w-7 h-7 rounded-full bg-emerald-600 border-2 border-white text-white shadow-lg flex items-center justify-center cursor-grab active:cursor-grabbing hover:bg-emerald-700"
+            style={{ position: 'absolute', right: '-10px', bottom: '-10px' }}
+            title="Rotate Set Square"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+          </button>
+        </>
+      )}
     </div>
   );
 };
@@ -633,94 +673,130 @@ export const InteractiveSetSquare: React.FC<InteractiveSetSquareProps> = ({
 interface SpotlightMaskProps {
   onClose: () => void;
   forceRotated?: boolean;
+  readOnly?: boolean;
+  state?: SpotlightState;
+  onChange?: (next: SpotlightState) => void;
 }
 
-export const SpotlightMask: React.FC<SpotlightMaskProps> = ({ onClose, forceRotated }) => {
-  const [pos, setPos] = useState({ x: 50, y: 50 }); // percentage
-  const [radius, setRadius] = useState(115);
-  const [shape, setShape] = useState<'circle' | 'band'>('circle');
+export const SpotlightMask: React.FC<SpotlightMaskProps> = ({
+  onClose,
+  forceRotated,
+  readOnly = false,
+  state,
+  onChange,
+}) => {
+  const [localPos, setLocalPos] = useState({ x: state?.x ?? 50, y: state?.y ?? 50 }); // percentage
+  const [localRadius, setLocalRadius] = useState(state?.radius ?? 115);
+  const [localShape, setLocalShape] = useState<'circle' | 'band'>(state?.shape ?? 'circle');
+  const pos = readOnly && state ? { x: state.x, y: state.y } : localPos;
+  const radius = readOnly && state ? state.radius : localRadius;
+  const shape = readOnly && state ? state.shape : localShape;
   const containerRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
 
+  const emit = useCallback(
+    (next: SpotlightState) => {
+      setLocalPos({ x: next.x, y: next.y });
+      setLocalRadius(next.radius);
+      setLocalShape(next.shape);
+      onChange?.(next);
+    },
+    [onChange]
+  );
+
   const updateFromClient = useCallback(
     (clientX: number, clientY: number) => {
+      if (readOnly) return;
       const rect = containerRef.current?.getBoundingClientRect();
       if (!rect) return;
       const local = clientToLocalCoords(clientX, clientY, rect, forceRotated);
       const localW = forceRotated ? rect.height : rect.width;
       const localH = forceRotated ? rect.width : rect.height;
-      setPos({
-        x: Math.max(5, Math.min(95, (local.x / Math.max(1, localW)) * 100)),
-        y: Math.max(5, Math.min(95, (local.y / Math.max(1, localH)) * 100)),
-      });
+      const nx = Math.max(5, Math.min(95, (local.x / Math.max(1, localW)) * 100));
+      const ny = Math.max(5, Math.min(95, (local.y / Math.max(1, localH)) * 100));
+      emit({ x: Math.round(nx * 10) / 10, y: Math.round(ny * 10) / 10, radius: localRadius, shape: localShape });
     },
-    [forceRotated]
+    [forceRotated, readOnly, emit, localRadius, localShape]
   );
 
   return (
     <div
       ref={containerRef}
-      className="absolute inset-0 z-25 touch-none cursor-move"
+      className={`absolute inset-0 z-25 touch-none ${readOnly ? 'pointer-events-none' : 'cursor-move'}`}
       style={{
         background:
           shape === 'circle'
             ? `radial-gradient(circle ${radius}px at ${pos.x}% ${pos.y}%, transparent 0%, transparent 94%, rgba(2, 6, 23, 0.78) 100%)`
             : `linear-gradient(to bottom, rgba(2, 6, 23, 0.8) 0%, rgba(2, 6, 23, 0.8) calc(${pos.y}% - ${radius * 0.55}px), transparent calc(${pos.y}% - ${radius * 0.55}px), transparent calc(${pos.y}% + ${radius * 0.55}px), rgba(2, 6, 23, 0.8) calc(${pos.y}% + ${radius * 0.55}px), rgba(2, 6, 23, 0.8) 100%)`,
       }}
-      onPointerDown={(e) => {
-        e.stopPropagation();
-        draggingRef.current = true;
-        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-        updateFromClient(e.clientX, e.clientY);
-      }}
-      onPointerMove={(e) => {
-        if (!draggingRef.current) return;
-        e.stopPropagation();
-        updateFromClient(e.clientX, e.clientY);
-      }}
-      onPointerUp={(e) => {
-        draggingRef.current = false;
-        e.stopPropagation();
-      }}
+      onPointerDown={
+        readOnly
+          ? undefined
+          : (e) => {
+              e.stopPropagation();
+              draggingRef.current = true;
+              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+              updateFromClient(e.clientX, e.clientY);
+            }
+      }
+      onPointerMove={
+        readOnly
+          ? undefined
+          : (e) => {
+              if (!draggingRef.current) return;
+              e.stopPropagation();
+              updateFromClient(e.clientX, e.clientY);
+            }
+      }
+      onPointerUp={
+        readOnly
+          ? undefined
+          : (e) => {
+              draggingRef.current = false;
+              e.stopPropagation();
+            }
+      }
     >
-      <div
-        className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-slate-900/95 border border-white/15 rounded-full px-3 py-1.5 shadow-2xl text-white"
-        onPointerDown={(e) => e.stopPropagation()}
-      >
-        <Sun className="w-3.5 h-3.5 text-amber-400" />
-        <button
-          type="button"
-          onClick={() => setShape((s) => (s === 'circle' ? 'band' : 'circle'))}
-          className="p-1 rounded-full bg-white/10 hover:bg-white/20 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
-          title="Toggle Circle / Reading Band"
+      {!readOnly && (
+        <div
+          className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-slate-900/95 border border-white/15 rounded-full px-3 py-1.5 shadow-2xl text-white"
+          onPointerDown={(e) => e.stopPropagation()}
         >
-          {shape === 'circle' ? <Circle className="w-3 h-3" /> : <Square className="w-3 h-3" />}
-          {shape === 'circle' ? 'Circle' : 'Band'}
-        </button>
-        <button
-          type="button"
-          onClick={() => setRadius((r) => Math.max(55, r - 20))}
-          className="p-1 rounded-full bg-white/10 hover:bg-white/20 cursor-pointer"
-        >
-          <Minus className="w-3 h-3" />
-        </button>
-        <span className="text-[10px] font-mono w-8 text-center">{radius}</span>
-        <button
-          type="button"
-          onClick={() => setRadius((r) => Math.min(260, r + 20))}
-          className="p-1 rounded-full bg-white/10 hover:bg-white/20 cursor-pointer"
-        >
-          <Plus className="w-3 h-3" />
-        </button>
-        <button
-          type="button"
-          onClick={onClose}
-          className="p-1 rounded-full bg-rose-600 hover:bg-rose-500 text-white cursor-pointer"
-          title="Close Spotlight"
-        >
-          <X className="w-3 h-3" />
-        </button>
-      </div>
+          <Sun className="w-3.5 h-3.5 text-amber-400" />
+          <button
+            type="button"
+            onClick={() => emit({ x: localPos.x, y: localPos.y, radius: localRadius, shape: localShape === 'circle' ? 'band' : 'circle' })}
+            className="p-1 rounded-full bg-white/10 hover:bg-white/20 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+            title="Toggle Circle / Reading Band"
+          >
+            {shape === 'circle' ? <Circle className="w-3 h-3" /> : <Square className="w-3 h-3" />}
+            {shape === 'circle' ? 'Circle' : 'Band'}
+          </button>
+          <button
+            type="button"
+            onClick={() => emit({ x: localPos.x, y: localPos.y, radius: Math.max(55, localRadius - 20), shape: localShape })}
+            className="p-1 rounded-full bg-white/10 hover:bg-white/20 cursor-pointer"
+          >
+            <Minus className="w-3 h-3" />
+          </button>
+          <span className="text-[10px] font-mono w-8 text-center">{radius}</span>
+          <button
+            type="button"
+            onClick={() => emit({ x: localPos.x, y: localPos.y, radius: Math.min(260, localRadius + 20), shape: localShape })}
+            className="p-1 rounded-full bg-white/10 hover:bg-white/20 cursor-pointer"
+          >
+            <Plus className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded-full bg-rose-600 hover:bg-rose-500 text-white cursor-pointer"
+            title="Close Spotlight"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
     </div>
   );
 };
@@ -729,72 +805,89 @@ export const SpotlightMask: React.FC<SpotlightMaskProps> = ({ onClose, forceRota
 interface ScreenShadeCurtainProps {
   onClose: () => void;
   forceRotated?: boolean;
+  readOnly?: boolean;
+  state?: CurtainState;
+  onChange?: (next: CurtainState) => void;
 }
 
 export const ScreenShadeCurtain: React.FC<ScreenShadeCurtainProps> = ({
   onClose,
   forceRotated,
+  readOnly = false,
+  state,
+  onChange,
 }) => {
-  const [revealPct, setRevealPct] = useState(45); // percentage covered from bottom or top
-  const [fromTop, setFromTop] = useState(false);
+  const [localRevealPct, setLocalRevealPct] = useState(state?.revealPct ?? 45);
+  const [localFromTop, setLocalFromTop] = useState(state?.fromTop ?? false);
+  const revealPct = readOnly && state ? state.revealPct : localRevealPct;
+  const fromTop = readOnly && state ? state.fromTop : localFromTop;
   const containerRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
 
   const handleDrag = (clientX: number, clientY: number) => {
+    if (readOnly) return;
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect) return;
     const local = clientToLocalCoords(clientX, clientY, rect, forceRotated);
     const localH = forceRotated ? rect.width : rect.height;
     const yPct = Math.max(8, Math.min(92, (local.y / Math.max(1, localH)) * 100));
-    setRevealPct(fromTop ? yPct : 100 - yPct);
+    const nextPct = Math.round((localFromTop ? yPct : 100 - yPct) * 10) / 10;
+    setLocalRevealPct(nextPct);
+    onChange?.({ revealPct: nextPct, fromTop: localFromTop });
   };
 
   return (
     <div ref={containerRef} className="absolute inset-0 z-25 pointer-events-none">
       <div
-        className={`absolute inset-x-0 ${fromTop ? 'top-0' : 'bottom-0'} bg-gradient-to-b from-slate-900 to-slate-950/98 border-indigo-400/70 ${fromTop ? 'border-b-4' : 'border-t-4'} pointer-events-auto shadow-2xl flex items-center justify-center`}
+        className={`absolute inset-x-0 ${fromTop ? 'top-0' : 'bottom-0'} bg-gradient-to-b from-slate-900 to-slate-950/98 border-indigo-400/70 ${fromTop ? 'border-b-4' : 'border-t-4'} ${readOnly ? 'pointer-events-none' : 'pointer-events-auto'} shadow-2xl flex items-center justify-center`}
         style={{ height: `${revealPct}%` }}
       >
-        <div
-          onPointerDown={(e) => {
-            e.stopPropagation();
-            draggingRef.current = true;
-            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-          }}
-          onPointerMove={(e) => {
-            if (!draggingRef.current) return;
-            e.stopPropagation();
-            handleDrag(e.clientX, e.clientY);
-          }}
-          onPointerUp={(e) => {
-            draggingRef.current = false;
-            e.stopPropagation();
-          }}
-          className={`absolute ${fromTop ? 'bottom-0 translate-y-1/2' : 'top-0 -translate-y-1/2'} left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-indigo-600 text-white shadow-xl border border-indigo-300/60 cursor-ns-resize touch-none`}
-        >
-          <GripHorizontal className="w-4 h-4" />
-          <span className="text-[10px] font-bold">Drag Reveal</span>
-          <button
-            type="button"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={() => setFromTop((v) => !v)}
-            className="p-0.5 rounded bg-white/15 hover:bg-white/25 cursor-pointer"
-            title="Flip Curtain Side"
+        {!readOnly && (
+          <div
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              draggingRef.current = true;
+              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+            }}
+            onPointerMove={(e) => {
+              if (!draggingRef.current) return;
+              e.stopPropagation();
+              handleDrag(e.clientX, e.clientY);
+            }}
+            onPointerUp={(e) => {
+              draggingRef.current = false;
+              e.stopPropagation();
+            }}
+            className={`absolute ${fromTop ? 'bottom-0 translate-y-1/2' : 'top-0 -translate-y-1/2'} left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-indigo-600 text-white shadow-xl border border-indigo-300/60 cursor-ns-resize touch-none`}
           >
-            <ArrowUpDown className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={onClose}
-            className="p-0.5 rounded bg-rose-500 hover:bg-rose-600 cursor-pointer"
-            title="Close Screen Shade"
-          >
-            <X className="w-3 h-3" />
-          </button>
-        </div>
+            <GripHorizontal className="w-4 h-4" />
+            <span className="text-[10px] font-bold">Drag Reveal</span>
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => {
+                const next = !localFromTop;
+                setLocalFromTop(next);
+                onChange?.({ revealPct: localRevealPct, fromTop: next });
+              }}
+              className="p-0.5 rounded bg-white/15 hover:bg-white/25 cursor-pointer"
+              title="Flip Curtain Side"
+            >
+              <ArrowUpDown className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={onClose}
+              className="p-0.5 rounded bg-rose-500 hover:bg-rose-600 cursor-pointer"
+              title="Close Screen Shade"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
         <span className="text-[11px] font-bold text-slate-400 tracking-wide uppercase select-none">
-          Answer Hidden — Slide Curtain to Reveal
+          Answer Hidden — {readOnly ? 'Teacher Screen Shade' : 'Slide Curtain to Reveal'}
         </span>
       </div>
     </div>
@@ -805,26 +898,68 @@ export const ScreenShadeCurtain: React.FC<ScreenShadeCurtainProps> = ({
 interface TeachingTimerProps {
   onClose: () => void;
   forceRotated?: boolean;
+  readOnly?: boolean;
+  state?: TimerSyncState;
+  onSyncChange?: (next: TimerSyncState) => void;
+}
+
+let sharedTimerAudioCtx: AudioContext | null = null;
+
+function getOrUnlockTimerAudioCtx(): AudioContext | null {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!sharedTimerAudioCtx || sharedTimerAudioCtx.state === 'closed') {
+      sharedTimerAudioCtx = new AudioCtx();
+    }
+    if (sharedTimerAudioCtx.state === 'suspended') {
+      sharedTimerAudioCtx.resume().catch(() => {});
+    }
+    return sharedTimerAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+function playTimerTick(muted: boolean, isFinal = false) {
+  if (muted) return;
+  try {
+    const ctx = getOrUnlockTimerAudioCtx();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(isFinal ? 980 : 660, now);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.11, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.12);
+  } catch {
+    // Audio unavailable
+  }
 }
 
 function playToonToonAlarm(muted: boolean) {
   if (muted) return;
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    const ctx = getOrUnlockTimerAudioCtx();
+    if (!ctx) return;
     // Playful "toon - toon - toon - toon" chime melody (2 bars × 4 notes)
     const pattern = [
-      { freq: 880, offset: 0.0, dur: 0.16 },
-      { freq: 659.25, offset: 0.22, dur: 0.16 },
-      { freq: 880, offset: 0.44, dur: 0.16 },
-      { freq: 1046.5, offset: 0.66, dur: 0.28 },
-      { freq: 880, offset: 1.12, dur: 0.16 },
-      { freq: 659.25, offset: 1.34, dur: 0.16 },
-      { freq: 880, offset: 1.56, dur: 0.16 },
-      { freq: 1046.5, offset: 1.78, dur: 0.34 },
+      { freq: 880, offset: 0.0, dur: 0.18 },
+      { freq: 659.25, offset: 0.22, dur: 0.18 },
+      { freq: 880, offset: 0.44, dur: 0.18 },
+      { freq: 1046.5, offset: 0.66, dur: 0.3 },
+      { freq: 880, offset: 1.12, dur: 0.18 },
+      { freq: 659.25, offset: 1.34, dur: 0.18 },
+      { freq: 880, offset: 1.56, dur: 0.18 },
+      { freq: 1046.5, offset: 1.78, dur: 0.38 },
     ];
     const now = ctx.currentTime;
     pattern.forEach(({ freq, offset, dur }) => {
@@ -837,10 +972,10 @@ function playToonToonAlarm(muted: boolean) {
       overtone.frequency.setValueAtTime(freq * 2, now + offset);
 
       const overtoneGain = ctx.createGain();
-      overtoneGain.gain.setValueAtTime(0.03, now + offset);
+      overtoneGain.gain.setValueAtTime(0.05, now + offset);
 
       gain.gain.setValueAtTime(0.001, now + offset);
-      gain.gain.linearRampToValueAtTime(0.18, now + offset + 0.02);
+      gain.gain.linearRampToValueAtTime(0.28, now + offset + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.001, now + offset + dur);
 
       osc.connect(gain);
@@ -850,32 +985,49 @@ function playToonToonAlarm(muted: boolean) {
 
       osc.start(now + offset);
       overtone.start(now + offset);
-      osc.stop(now + offset + dur + 0.02);
-      overtone.stop(now + offset + dur + 0.02);
+      osc.stop(now + offset + dur + 0.03);
+      overtone.stop(now + offset + dur + 0.03);
     });
-    window.setTimeout(() => {
-      ctx.close().catch(() => {});
-    }, 2500);
   } catch {
     // Audio unavailable
   }
 }
 
-export const TeachingTimer: React.FC<TeachingTimerProps> = ({ onClose, forceRotated }) => {
-  const [mode, setMode] = useState<'countdown' | 'stopwatch'>('countdown');
-  const [configuredSeconds, setConfiguredSeconds] = useState(120);
-  const [secondsVal, setSecondsVal] = useState(120);
-  const [running, setRunning] = useState(false);
-  const [alarmActive, setAlarmActive] = useState(false);
+export const TeachingTimer: React.FC<TeachingTimerProps> = ({
+  onClose,
+  forceRotated,
+  readOnly = false,
+  state,
+  onSyncChange,
+}) => {
+  const [mode, setMode] = useState<'countdown' | 'stopwatch'>(state?.mode || 'countdown');
+  const [configuredSeconds, setConfiguredSeconds] = useState(state?.configuredSeconds ?? 120);
+  const [secondsVal, setSecondsVal] = useState(state?.secondsVal ?? 120);
+  const [running, setRunning] = useState(Boolean(state?.running));
+  const [alarmActive, setAlarmActive] = useState(Boolean(state?.alarmActive));
   const [muted, setMuted] = useState(false);
   const [editing, setEditing] = useState(false);
   const [minInput, setMinInput] = useState('2');
   const [secInput, setSecInput] = useState('0');
-  const [pos, setPos] = useState({ x: 80, y: 64 });
+  const [pos, setPos] = useState({ x: state?.x ?? 80, y: state?.y ?? 64 });
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const alarmIntervalRef = useRef<number | null>(null);
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
+
+  // Broadcast live timer state from teacher to students/replays
+  useEffect(() => {
+    if (readOnly || !onSyncChange) return;
+    onSyncChange({
+      mode,
+      secondsVal,
+      configuredSeconds,
+      running,
+      alarmActive,
+      x: Math.round(pos.x),
+      y: Math.round(pos.y),
+    });
+  }, [readOnly, onSyncChange, mode, secondsVal, configuredSeconds, running, alarmActive, pos.x, pos.y]);
 
   const stopAlarm = useCallback(() => {
     setAlarmActive(false);
@@ -892,7 +1044,7 @@ export const TeachingTimer: React.FC<TeachingTimerProps> = ({ onClose, forceRota
   }, []);
 
   useEffect(() => {
-    if (!running) return;
+    if (readOnly || !running) return;
     const id = window.setInterval(() => {
       setSecondsVal((prev) => {
         if (mode === 'stopwatch') {
@@ -917,11 +1069,60 @@ export const TeachingTimer: React.FC<TeachingTimerProps> = ({ onClose, forceRota
           }, 2600);
           return 0;
         }
-        return prev - 1;
+        const nextVal = prev - 1;
+        if (nextVal > 0 && nextVal <= 3) {
+          playTimerTick(mutedRef.current, nextVal === 1);
+        }
+        return nextVal;
       });
     }, 1000);
     return () => window.clearInterval(id);
-  }, [running, mode]);
+  }, [readOnly, running, mode]);
+
+  // Read-only student/replay view mirrors teacher's exact timer without local controls
+  if (readOnly && state) {
+    const rm = Math.floor(Math.max(0, state.secondsVal || 0) / 60);
+    const rs = Math.max(0, state.secondsVal || 0) % 60;
+    const rDone = state.mode === 'countdown' && (state.secondsVal || 0) === 0;
+    const rPct =
+      state.mode === 'countdown' && state.configuredSeconds > 0
+        ? Math.max(0, Math.min(100, (state.secondsVal / state.configuredSeconds) * 100))
+        : 100;
+    return (
+      <div
+        style={{
+          position: 'absolute',
+          left: `${state.x ?? 24}px`,
+          top: `${state.y ?? 56}px`,
+        }}
+        className={`pointer-events-none z-30 rounded-2xl border backdrop-blur-xl shadow-2xl px-3.5 py-2.5 select-none min-w-[148px] ${
+          state.alarmActive || rDone
+            ? 'bg-rose-950/90 border-rose-400/70'
+            : 'bg-slate-950/80 border-white/15'
+        } text-white`}
+      >
+        <div className="flex items-center justify-between gap-2 text-[9px] font-bold uppercase tracking-wider text-sky-300/90">
+          <span>{state.mode === 'stopwatch' ? 'Stopwatch' : 'Timer'}</span>
+          <span className={state.running ? 'text-emerald-400' : 'text-amber-300'}>
+            {rDone ? 'Done' : state.running ? 'Live' : 'Paused'}
+          </span>
+        </div>
+        <div className="text-2xl font-black font-mono tabular-nums tracking-tight leading-tight mt-0.5">
+          {String(rm).padStart(2, '0')}:{String(rs).padStart(2, '0')}
+        </div>
+        {state.mode === 'countdown' && (
+          <div className="mt-1.5 h-1 w-full rounded-full bg-white/15 overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all duration-300 ${
+                rDone ? 'bg-rose-400' : rPct <= 20 ? 'bg-amber-400' : 'bg-sky-400'
+              }`}
+              style={{ width: `${rPct}%` }}
+            />
+          </div>
+        )}
+      </div>
+    );
+  }
 
   const applyCustomDuration = () => {
     const rawM = Math.max(0, parseInt(minInput || '0', 10) || 0);
@@ -945,6 +1146,7 @@ export const TeachingTimer: React.FC<TeachingTimerProps> = ({ onClose, forceRota
   };
 
   const selectPreset = (preset: number) => {
+    getOrUnlockTimerAudioCtx();
     stopAlarm();
     setRunning(false);
     setMode('countdown');
@@ -1192,6 +1394,7 @@ export const TeachingTimer: React.FC<TeachingTimerProps> = ({ onClose, forceRota
           <button
             type="button"
             onClick={() => {
+              getOrUnlockTimerAudioCtx();
               stopAlarm();
               if (mode === 'countdown' && secondsVal === 0) setSecondsVal(configuredSeconds || 60);
               setRunning((r) => !r);

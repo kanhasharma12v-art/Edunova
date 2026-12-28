@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useRef } from 'react';
 import {
   collection,
   onSnapshot,
@@ -13,28 +13,13 @@ import {
 import { db } from './lib/firebase';
 import { matchesStudentClass, mergeLiveClassLists, normalizeClassLevel, SUBJECTS } from './lib/constants';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { ThemeProvider } from './context/ThemeContext';
+import { ThemeProvider, useTheme } from './context/ThemeContext';
 import { Navbar } from './components/Navbar';
 import { BottomNav, TabType } from './components/BottomNav';
+import { QuickJumpPalette } from './components/QuickJumpPalette';
 import { AuthEntryScreen } from './components/AuthEntryScreen';
 import { StudentOnboardingModal } from './components/StudentOnboardingModal';
-import { StudentDashboard } from './components/StudentDashboard';
-import { TeacherDashboard } from './components/TeacherDashboard';
-import { TeacherAccessGatePage } from './components/TeacherAccessGatePage';
-import { TeacherClassPickerPage } from './components/TeacherClassPickerPage';
-import { AdminDashboard } from './components/AdminDashboard';
-import { DoubtsView } from './components/DoubtsView';
-import { CommunityChatView } from './components/CommunityChatView';
-import { GoToAppBanner } from './components/GoToAppBanner';
 import { OfflineBanner } from './components/OfflineBanner';
-import { AITutorView } from './components/AITutorView';
-import { MaterialsView } from './components/MaterialsView';
-import { ProfileView } from './components/ProfileView';
-import { AskDoubtModal } from './components/AskDoubtModal';
-import { TeacherSolutionModal } from './components/TeacherSolutionModal';
-import { DoubtDetailModal } from './components/DoubtDetailModal';
-import { NotificationsModal } from './components/NotificationsModal';
-import { LiveClassesView } from './components/LiveClassesView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { GraduationCap } from 'lucide-react';
 import {
@@ -59,7 +44,84 @@ import {
   type QuizDraftRecord,
 } from './lib/replayClient';
 
+// Route-level & modal-level code splitting so each page loads on demand under heavy traffic
+const StudentDashboard = lazy(() =>
+  import('./components/StudentDashboard').then((m) => ({ default: m.StudentDashboard }))
+);
+const TeacherDashboard = lazy(() =>
+  import('./components/TeacherDashboard').then((m) => ({ default: m.TeacherDashboard }))
+);
+const TeacherAccessGatePage = lazy(() =>
+  import('./components/TeacherAccessGatePage').then((m) => ({ default: m.TeacherAccessGatePage }))
+);
+const TeacherClassPickerPage = lazy(() =>
+  import('./components/TeacherClassPickerPage').then((m) => ({ default: m.TeacherClassPickerPage }))
+);
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
+const DoubtsView = lazy(() =>
+  import('./components/DoubtsView').then((m) => ({ default: m.DoubtsView }))
+);
+const CommunityChatView = lazy(() =>
+  import('./components/CommunityChatView').then((m) => ({ default: m.CommunityChatView }))
+);
+const AITutorView = lazy(() =>
+  import('./components/AITutorView').then((m) => ({ default: m.AITutorView }))
+);
+const MaterialsView = lazy(() =>
+  import('./components/MaterialsView').then((m) => ({ default: m.MaterialsView }))
+);
+const ProfileView = lazy(() =>
+  import('./components/ProfileView').then((m) => ({ default: m.ProfileView }))
+);
+const LiveClassesView = lazy(() =>
+  import('./components/LiveClassesView').then((m) => ({ default: m.LiveClassesView }))
+);
+const AskDoubtModal = lazy(() =>
+  import('./components/AskDoubtModal').then((m) => ({ default: m.AskDoubtModal }))
+);
+const TeacherSolutionModal = lazy(() =>
+  import('./components/TeacherSolutionModal').then((m) => ({ default: m.TeacherSolutionModal }))
+);
+const DoubtDetailModal = lazy(() =>
+  import('./components/DoubtDetailModal').then((m) => ({ default: m.DoubtDetailModal }))
+);
+const NotificationsModal = lazy(() =>
+  import('./components/NotificationsModal').then((m) => ({ default: m.NotificationsModal }))
+);
+
+const TAB_PREFETCHERS: Partial<Record<TabType, () => Promise<unknown>>> = {
+  live: () => import('./components/LiveClassesView'),
+  learn: () => import('./components/MaterialsView'),
+  doubts: () => import('./components/DoubtsView'),
+  community: () => import('./components/CommunityChatView'),
+  ai: () => import('./components/AITutorView'),
+  profile: () => import('./components/ProfileView'),
+};
+
+function prefetchTabChunk(tab: TabType) {
+  const loader = TAB_PREFETCHERS[tab];
+  if (loader) {
+    loader().catch(() => {});
+  }
+}
+
+const DELETED_LIVE_CLASSES_STORAGE_KEY = 'edunova_deleted_live_classes_v1';
+
+const PageLoader: React.FC = () => (
+  <div className="min-h-[45vh] w-full flex flex-col items-center justify-center p-8 gap-3">
+    <div className="w-11 h-11 rounded-2xl hero-edunova text-white flex items-center justify-center shadow-md animate-pulse">
+      <GraduationCap className="w-5 h-5" />
+    </div>
+    <div className="w-32 h-1.5 rounded-full bg-slate-200/80 dark:bg-slate-800/80 overflow-hidden">
+      <div className="h-full w-2/3 rounded-full progress-shimmer" />
+    </div>
+  </div>
+);
+
 function MainApp() {
+  const { isDark, toggleTheme } = useTheme();
   const {
     userProfile,
     role,
@@ -71,6 +133,7 @@ function MainApp() {
     activeAssignment,
     hasSelectedClass,
     sessionToken,
+    selectAssignment,
   } = useAuth();
 
   // Navigation
@@ -143,6 +206,15 @@ function MainApp() {
       return new Set();
     }
   })());
+  const deletedLiveClassIdsRef = useRef<Set<string>>((() => {
+    try {
+      const raw = localStorage.getItem(DELETED_LIVE_CLASSES_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+    } catch {
+      return new Set();
+    }
+  })());
 
   // Modals
   const [isAskDoubtOpen, setIsAskDoubtOpen] = useState(false);
@@ -153,10 +225,48 @@ function MainApp() {
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
   const [autoOpenEditSubject, setAutoOpenEditSubject] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
+  const [isQuickJumpOpen, setIsQuickJumpOpen] = useState(false);
   const [isLiveClassroomOpen, setIsLiveClassroomOpen] = useState(false);
   const [reconnectTick, setReconnectTick] = useState(0);
   const [isLibraryFullScreen, setIsLibraryFullScreen] = useState(false);
   const [focusedMaterialId, setFocusedMaterialId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setIsQuickJumpOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const warm = () => {
+      prefetchTabChunk('live');
+      prefetchTabChunk('learn');
+      prefetchTabChunk('doubts');
+      prefetchTabChunk('community');
+      prefetchTabChunk('ai');
+      prefetchTabChunk('profile');
+    };
+    const idleWindow = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof idleWindow.requestIdleCallback === 'function') {
+      const id = idleWindow.requestIdleCallback(warm, { timeout: 2200 });
+      return () => {
+        if (typeof idleWindow.cancelIdleCallback === 'function') {
+          idleWindow.cancelIdleCallback(id);
+        }
+      };
+    }
+    const timer = globalThis.setTimeout(warm, 900);
+    return () => globalThis.clearTimeout(timer);
+  }, [isAuthenticated]);
   const [saveNotice, setSaveNotice] = useState<{ type: 'error' | 'info'; message: string } | null>(null);
   const saveNoticeTimerRef = useRef<number | null>(null);
 
@@ -469,11 +579,21 @@ function MainApp() {
       } catch {}
     };
 
-    // Live Classes listener merged with persisted server store (prevents disappearing scheduled classes on refresh)
+    // Live Classes listener merged with persisted server store & tombstones (prevents resurrection & clears last deleted class)
     let latestFsLive: LiveClass[] = [];
     let latestSrvLive: LiveClass[] = [];
+    const persistDeletedLiveIds = () => {
+      try {
+        localStorage.setItem(
+          DELETED_LIVE_CLASSES_STORAGE_KEY,
+          JSON.stringify(Array.from(deletedLiveClassIdsRef.current).slice(-500))
+        );
+      } catch {}
+    };
     const mergeLiveLists = (fsList: LiveClass[], srvList: LiveClass[]): LiveClass[] =>
-      mergeLiveClassLists(fsList, srvList);
+      mergeLiveClassLists(fsList, srvList).filter(
+        (item) => !deletedLiveClassIdsRef.current.has(String(item.id))
+      );
 
     const syncLiveClassesFromServer = async () => {
       try {
@@ -485,10 +605,19 @@ function MainApp() {
         if (!res.ok || !ct.includes('application/json')) return;
         const data = await res.json();
         if (cancelledSync) return;
-        latestSrvLive = Array.isArray(data?.liveClasses) ? data.liveClasses : [];
-        if (latestFsLive.length > 0 || latestSrvLive.length > 0) {
-          setLiveClasses(mergeLiveLists(latestFsLive, latestSrvLive));
+        if (Array.isArray(data?.deletedIds)) {
+          let changed = false;
+          for (const rawId of data.deletedIds) {
+            const id = String(rawId || '').trim();
+            if (id && !deletedLiveClassIdsRef.current.has(id)) {
+              deletedLiveClassIdsRef.current.add(id);
+              changed = true;
+            }
+          }
+          if (changed) persistDeletedLiveIds();
         }
+        latestSrvLive = Array.isArray(data?.liveClasses) ? data.liveClasses : [];
+        setLiveClasses(mergeLiveLists(latestFsLive, latestSrvLive));
       } catch {}
     };
 
@@ -508,9 +637,7 @@ function MainApp() {
           loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
         });
         latestFsLive = loaded;
-        if (latestFsLive.length > 0 || latestSrvLive.length > 0) {
-          setLiveClasses(mergeLiveLists(latestFsLive, latestSrvLive));
-        }
+        setLiveClasses(mergeLiveLists(latestFsLive, latestSrvLive));
       },
       () => {
         void syncLiveClassesFromServer();
@@ -1909,16 +2036,53 @@ function MainApp() {
         )
       : liveClasses;
 
+  const matchesTeacherSubjectFolder = (folder: { name?: string; subjectId?: string }, assignmentSubjectName: string, assignmentSubjectId: string) => {
+    const clean = (val: string) =>
+      val.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const canonical = (val: string) => {
+      const c = clean(val);
+      if (/\b(math|maths|mathematics)\b/.test(c)) return 'mathematics';
+      if (/\b(phy|physics)\b/.test(c)) return 'physics';
+      if (/\b(chem|chemistry)\b/.test(c)) return 'chemistry';
+      if (/\b(bio|biology)\b/.test(c)) return 'biology';
+      if (/\b(eng|english)\b/.test(c)) return 'english';
+      if (/\b(hin|hindi)\b/.test(c)) return 'hindi';
+      if (/\b(cs|comp|computer science|computer)\b/.test(c)) return 'computer science';
+      if (/\b(sst|social science|social studies)\b/.test(c)) return 'social science';
+      if (/\b(sci|science)\b/.test(c)) return 'science';
+      return c;
+    };
+    const fName = clean(folder.name || '');
+    const tName = clean(assignmentSubjectName || '');
+    const fId = clean(folder.subjectId || '');
+    const tId = clean(assignmentSubjectId || '');
+    if (!tName && !tId) return true;
+    if (fId && tId && fId === tId) return true;
+    const cf = canonical(fName);
+    const ct = canonical(tName || tId);
+    if (cf && ct && cf === ct) return true;
+    if (fName && tName && (fName === tName || fName.includes(tName) || tName.includes(fName))) {
+      return true;
+    }
+    return false;
+  };
+
   const scopedSubjectFoldersForRole =
     role === 'student'
       ? subjectFolders.filter((f) => matchesStudentClass(f.classLevels, studentGrade, { allowUnscoped: false }))
       : role === 'teacher' && activeAssignment
-      ? subjectFolders.filter((f) =>
-          matchesStudentClass(f.classLevels, activeClassLevelLower, {
+      ? subjectFolders.filter((f) => {
+          const classOk = matchesStudentClass(f.classLevels, activeClassLevelLower, {
             allowUnscoped: false,
             requireTargetClass: true,
-          })
-        )
+          });
+          if (!classOk) return false;
+          return matchesTeacherSubjectFolder(
+            f as { name?: string; subjectId?: string },
+            activeAssignment.subjectName || '',
+            activeAssignment.subjectId || ''
+          );
+        })
       : subjectFolders;
 
   const scopedSubjectFolderIds = new Set(scopedSubjectFoldersForRole.map((f) => f.id));
@@ -1926,6 +2090,30 @@ function MainApp() {
     role === 'student' || (role === 'teacher' && activeAssignment)
       ? chapterFolders.filter((c) => scopedSubjectFolderIds.has(c.subjectFolderId))
       : chapterFolders;
+
+  // All assigned classes' folders for multi-class teachers (used in full-screen Schedule & Upload pages)
+  const teacherMultiSubjectFolders =
+    role === 'teacher' && teacherAssignments.length > 0
+      ? subjectFolders.filter((f) =>
+          teacherAssignments.some((a) => {
+            const classOk = matchesStudentClass(f.classLevels, (a.classLevel || '').toLowerCase(), {
+              allowUnscoped: false,
+              requireTargetClass: true,
+            });
+            if (!classOk) return false;
+            return matchesTeacherSubjectFolder(
+              f as { name?: string; subjectId?: string },
+              a.subjectName || '',
+              a.subjectId || ''
+            );
+          })
+        )
+      : scopedSubjectFoldersForRole;
+  const teacherMultiSubjectFolderIds = new Set(teacherMultiSubjectFolders.map((f) => f.id));
+  const teacherMultiChapterFolders =
+    role === 'teacher' && teacherAssignments.length > 0
+      ? chapterFolders.filter((c) => teacherMultiSubjectFolderIds.has(c.subjectFolderId))
+      : scopedChapterFoldersForRole;
 
   const scopedMaterialsForRole =
     role === 'teacher' && activeAssignment
@@ -2203,17 +2391,23 @@ function MainApp() {
 
   // 4. Teacher Assignment Verification Gate (unassigned / suspended / revoked / expired)
   if (role === 'teacher' && !activeAssignment) {
-    return <TeacherAccessGatePage />;
+    return (
+      <Suspense fallback={<PageLoader />}>
+        <TeacherAccessGatePage />
+      </Suspense>
+    );
   }
 
   // 4b. Multi-Class Teacher Entry Picker (Class 9 / Class 10 / Class 11 / Class 12)
   if (role === 'teacher' && teacherAssignments.length > 1 && !hasSelectedClass) {
     return (
-      <TeacherClassPickerPage
-        doubts={doubts}
-        liveClasses={liveClasses}
-        onPicked={() => setCurrentTab('home')}
-      />
+      <Suspense fallback={<PageLoader />}>
+        <TeacherClassPickerPage
+          doubts={doubts}
+          liveClasses={liveClasses}
+          onPicked={() => setCurrentTab('home')}
+        />
+      </Suspense>
     );
   }
 
@@ -2224,13 +2418,13 @@ function MainApp() {
     (isLibraryFullScreen && currentTab === 'learn');
 
   return (
-    <div className="min-h-dvh edunova-canvas text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200">
+    <div className="min-h-dvh edunova-canvas text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200 overflow-x-clip">
       <OfflineBanner onReconnect={() => setReconnectTick((t) => t + 1)} />
-      <GoToAppBanner />
-      {/* 1. Header Navbar (hidden in fullscreen live classroom) */}
+      {/* 1. Header Navbar (hidden in fullscreen live classroom, library chapter, schedule/upload pages) */}
       {!hideAppChrome && (
         <Navbar
           onOpenNotifications={() => setIsNotificationsOpen(true)}
+          onOpenQuickJump={() => setIsQuickJumpOpen(true)}
           unreadNotificationsCount={unreadNotificationsCount}
         />
       )}
@@ -2239,11 +2433,12 @@ function MainApp() {
       <main
         className={
           hideAppChrome
-            ? 'flex-1 w-full p-0'
-            : 'flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-7'
+            ? 'flex-1 w-full p-0 min-w-0'
+            : 'flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-24 sm:pb-28 min-w-0'
         }
       >
         <div key={currentTab} className={hideAppChrome ? '' : 'animate-page-enter'}>
+        <Suspense fallback={<PageLoader />}>
         {currentTab === 'home' &&
           (role === 'admin' ? (
             <AdminDashboard
@@ -2294,6 +2489,9 @@ function MainApp() {
               onOpenLiveClass={() => setCurrentTab('live')}
               doubts={scopedDoubtsForRole}
               liveClasses={scopedLiveClassesForRole}
+              mistakes={mistakes}
+              subjectFoldersCount={scopedSubjectFoldersForRole.length}
+              materialsCount={scopedMaterialsForRole.length}
               stats={stats}
             />
           ))}
@@ -2302,8 +2500,8 @@ function MainApp() {
           <LiveClassesView
             onLiveSessionChange={setIsLiveClassroomOpen}
             onLiveClassesSync={setLiveClasses}
-            subjectFolders={scopedSubjectFoldersForRole}
-            chapterFolders={scopedChapterFoldersForRole}
+            subjectFolders={role === 'teacher' ? teacherMultiSubjectFolders : scopedSubjectFoldersForRole}
+            chapterFolders={role === 'teacher' ? teacherMultiChapterFolders : scopedChapterFoldersForRole}
             materials={scopedMaterialsForRole}
             quizzes={scopedQuizzesForRole}
             quizAttempts={quizAttempts}
@@ -2407,6 +2605,7 @@ function MainApp() {
             onRemoveBookmark={handleRemoveBookmark}
           />
         )}
+        </Suspense>
         </div>
       </main>
 
@@ -2419,78 +2618,123 @@ function MainApp() {
             if (tab !== 'learn') setIsLibraryFullScreen(false);
             setCurrentTab(tab);
           }}
+          onPrefetchTab={prefetchTabChunk}
           pendingDoubtsCount={pendingDoubtsCount}
           liveClassesCount={scopedLiveClassesForRole.filter((c) => c.status === 'LIVE' || (c.status as string) === 'live' || Boolean((c as any).isLive)).length}
         />
       )}
 
-      {/* 4. Global Modals */}
-      <AskDoubtModal
-        isOpen={isAskDoubtOpen}
-        onClose={() => setIsAskDoubtOpen(false)}
-        onSubmitDoubt={handleSubmitDoubt}
-        subjectFolders={scopedSubjectFoldersForRole}
-        chapterFolders={scopedChapterFoldersForRole}
-        initialMode={askDoubtMode}
+      <QuickJumpPalette
+        isOpen={isQuickJumpOpen}
+        onClose={() => setIsQuickJumpOpen(false)}
+        role={role}
+        subjectFolders={role === 'teacher' ? teacherMultiSubjectFolders : scopedSubjectFoldersForRole}
+        chapterFolders={role === 'teacher' ? teacherMultiChapterFolders : scopedChapterFoldersForRole}
+        liveClasses={scopedLiveClassesForRole}
+        doubts={scopedDoubtsForRole}
+        teacherAssignments={role === 'teacher' ? teacherAssignments : []}
+        activeAssignmentId={activeAssignment?.id || null}
+        isDark={isDark}
+        onNavigateTab={(tab) => {
+          if (tab !== 'live') setIsLiveClassroomOpen(false);
+          if (tab !== 'learn') setIsLibraryFullScreen(false);
+          setCurrentTab(tab);
+        }}
+        onOpenAskDoubt={handleOpenAskDoubt}
+        onOpenAITutor={(q, tab) => {
+          if (q) setAiInitialQuery(q);
+          setAiInitialTab(tab || 'doubt');
+          setCurrentTab('ai');
+        }}
+        onOpenDoubt={handleOpenDoubtDetail}
+        onOpenNotifications={() => setIsNotificationsOpen(true)}
+        onToggleTheme={toggleTheme}
+        onSwitchAssignment={role === 'teacher' ? selectAssignment : undefined}
       />
 
-      <TeacherSolutionModal
-        isOpen={isSolutionModalOpen}
-        doubt={selectedDoubtForSolution}
-        existingSolution={
-          selectedDoubtForSolution
-            ? solutions.find((s) => s.doubtId === selectedDoubtForSolution.id) || null
-            : null
-        }
-        onClose={() => {
-          setIsSolutionModalOpen(false);
-          setSelectedDoubtForSolution(null);
-        }}
-        onSubmitSolution={handleSubmitSolution}
-      />
+      {/* 4. Global Modals (loaded on demand when opened) */}
+      {isAskDoubtOpen && (
+        <Suspense fallback={null}>
+          <AskDoubtModal
+            isOpen={isAskDoubtOpen}
+            onClose={() => setIsAskDoubtOpen(false)}
+            onSubmitDoubt={handleSubmitDoubt}
+            subjectFolders={scopedSubjectFoldersForRole}
+            chapterFolders={scopedChapterFoldersForRole}
+            initialMode={askDoubtMode}
+          />
+        </Suspense>
+      )}
 
-      <DoubtDetailModal
-        isOpen={isDetailModalOpen}
-        doubt={selectedDoubtDetail}
-        solution={activeSolution}
-        onClose={() => {
-          setIsDetailModalOpen(false);
-          setSelectedDoubtDetail(null);
-          setAutoOpenEditSubject(false);
-        }}
-        onDeleteDoubt={handleDeleteDoubt}
-        onMarkHelpful={handleMarkHelpful}
-        onToggleBookmark={handleToggleBookmark}
-        isBookmarked={bookmarks.some((b) => b.itemId === selectedDoubtDetail?.id)}
-        onUpdateDoubtSubject={role === 'admin' ? handleUpdateDoubtSubject : undefined}
-        availableSubjects={availableSubjects}
-        autoOpenEditSubject={autoOpenEditSubject}
-      />
-
-      <NotificationsModal
-        isOpen={isNotificationsOpen}
-        onClose={() => setIsNotificationsOpen(false)}
-        notifications={scopedNotificationsForRole}
-        onMarkAllRead={(ids) => {
-          void persistNotificationsRead(ids);
-        }}
-        onSelectNotification={(notif) => {
-          if (!notif.read) {
-            void persistNotificationsRead([notif.id]);
-          }
-          setIsNotificationsOpen(false);
-          if (notif.relatedId) {
-            const matchedDoubt = scopedDoubtsForRole.find((d) => d.id === notif.relatedId);
-            if (matchedDoubt) {
-              if (role === 'teacher' && matchedDoubt.status === 'pending') {
-                handleSolveDoubt(matchedDoubt);
-              } else {
-                handleOpenDoubtDetail(matchedDoubt);
-              }
+      {isSolutionModalOpen && (
+        <Suspense fallback={null}>
+          <TeacherSolutionModal
+            isOpen={isSolutionModalOpen}
+            doubt={selectedDoubtForSolution}
+            existingSolution={
+              selectedDoubtForSolution
+                ? solutions.find((s) => s.doubtId === selectedDoubtForSolution.id) || null
+                : null
             }
-          }
-        }}
-      />
+            onClose={() => {
+              setIsSolutionModalOpen(false);
+              setSelectedDoubtForSolution(null);
+            }}
+            onSubmitSolution={handleSubmitSolution}
+          />
+        </Suspense>
+      )}
+
+      {isDetailModalOpen && (
+        <Suspense fallback={null}>
+          <DoubtDetailModal
+            isOpen={isDetailModalOpen}
+            doubt={selectedDoubtDetail}
+            solution={activeSolution}
+            onClose={() => {
+              setIsDetailModalOpen(false);
+              setSelectedDoubtDetail(null);
+              setAutoOpenEditSubject(false);
+            }}
+            onDeleteDoubt={handleDeleteDoubt}
+            onMarkHelpful={handleMarkHelpful}
+            onToggleBookmark={handleToggleBookmark}
+            isBookmarked={bookmarks.some((b) => b.itemId === selectedDoubtDetail?.id)}
+            onUpdateDoubtSubject={role === 'admin' ? handleUpdateDoubtSubject : undefined}
+            availableSubjects={availableSubjects}
+            autoOpenEditSubject={autoOpenEditSubject}
+          />
+        </Suspense>
+      )}
+
+      {isNotificationsOpen && (
+        <Suspense fallback={null}>
+          <NotificationsModal
+            isOpen={isNotificationsOpen}
+            onClose={() => setIsNotificationsOpen(false)}
+            notifications={scopedNotificationsForRole}
+            onMarkAllRead={(ids) => {
+              void persistNotificationsRead(ids);
+            }}
+            onSelectNotification={(notif) => {
+              if (!notif.read) {
+                void persistNotificationsRead([notif.id]);
+              }
+              setIsNotificationsOpen(false);
+              if (notif.relatedId) {
+                const matchedDoubt = scopedDoubtsForRole.find((d) => d.id === notif.relatedId);
+                if (matchedDoubt) {
+                  if (role === 'teacher' && matchedDoubt.status === 'pending') {
+                    handleSolveDoubt(matchedDoubt);
+                  } else {
+                    handleOpenDoubtDetail(matchedDoubt);
+                  }
+                }
+              }
+            }}
+          />
+        </Suspense>
+      )}
       {saveNotice && (
         <div
           role="alert"

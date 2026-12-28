@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Pen,
   Pencil,
@@ -98,6 +98,9 @@ import {
   type RulerState,
   type ProtractorState,
   type SetSquareState,
+  type SpotlightState,
+  type CurtainState,
+  type TimerSyncState,
 } from './WhiteboardTeachingOverlays';
 import {
   FloatingCalculatorWidget,
@@ -149,6 +152,80 @@ export interface BoardClassResource {
   fileType: string;
 }
 
+export interface TeacherPresenceOverlays {
+  ruler?: RulerState | null;
+  protractor?: ProtractorState | null;
+  setSquare?: SetSquareState | null;
+  spotlight?: SpotlightState | null;
+  curtain?: CurtainState | null;
+  timer?: TimerSyncState | null;
+  calculatorOpen?: boolean;
+  graphOpen?: boolean;
+  tableOpen?: boolean;
+  stickersOpen?: boolean;
+}
+
+export interface TeacherPresencePayload {
+  activeTool?: string;
+  activeToolLabel?: string;
+  activeColor?: string;
+  activeWidth?: number;
+  eraserMode?: 'stroke' | 'pixel';
+  eraserWidth?: number;
+  activePanel?: string | null;
+  activePageIndex?: number;
+  totalPages?: number;
+  zoom?: number;
+  panX?: number;
+  panY?: number;
+  focusZenMode?: boolean;
+  viewMode?: boolean;
+  activeBackground?: WhiteboardBackground;
+  teacherPipSize?: 'sm' | 'md' | 'lg';
+  teacherPipCorner?: 'br' | 'tr' | 'bl' | 'tl';
+  cursorX?: number;
+  cursorY?: number;
+  cursorDown?: boolean;
+  overlays?: TeacherPresenceOverlays;
+  updatedAt?: number;
+}
+
+function stripUndefinedDeep<T>(input: T): T {
+  if (input === null || input === undefined) return null as unknown as T;
+  if (typeof input === 'number') return (Number.isFinite(input) ? input : 0) as unknown as T;
+  if (typeof input !== 'object') return input;
+  if (Array.isArray(input)) {
+    return input.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(input as Record<string, any>)) {
+    if (v === undefined) continue;
+    out[k] = stripUndefinedDeep(v);
+  }
+  return out as T;
+}
+
+export function getActiveToolLabel(toolName?: string, eraserMode?: string): string {
+  const t = (toolName || 'pen').trim();
+  const low = t.toLowerCase();
+  if (low === 'eraser') return eraserMode === 'pixel' ? 'Pixel Eraser' : 'Stroke Eraser';
+  if (low === 'areaeraser') return 'Area Eraser';
+  if (low === 'select') return 'Select Lasso';
+  if (low === 'pan' || low === 'hand') return 'Pan Board';
+  if (low === 'highlighter') return 'Highlighter';
+  if (low === 'calligraphy') return 'Calligraphy';
+  if (low === 'finepen') return 'Fine Pen';
+  if (low === 'thickpen') return 'Thick Marker';
+  if (low === 'dashedline') return 'Dashed Line';
+  if (low === 'doublearrow') return 'Double Arrow';
+  if (low === 'rect') return 'Rectangle';
+  if (low === 'laser') return 'Laser Pointer';
+  if (low === 'note') return 'Sticky Note';
+  if (low === 'eyedropper') return 'Color Picker';
+  if (low === 'compass') return 'Compass';
+  return t.replace(/([A-Z])/g, ' $1').replace(/^./, (c) => c.toUpperCase()).trim();
+}
+
 export interface LiveWhiteboardProps {
   classId: string;
   subject?: string;
@@ -171,7 +248,12 @@ export interface LiveWhiteboardProps {
     zoom: number;
     pan: { x: number; y: number };
   }) => void;
+  onTeacherPresenceChange?: (presence: TeacherPresencePayload) => void;
   externalActivePanel?: string | null;
+  teacherPipSize?: 'sm' | 'md' | 'lg';
+  teacherPipCorner?: 'br' | 'tr' | 'bl' | 'tl';
+  sessionToken?: string | null;
+  actorRole?: string | null;
 }
 
 const MAX_PAGES = 30;
@@ -333,175 +415,81 @@ function getStyleGroupForTool(t: WhiteboardTool): StyleGroupKey {
   return 'pen';
 }
 
-/** Recognizes rough freehand strokes as clean geometric shapes (line, circle, rect, triangle). */
-function detectSmartShape(
-  el: WhiteboardElement
-): WhiteboardElement | null {
-  const pts = el.points;
-  if (!pts || pts.length < 6) return null;
+const CLOSED_FILLABLE_SHAPES = new Set<string>([
+  'rect',
+  'circle',
+  'triangle',
+  'rightTriangle',
+  'diamond',
+  'pentagon',
+  'hexagon',
+  'star',
+  'cylinder',
+]);
 
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  let pathLen = 0;
-  for (let i = 0; i < pts.length; i++) {
-    const p = pts[i];
-    if (p.x < minX) minX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y > maxY) maxY = p.y;
-    if (i > 0) pathLen += Math.hypot(p.x - pts[i - 1].x, p.y - pts[i - 1].y);
+/** Ray-casting point-in-polygon check for freehand lasso selection. */
+function pointInPolygon(pt: WhiteboardPoint, poly: WhiteboardPoint[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x, yi = poly[i].y;
+    const xj = poly[j].x, yj = poly[j].y;
+    const intersect =
+      yi > pt.y !== yj > pt.y &&
+      pt.x < ((xj - xi) * (pt.y - yi)) / (yj - yi || 1e-6) + xi;
+    if (intersect) inside = !inside;
   }
-  const w = maxX - minX;
-  const h = maxY - minY;
-  if (pathLen < 35) return null;
+  return inside;
+}
 
-  const first = pts[0];
-  const last = pts[pts.length - 1];
-  const endDist = Math.hypot(last.x - first.x, last.y - first.y);
-
-  // Straight line check
-  if (endDist > 30 && pathLen / Math.max(1, endDist) < 1.14) {
-    return {
-      ...el,
-      tool: 'line',
-      points: undefined,
-      x1: first.x,
-      y1: first.y,
-      x2: last.x,
-      y2: last.y,
-    };
+/** Check whether an element falls inside or intersects a drawn lasso region. */
+function doesElementMatchLasso(
+  el: WhiteboardElement,
+  poly: WhiteboardPoint[],
+  lassoBox: BBox
+): boolean {
+  if (el.tool === 'eraser' || el.tool === 'areaEraser' || el.hidden || el.locked) return false;
+  const box = getElementBounds(el);
+  if (!box) return false;
+  // Fast bounding-box rejection
+  if (box.x2 < lassoBox.x1 || box.x1 > lassoBox.x2 || box.y2 < lassoBox.y1 || box.y1 > lassoBox.y2) {
+    return false;
   }
-
-  // Closed shape check (start & end close relative to bounding box)
-  const diag = Math.hypot(w, h);
-  if (diag < 36 || endDist > diag * 0.42) return null;
-
-  // Circle / Ellipse check via radial variance
-  const cx = (minX + maxX) / 2;
-  const cy = (minY + maxY) / 2;
-  const rx = Math.max(1, w / 2);
-  const ry = Math.max(1, h / 2);
-  let sumDev = 0;
-  for (const p of pts) {
-    const nx = (p.x - cx) / rx;
-    const ny = (p.y - cy) / ry;
-    sumDev += Math.abs(Math.hypot(nx, ny) - 1);
-  }
-  const avgDev = sumDev / pts.length;
-  if (avgDev < 0.2) {
-    return {
-      ...el,
-      tool: 'circle',
-      points: undefined,
-      x1: minX,
-      y1: minY,
-      x2: maxX,
-      y2: maxY,
-    };
-  }
-
-  // Bounding-box edge closeness -> Rectangle vs Triangle
-  let nearRectEdge = 0;
-  const edgeTol = Math.max(12, diag * 0.12);
-  for (const p of pts) {
-    if (
-      Math.abs(p.x - minX) < edgeTol ||
-      Math.abs(p.x - maxX) < edgeTol ||
-      Math.abs(p.y - minY) < edgeTol ||
-      Math.abs(p.y - maxY) < edgeTol
-    ) {
-      nearRectEdge++;
+  // Sample points along freehand strokes or check corners & center for shapes/text/images
+  if (el.points && el.points.length > 0) {
+    const step = Math.max(1, Math.floor(el.points.length / 24));
+    let hits = 0;
+    let total = 0;
+    for (let i = 0; i < el.points.length; i += step) {
+      total++;
+      if (pointInPolygon(el.points[i], poly)) hits++;
     }
+    return hits > 0 && hits / Math.max(1, total) >= 0.15;
   }
-  if (nearRectEdge / pts.length > 0.78 && w > 24 && h > 24) {
-    return {
-      ...el,
-      tool: 'rect',
-      points: undefined,
-      x1: minX,
-      y1: minY,
-      x2: maxX,
-      y2: maxY,
-    };
+  const cx = (box.x1 + box.x2) / 2;
+  const cy = (box.y1 + box.y2) / 2;
+  const probes: WhiteboardPoint[] = [
+    { x: cx, y: cy },
+    { x: box.x1, y: box.y1 },
+    { x: box.x2, y: box.y1 },
+    { x: box.x1, y: box.y2 },
+    { x: box.x2, y: box.y2 },
+  ];
+  return probes.some((p) => pointInPolygon(p, poly));
+}
+
+function getUnionBounds(els: WhiteboardElement[]): BBox | null {
+  let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+  let found = false;
+  for (const el of els) {
+    const b = getElementBounds(el);
+    if (!b) continue;
+    found = true;
+    if (b.x1 < x1) x1 = b.x1;
+    if (b.y1 < y1) y1 = b.y1;
+    if (b.x2 > x2) x2 = b.x2;
+    if (b.y2 > y2) y2 = b.y2;
   }
-
-  // Triangle check: points near upper peak and wide lower base
-  if (w > 28 && h > 28) {
-    const topPts = pts.filter((p) => p.y < minY + h * 0.28);
-    const botPts = pts.filter((p) => p.y > maxY - h * 0.28);
-    const topSpan = topPts.length ? Math.max(...topPts.map((p) => p.x)) - Math.min(...topPts.map((p) => p.x)) : w;
-    const botSpan = botPts.length ? Math.max(...botPts.map((p) => p.x)) - Math.min(...botPts.map((p) => p.x)) : 0;
-    if (topSpan < w * 0.42 && botSpan > w * 0.65) {
-      // Detect right triangle if one vertical side hugs the edge tightly
-      const leftWall = pts.filter((p) => Math.abs(p.x - minX) < edgeTol).length / pts.length;
-      return {
-        ...el,
-        tool: leftWall > 0.26 ? 'rightTriangle' : 'triangle',
-        points: undefined,
-        x1: minX,
-        y1: minY,
-        x2: maxX,
-        y2: maxY,
-      };
-    }
-
-    // Diamond check: tight corners near top/bottom/left/right midpoints
-    const nearLeftMid = pts.some((p) => Math.abs(p.x - minX) < edgeTol && Math.abs(p.y - cy) < h * 0.25);
-    const nearRightMid = pts.some((p) => Math.abs(p.x - maxX) < edgeTol && Math.abs(p.y - cy) < h * 0.25);
-    const nearTopMid = pts.some((p) => Math.abs(p.y - minY) < edgeTol && Math.abs(p.x - cx) < w * 0.25);
-    const nearBotMid = pts.some((p) => Math.abs(p.y - maxY) < edgeTol && Math.abs(p.x - cx) < w * 0.25);
-    const cornerHits = pts.filter(
-      (p) =>
-        (Math.abs(p.x - minX) < w * 0.16 && Math.abs(p.y - minY) < h * 0.16) ||
-        (Math.abs(p.x - maxX) < w * 0.16 && Math.abs(p.y - minY) < h * 0.16) ||
-        (Math.abs(p.x - minX) < w * 0.16 && Math.abs(p.y - maxY) < h * 0.16) ||
-        (Math.abs(p.x - maxX) < w * 0.16 && Math.abs(p.y - maxY) < h * 0.16)
-    ).length;
-    if (nearLeftMid && nearRightMid && nearTopMid && nearBotMid && cornerHits <= 1) {
-      return {
-        ...el,
-        tool: 'diamond',
-        points: undefined,
-        x1: minX,
-        y1: minY,
-        x2: maxX,
-        y2: maxY,
-      };
-    }
-
-    // Star / Pentagon detection via radial peak counting
-    const radii = pts.map((p) => Math.hypot((p.x - cx) / rx, (p.y - cy) / ry));
-    let peaks = 0;
-    let valleys = 0;
-    for (let i = 2; i < radii.length - 2; i++) {
-      const r = radii[i];
-      if (r > radii[i - 1] && r > radii[i + 1] && r > radii[i - 2] && r > radii[i + 2] && r > 0.92) peaks++;
-      if (r < radii[i - 1] && r < radii[i + 1] && r < 0.72) valleys++;
-    }
-    if (peaks >= 4 && peaks <= 6 && valleys >= 3) {
-      return {
-        ...el,
-        tool: 'star',
-        points: undefined,
-        x1: minX,
-        y1: minY,
-        x2: maxX,
-        y2: maxY,
-      };
-    }
-    if (avgDev < 0.30 && peaks === 5) {
-      return {
-        ...el,
-        tool: 'pentagon',
-        points: undefined,
-        x1: minX,
-        y1: minY,
-        x2: maxX,
-        y2: maxY,
-      };
-    }
-  }
-
-  return null;
+  return found ? { x1, y1, x2, y2 } : null;
 }
 
 function createEmptyPage(index: number, background: WhiteboardBackground = 'grid', title?: string): WhiteboardPage {
@@ -899,11 +887,14 @@ function applyShapeFill(
   el: WhiteboardElement,
   customOpacity: number | undefined
 ) {
-  const mode = el.fillStyle || (el.filled ? 'tint' : 'none');
+  const mode = el.fillStyle || (el.filled || el.fillColor ? 'solid' : 'none');
   if (mode === 'none') return;
   ctx.save();
-  ctx.globalAlpha = mode === 'solid' ? customOpacity ?? 0.92 : (customOpacity ?? 1) * 0.2;
-  ctx.fillStyle = el.color;
+  ctx.globalAlpha =
+    mode === 'solid'
+      ? customOpacity ?? (el.fillColor ? 0.9 : 0.85)
+      : (customOpacity ?? 1) * 0.25;
+  ctx.fillStyle = el.fillColor || el.color;
   ctx.fill();
   ctx.restore();
 }
@@ -1237,13 +1228,9 @@ export function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement
     el.tool === 'rect' &&
     el.x1 !== undefined && el.y1 !== undefined && el.x2 !== undefined && el.y2 !== undefined
   ) {
-    if (el.filled) {
-      ctx.save();
-      ctx.globalAlpha = (customOpacity ?? 1) * 0.2;
-      ctx.fillStyle = el.color;
-      ctx.fillRect(el.x1, el.y1, el.x2 - el.x1, el.y2 - el.y1);
-      ctx.restore();
-    }
+    ctx.beginPath();
+    ctx.rect(el.x1, el.y1, el.x2 - el.x1, el.y2 - el.y1);
+    applyShapeFill(ctx, el, customOpacity);
     ctx.strokeRect(el.x1, el.y1, el.x2 - el.x1, el.y2 - el.y1);
   } else if (
     el.tool === 'circle' &&
@@ -1255,13 +1242,7 @@ export function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement
     const ry = Math.abs(el.y2 - el.y1) / 2;
     ctx.beginPath();
     ctx.ellipse(cx, cy, Math.max(1, rx), Math.max(1, ry), 0, 0, Math.PI * 2);
-    if (el.filled) {
-      ctx.save();
-      ctx.globalAlpha = (customOpacity ?? 1) * 0.2;
-      ctx.fillStyle = el.color;
-      ctx.fill();
-      ctx.restore();
-    }
+    applyShapeFill(ctx, el, customOpacity);
     ctx.stroke();
   } else if (
     el.tool === 'triangle' &&
@@ -1273,13 +1254,7 @@ export function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement
     ctx.lineTo(el.x2, el.y2);
     ctx.lineTo(el.x1, el.y2);
     ctx.closePath();
-    if (el.filled) {
-      ctx.save();
-      ctx.globalAlpha = (customOpacity ?? 1) * 0.2;
-      ctx.fillStyle = el.color;
-      ctx.fill();
-      ctx.restore();
-    }
+    applyShapeFill(ctx, el, customOpacity);
     ctx.stroke();
   } else if (
     el.tool === 'rightTriangle' &&
@@ -1294,13 +1269,7 @@ export function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement
     ctx.lineTo(minX, maxY);
     ctx.lineTo(maxX, maxY);
     ctx.closePath();
-    if (el.filled) {
-      ctx.save();
-      ctx.globalAlpha = (customOpacity ?? 1) * 0.2;
-      ctx.fillStyle = el.color;
-      ctx.fill();
-      ctx.restore();
-    }
+    applyShapeFill(ctx, el, customOpacity);
     ctx.stroke();
     const sq = Math.min(14, Math.abs(maxX - minX) * 0.2, Math.abs(maxY - minY) * 0.2);
     if (sq > 4) {
@@ -1322,13 +1291,7 @@ export function drawElement(ctx: CanvasRenderingContext2D, el: WhiteboardElement
     ctx.lineTo(midX, el.y2);
     ctx.lineTo(el.x1, midY);
     ctx.closePath();
-    if (el.filled) {
-      ctx.save();
-      ctx.globalAlpha = (customOpacity ?? 1) * 0.2;
-      ctx.fillStyle = el.color;
-      ctx.fill();
-      ctx.restore();
-    }
+    applyShapeFill(ctx, el, customOpacity);
     ctx.stroke();
   } else if (
     el.tool === 'axes' &&
@@ -1478,7 +1441,12 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   onSendBoardNotes,
   onCanvasReady,
   onBoardStateSnapshot,
+  onTeacherPresenceChange,
   externalActivePanel = null,
+  teacherPipSize = 'sm',
+  teacherPipCorner = 'br',
+  sessionToken = null,
+  actorRole = null,
 }) => {
   const localDraftKey = `edunova_board_${classId}`;
 
@@ -1521,7 +1489,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   const [laserStyle, setLaserStyle] = useState<LaserStyle>('trail');
   const [recentColors, setRecentColors] = useState<string[]>([]);
   const [noteColor, setNoteColor] = useState(NOTE_COLORS[0]);
-  const [autoShapeEnabled, setAutoShapeEnabled] = useState(true);
   const [focusZenMode, setFocusZenMode] = useState(false);
   const [showSplitDivider, setShowSplitDivider] = useState(false);
   const [splitPct, setSplitPct] = useState(50);
@@ -1534,8 +1501,17 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   const [showSetSquare, setShowSetSquare] = useState(false);
   const [setSquareState, setSetSquareState] = useState<SetSquareState>({ x: 260, y: 150, angle: 0, size: 170 });
   const [showSpotlight, setShowSpotlight] = useState(false);
+  const [spotlightState, setSpotlightState] = useState<SpotlightState>({ x: 50, y: 45, radius: 130, shape: 'circle' });
   const [showCurtain, setShowCurtain] = useState(false);
+  const [curtainState, setCurtainState] = useState<CurtainState>({ revealPct: 50, fromTop: true });
   const [showTimer, setShowTimer] = useState(false);
+  const [timerState, setTimerState] = useState<TimerSyncState>({
+    mode: 'countdown',
+    secondsVal: 120,
+    configuredSeconds: 120,
+    running: false,
+    alarmActive: false,
+  });
   const [showCalculator, setShowCalculator] = useState(false);
   const [showFunctionPlotter, setShowFunctionPlotter] = useState(false);
   const [showTableModal, setShowTableModal] = useState(false);
@@ -1603,17 +1579,19 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   const [isDragOver, setIsDragOver] = useState(false);
   const [openMenu, setOpenMenu] = useState<DockPopover>(null);
 
-  // Zero-re-render refs for high-frequency ink, laser, eraser, disappearing ink & hold-to-snap
+  // Zero-re-render refs for high-frequency ink, laser, eraser, lasso & double-tap detection
   const draftRef = useRef<WhiteboardElement | null>(null);
+  const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lassoPointsRef = useRef<WhiteboardPoint[]>([]);
+  const lastToolTapRef = useRef<{ key: string; at: number } | null>(null);
   const laserPosRef = useRef<WhiteboardPoint | null>(null);
   const laserTrailRef = useRef<WhiteboardPoint[]>([]);
   const fadingStrokesRef = useRef<Array<{ el: WhiteboardElement; expiresAt: number }>>([]);
   const fadeRafRef = useRef<number | null>(null);
-  const holdSnapTimerRef = useRef<number | null>(null);
-  const hasHoldSnappedRef = useRef(false);
   const clipboardElRef = useRef<WhiteboardElement | null>(null);
   const eraserCursorRef = useRef<WhiteboardPoint | null>(null);
   const dragPreviewElRef = useRef<WhiteboardElement | null>(null);
+  const dragPreviewMultiRef = useRef<WhiteboardElement[] | null>(null);
   const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeRafRef = useRef<number | null>(null);
   const selectionBoxRef = useRef<HTMLDivElement | null>(null);
@@ -1627,6 +1605,23 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     setRecentColors((prev) => [hex, ...prev.filter((c) => c !== hex)].slice(0, 6));
   }, []);
 
+  // Single-tap activates tool with last-used settings; double-tap (<=360ms) opens its floating popover menu!
+  const handleToolButtonTap = useCallback(
+    (key: string, onActivate: () => void, onOpenMenu: () => void) => {
+      const now = performance.now();
+      const prev = lastToolTapRef.current;
+      if (prev && prev.key === key && now - prev.at < 360) {
+        lastToolTapRef.current = null;
+        onActivate();
+        onOpenMenu();
+        return;
+      }
+      lastToolTapRef.current = { key, at: now };
+      onActivate();
+    },
+    []
+  );
+
   // Sync active color when switching tools so each tool remembers its own color
   const switchTool = useCallback((nextTool: WhiteboardTool) => {
     setTool((prev) => {
@@ -1639,15 +1634,19 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       const grp = getStyleGroupForTool(nextTool);
       setColor(toolStyles[grp].color);
     }
+    if (SHAPE_TOOLS.some((s) => s.id === nextTool)) {
+      setLastShapeVariant(nextTool as ShapeVariant);
+    }
   }, [toolStyles]);
 
-  // Selection tool state
+  // Selection tool state (single OR freehand lasso multi-select)
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const dragStateRef = useRef<{
-    kind: 'move' | 'resize';
+    kind: 'move' | 'resize' | 'lasso' | 'multi-move' | 'multi-resize';
     handle?: ResizeHandle;
     startPt: WhiteboardPoint;
-    origEl: WhiteboardElement;
+    origEl?: WhiteboardElement;
+    origEls?: WhiteboardElement[];
     origBox: BBox;
   } | null>(null);
   const objectErasedRef = useRef<Set<string>>(new Set());
@@ -1691,10 +1690,22 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   const styleKey = getStyleGroupForTool(tool);
   const isShapeActive = SHAPE_SET.has(tool);
 
-  const selectedElement = selectedId
-    ? activePage.elements.find((el) => el.id === selectedId) || null
-    : null;
-  const selectedBounds = selectedElement ? getElementBounds(selectedElement) : null;
+  const activeSelectedIds = useMemo(() => {
+    if (selectedIds.length > 0) return selectedIds;
+    if (selectedId) return [selectedId];
+    return [] as string[];
+  }, [selectedIds, selectedId]);
+  const selectedElements = useMemo(() => {
+    if (activeSelectedIds.length === 0) return [] as WhiteboardElement[];
+    const idSet = new Set(activeSelectedIds);
+    return activePage.elements.filter((el) => idSet.has(el.id));
+  }, [activePage.elements, activeSelectedIds]);
+  const selectedElement = selectedElements.length === 1 ? selectedElements[0] : null;
+  const selectedBounds = useMemo(() => getUnionBounds(selectedElements), [selectedElements]);
+  const hasFillableSelected = useMemo(
+    () => selectedElements.some((el) => CLOSED_FILLABLE_SHAPES.has(el.tool)),
+    [selectedElements]
+  );
 
   const updateActiveStyle = useCallback(
     (patch: Partial<ToolStyle>, targetGroup?: StyleGroupKey) => {
@@ -1718,6 +1729,9 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   useEffect(() => {
     if (tool !== 'select') {
       setSelectedId(null);
+      setSelectedIds([]);
+      lassoPointsRef.current = [];
+      dragPreviewMultiRef.current = null;
     }
   }, [tool]);
 
@@ -1727,17 +1741,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     return () => onCanvasReady?.(null, 'grid');
   }, [onCanvasReady, activePage?.background]);
 
-  // Real-time teacher presence replica (active tool, color, open panel, live normalized cursor)
-  const [teacherPresence, setTeacherPresence] = useState<{
-    activeTool?: string;
-    activeColor?: string;
-    activeWidth?: number;
-    activePanel?: string | null;
-    cursorX?: number;
-    cursorY?: number;
-    cursorDown?: boolean;
-    updatedAt?: number;
-  } | null>(null);
+  // Real-time teacher presence replica (active tool, color, open panel, overlays, live normalized cursor)
+  const [teacherPresence, setTeacherPresence] = useState<TeacherPresencePayload | null>(null);
   const lastPresenceEmitRef = useRef<number>(0);
 
   const resolvedTeacherPanel = externalActivePanel
@@ -1766,54 +1771,273 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     ? 'shapes'
     : activePanel || openMenu || null;
 
+  const currentOverlays: TeacherPresenceOverlays = useMemo(
+    () => ({
+      ruler: showRuler ? rulerState : null,
+      protractor: showProtractor ? protractorState : null,
+      setSquare: showSetSquare ? setSquareState : null,
+      spotlight: showSpotlight ? spotlightState : null,
+      curtain: showCurtain ? curtainState : null,
+      timer: showTimer ? timerState : null,
+      calculatorOpen: Boolean(showCalculator),
+      graphOpen: Boolean(showFunctionPlotter),
+      tableOpen: Boolean(showTableModal),
+      stickersOpen: Boolean(showStickersModal),
+    }),
+    [
+      showRuler,
+      rulerState,
+      showProtractor,
+      protractorState,
+      showSetSquare,
+      setSquareState,
+      showSpotlight,
+      spotlightState,
+      showCurtain,
+      curtainState,
+      showTimer,
+      timerState,
+      showCalculator,
+      showFunctionPlotter,
+      showTableModal,
+      showStickersModal,
+    ]
+  );
+
+  const buildBoardAuthHeaders = useCallback((): Record<string, string> => {
+    const token =
+      sessionToken ||
+      (typeof window !== 'undefined' ? localStorage.getItem('edunova_session_token') || '' : '');
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'x-edunova-role': actorRole || (isTeacher ? 'teacher' : 'student'),
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return headers;
+  }, [sessionToken, actorRole, isTeacher]);
+
   const publishTeacherPresence = useCallback(
     (cursor?: { x: number; y: number; down: boolean }, force = false) => {
       if (!isTeacher || !classId) return;
       const now = Date.now();
-      if (!force && now - lastPresenceEmitRef.current < 90) return;
+      if (!force && now - lastPresenceEmitRef.current < 140) return;
       lastPresenceEmitRef.current = now;
       const activeSt = toolStyles[styleKey] || DEFAULT_TOOL_STYLES.pen;
-      const payload: Record<string, any> = {
+      const normalizedEraserMode: 'stroke' | 'pixel' = eraserMode === 'pixel' ? 'pixel' : 'stroke';
+      const rawPayload: TeacherPresencePayload = {
         activeTool: tool,
+        activeToolLabel: getActiveToolLabel(tool, normalizedEraserMode),
         activeColor: activeSt.color || '#2563eb',
         activeWidth: activeSt.width || 3,
+        eraserMode: normalizedEraserMode,
+        eraserWidth: toolStyles.eraser?.width || 24,
         activePanel: resolvedTeacherPanel,
         activePageIndex: safePageIndex,
         totalPages: pages.length,
+        zoom: Math.round(viewStateRef.current.zoom * 100) / 100,
+        panX: Math.round(viewStateRef.current.panX),
+        panY: Math.round(viewStateRef.current.panY),
+        focusZenMode: Boolean(focusZenMode),
+        viewMode: Boolean(viewMode),
+        activeBackground: activePage?.background || 'grid',
+        teacherPipSize,
+        teacherPipCorner,
+        overlays: currentOverlays,
         updatedAt: now,
       };
       if (cursor) {
-        payload.cursorX = Math.max(0, Math.min(1, Math.round(cursor.x * 1000) / 1000));
-        payload.cursorY = Math.max(0, Math.min(1, Math.round(cursor.y * 1000) / 1000));
-        payload.cursorDown = cursor.down;
+        rawPayload.cursorX = Math.max(0, Math.min(1, Math.round(cursor.x * 1000) / 1000));
+        rawPayload.cursorY = Math.max(0, Math.min(1, Math.round(cursor.y * 1000) / 1000));
+        rawPayload.cursorDown = cursor.down;
       }
+      const payload = stripUndefinedDeep(rawPayload);
       setDoc(doc(db, 'liveClasses', classId, 'whiteboard', 'presence'), payload, { merge: true }).catch(() => {});
+      void fetch(`/api/live/classes/${encodeURIComponent(classId)}/whiteboard-presence`, {
+        method: 'POST',
+        headers: buildBoardAuthHeaders(),
+        body: JSON.stringify(payload),
+      }).catch(() => {});
+      onTeacherPresenceChange?.(payload);
     },
-    [isTeacher, classId, tool, toolStyles, styleKey, resolvedTeacherPanel, safePageIndex, pages.length]
+    [
+      isTeacher,
+      classId,
+      tool,
+      toolStyles,
+      styleKey,
+      eraserMode,
+      resolvedTeacherPanel,
+      safePageIndex,
+      pages.length,
+      focusZenMode,
+      viewMode,
+      activePage?.background,
+      teacherPipSize,
+      teacherPipCorner,
+      currentOverlays,
+      onTeacherPresenceChange,
+      buildBoardAuthHeaders,
+    ]
   );
 
-  // Immediately broadcast tool/color/panel/page changes
+  // Immediately broadcast tool/color/panel/page/zoom/pip/toggle changes
   useEffect(() => {
     if (!isTeacher) return;
     publishTeacherPresence(undefined, true);
-  }, [isTeacher, tool, styleKey, resolvedTeacherPanel, safePageIndex, pages.length, publishTeacherPresence]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isTeacher,
+    tool,
+    styleKey,
+    eraserMode,
+    resolvedTeacherPanel,
+    safePageIndex,
+    pages.length,
+    zoom,
+    pan.x,
+    pan.y,
+    focusZenMode,
+    viewMode,
+    activePage?.background,
+    teacherPipSize,
+    teacherPipCorner,
+    showRuler,
+    showProtractor,
+    showSetSquare,
+    showSpotlight,
+    showCurtain,
+    showTimer,
+    showCalculator,
+    showFunctionPlotter,
+    showTableModal,
+    showStickersModal,
+  ]);
 
-  // Students subscribe read-only to teacher's active tool, panel, color, and live cursor
+  // Smoothly throttle live overlay movement/resize/timer updates for low Firestore quota usage
+  useEffect(() => {
+    if (!isTeacher) return;
+    const id = window.setTimeout(() => publishTeacherPresence(undefined, false), 140);
+    return () => window.clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isTeacher, rulerState, protractorState, setSquareState, spotlightState, curtainState, timerState]);
+
+  const onTeacherPresenceChangeRef = useRef(onTeacherPresenceChange);
+  onTeacherPresenceChangeRef.current = onTeacherPresenceChange;
+  const pagesLengthRef = useRef(pages.length);
+  pagesLengthRef.current = pages.length;
+
+  // Students subscribe read-only to teacher's active tool, panel, color, zoom, pan, pip, overlays, and live cursor
   useEffect(() => {
     if (isTeacher || !classId) return;
+    let cancelled = false;
+    let lastFsPresenceAt = 0;
+
+    const applyPresence = (raw: TeacherPresencePayload) => {
+      if (cancelled || !raw) return;
+      setTeacherPresence(raw);
+      onTeacherPresenceChangeRef.current?.(raw);
+      if (typeof raw.zoom === 'number' && Number.isFinite(raw.zoom)) {
+        const clampedZoom = Math.max(0.5, Math.min(3, raw.zoom));
+        setZoom(clampedZoom);
+      }
+      if (
+        typeof raw.panX === 'number' &&
+        Number.isFinite(raw.panX) &&
+        typeof raw.panY === 'number' &&
+        Number.isFinite(raw.panY)
+      ) {
+        setPan({ x: raw.panX, y: raw.panY });
+      }
+      if (typeof raw.activePageIndex === 'number' && Number.isFinite(raw.activePageIndex)) {
+        setActivePageIndex((prevIdx) => {
+          const maxIdx = Math.max(0, pagesLengthRef.current - 1);
+          const nextIdx = Math.max(0, Math.min(maxIdx, Math.round(raw.activePageIndex!)));
+          return prevIdx === nextIdx ? prevIdx : nextIdx;
+        });
+      }
+    };
+
     const unsub = onSnapshot(
       doc(db, 'liveClasses', classId, 'whiteboard', 'presence'),
       (snap) => {
         if (!snap.exists()) return;
-        setTeacherPresence(snap.data() as any);
+        lastFsPresenceAt = Date.now();
+        applyPresence(snap.data() as TeacherPresencePayload);
       },
       () => {}
     );
-    return () => unsub();
+
+    const fetchServerPresence = async () => {
+      if (Date.now() - lastFsPresenceAt < 2500) return;
+      try {
+        const res = await fetch(`/api/live/classes/${encodeURIComponent(classId)}/whiteboard-presence`, {
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const json = await res.json();
+        if (json?.presence && Date.now() - lastFsPresenceAt >= 2500) {
+          applyPresence(json.presence as TeacherPresencePayload);
+        }
+      } catch {}
+    };
+
+    void fetchServerPresence();
+    const poll = window.setInterval(fetchServerPresence, 1800);
+    return () => {
+      cancelled = true;
+      window.clearInterval(poll);
+      unsub();
+    };
   }, [isTeacher, classId]);
 
-  // Subscribe to Firestore real-time whiteboard state (echo-protected for teacher)
+  // Subscribe to Firestore real-time whiteboard state (echo-protected for teacher) + server backup fallback
   useEffect(() => {
+    let cancelled = false;
+    let lastFsBoardAt = 0;
+
+    const applyBoardData = (data: {
+      pages?: WhiteboardPage[];
+      activePageIndex?: number;
+      importedResourceIds?: string[];
+    }) => {
+      if (cancelled) return;
+      if (Array.isArray(data.importedResourceIds)) {
+        data.importedResourceIds.forEach((rid) => {
+          if (typeof rid === 'string' && rid) importedResourceIdsRef.current.add(rid);
+        });
+      }
+      if (!Array.isArray(data.pages) || data.pages.length === 0) {
+        hasHydratedRemoteRef.current = true;
+        setBoardHydratedTick((v) => v + 1);
+        return;
+      }
+
+      if (isTeacher) {
+        const recentlyEdited = Date.now() - lastLocalEditAtRef.current < 4000;
+        if (hasHydratedRemoteRef.current && (recentlyEdited || isSavingRef.current || saveTimerRef.current)) {
+          return;
+        }
+        if (!hasHydratedRemoteRef.current && lastLocalEditAtRef.current > 0) {
+          hasHydratedRemoteRef.current = true;
+          setBoardHydratedTick((v) => v + 1);
+          return;
+        }
+        hasHydratedRemoteRef.current = true;
+        setBoardHydratedTick((v) => v + 1);
+      }
+
+      const idx = Math.min(data.pages.length - 1, Math.max(0, Number(data.activePageIndex) || 0));
+      setPages(data.pages);
+      setActivePageIndex(idx);
+      try {
+        localStorage.setItem(
+          localDraftKey,
+          JSON.stringify({ pages: data.pages, activePageIndex: idx, updatedAt: Date.now() })
+        );
+      } catch {}
+    };
+
     const boardRef = doc(db, 'liveClasses', classId, 'whiteboard', 'state');
     const unsub = onSnapshot(
       boardRef,
@@ -1823,49 +2047,34 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
           setBoardHydratedTick((v) => v + 1);
           return;
         }
-        const data = snap.data() as {
-          pages?: WhiteboardPage[];
-          activePageIndex?: number;
-          importedResourceIds?: string[];
-        };
-        if (Array.isArray(data.importedResourceIds)) {
-          data.importedResourceIds.forEach((rid) => {
-            if (typeof rid === 'string' && rid) importedResourceIdsRef.current.add(rid);
-          });
-        }
-        if (!Array.isArray(data.pages) || data.pages.length === 0) {
-          hasHydratedRemoteRef.current = true;
-          setBoardHydratedTick((v) => v + 1);
-          return;
-        }
-
-        if (isTeacher) {
-          const recentlyEdited = Date.now() - lastLocalEditAtRef.current < 4000;
-          if (hasHydratedRemoteRef.current && (recentlyEdited || isSavingRef.current || saveTimerRef.current)) {
-            return;
-          }
-          if (!hasHydratedRemoteRef.current && lastLocalEditAtRef.current > 0) {
-            hasHydratedRemoteRef.current = true;
-            setBoardHydratedTick((v) => v + 1);
-            return;
-          }
-          hasHydratedRemoteRef.current = true;
-          setBoardHydratedTick((v) => v + 1);
-        }
-
-        const idx = Math.min(data.pages.length - 1, Math.max(0, Number(data.activePageIndex) || 0));
-        setPages(data.pages);
-        setActivePageIndex(idx);
-        try {
-          localStorage.setItem(
-            localDraftKey,
-            JSON.stringify({ pages: data.pages, activePageIndex: idx, updatedAt: Date.now() })
-          );
-        } catch {}
+        lastFsBoardAt = Date.now();
+        applyBoardData(snap.data() as any);
       },
       () => {}
     );
-    return () => unsub();
+
+    const fetchServerBoard = async () => {
+      if (Date.now() - lastFsBoardAt < 4000) return;
+      try {
+        const res = await fetch(`/api/live/classes/${encodeURIComponent(classId)}/whiteboard`, {
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const json = await res.json();
+        if (json?.exists && json?.state && Date.now() - lastFsBoardAt >= 4000) {
+          applyBoardData(json.state);
+        }
+      } catch {}
+    };
+
+    void fetchServerBoard();
+    const pollTimer = !isTeacher ? window.setInterval(fetchServerBoard, 3000) : null;
+
+    return () => {
+      cancelled = true;
+      if (pollTimer) window.clearInterval(pollTimer);
+      unsub();
+    };
   }, [classId, localDraftKey, isTeacher]);
 
   const buildTextSummary = useCallback((pageList: WhiteboardPage[]) => {
@@ -1932,23 +2141,33 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         }
 
         isSavingRef.current = true;
-        try {
-          await setDoc(
-            doc(db, 'liveClasses', classId, 'whiteboard', 'state'),
-            {
-              pages: trimmedPages,
-              activePageIndex: clampedIdx,
-              importedResourceIds: Array.from(importedResourceIdsRef.current),
-              updatedAt: new Date().toISOString(),
-            },
-            { merge: true }
-          );
+        const cleanPayload = stripUndefinedDeep({
+          pages: trimmedPages,
+          activePageIndex: clampedIdx,
+          importedResourceIds: Array.from(importedResourceIdsRef.current),
+          updatedAt: new Date().toISOString(),
+        });
+        const [fsRes, srvRes] = await Promise.allSettled([
+          setDoc(doc(db, 'liveClasses', classId, 'whiteboard', 'state'), cleanPayload, { merge: true }),
+          fetch(`/api/live/classes/${encodeURIComponent(classId)}/whiteboard`, {
+            method: 'POST',
+            headers: buildBoardAuthHeaders(),
+            body: JSON.stringify(cleanPayload),
+          }).then((r) => {
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            return r;
+          }),
+        ]);
+        if (fsRes.status === 'fulfilled' || srvRes.status === 'fulfilled') {
           setSaveState('saved');
-        } catch {
+          if (fsRes.status === 'rejected') {
+            console.warn('Whiteboard Firestore save failed (server backup succeeded):', fsRes.reason);
+          }
+        } else {
+          console.error('Whiteboard save failed on both Firestore and server:', fsRes.reason, srvRes.reason);
           setSaveState('error');
-        } finally {
-          isSavingRef.current = false;
         }
+        isSavingRef.current = false;
       };
 
       setSaveState('saving');
@@ -1964,7 +2183,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         }, 200);
       }
     },
-    [classId, isTeacher, localDraftKey, onBoardStateSnapshot]
+    [classId, isTeacher, localDraftKey, onBoardStateSnapshot, buildBoardAuthHeaders]
   );
 
   useEffect(() => {
@@ -1972,7 +2191,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       if (activeRafRef.current !== null) cancelAnimationFrame(activeRafRef.current);
       if (fadeRafRef.current !== null) cancelAnimationFrame(fadeRafRef.current);
-      if (holdSnapTimerRef.current !== null) window.clearTimeout(holdSnapTimerRef.current);
       if (boardSummaryTimerRef.current) clearTimeout(boardSummaryTimerRef.current);
     };
   }, []);
@@ -2024,6 +2242,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     const vs = viewStateRef.current;
     const draft = draftRef.current;
     const dragPreview = dragPreviewElRef.current;
+    const dragPreviewMulti = dragPreviewMultiRef.current;
+    const lassoPts = lassoPointsRef.current;
     const laserPos = laserPosRef.current;
     const laserTrail = laserTrailRef.current;
     const eraserCursor = eraserCursorRef.current;
@@ -2031,7 +2251,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     const fading = fadingStrokesRef.current;
     const nowMs = performance.now();
     const hasActiveFading = fading.length > 0;
-    if (!draft && !dragPreview && !laserPos && laserTrail.length === 0 && !eraserCursor && !hasActiveFading && vs.symmetryMode === 'off') return;
+    if (!draft && !dragPreview && (!dragPreviewMulti || dragPreviewMulti.length === 0) && lassoPts.length === 0 && !laserPos && laserTrail.length === 0 && !eraserCursor && !hasActiveFading && vs.symmetryMode === 'off') return;
 
     ctx.save();
     // Subtle mirror axis guides when symmetry mode is active
@@ -2102,11 +2322,16 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     if (draft) {
       if (draft.tool === 'eraser') {
         ctx.save();
-        ctx.strokeStyle = 'rgba(239,68,68,0.45)';
-        ctx.lineWidth = Math.max(8, draft.width);
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
+        // Crisp red preview showing exact region to be erased on pointer-up!
         if (draft.points && draft.points.length > 0) {
+          ctx.strokeStyle = 'rgba(239,68,68,0.44)';
+          ctx.lineWidth = Math.max(10, draft.width);
+          drawSmoothStroke(ctx, draft.points);
+          ctx.strokeStyle = 'rgba(220,38,38,0.92)';
+          ctx.lineWidth = Math.max(1.5, 2 / vs.zoom);
+          ctx.setLineDash([6 / vs.zoom, 4 / vs.zoom]);
           drawSmoothStroke(ctx, draft.points);
         }
         ctx.restore();
@@ -2118,9 +2343,23 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       }
     }
 
-    if (dragPreview) {
+    if (dragPreviewMulti && dragPreviewMulti.length > 0) {
       ctx.save();
-      ctx.globalAlpha = 0.88;
+      ctx.globalAlpha = 0.9;
+      for (const item of dragPreviewMulti) {
+        drawElement(ctx, item);
+      }
+      const box = getUnionBounds(dragPreviewMulti);
+      if (box) {
+        ctx.strokeStyle = '#3b82f6';
+        ctx.lineWidth = 1.8 / vs.zoom;
+        ctx.setLineDash([5 / vs.zoom, 4 / vs.zoom]);
+        ctx.strokeRect(box.x1, box.y1, Math.max(24, box.x2 - box.x1), Math.max(24, box.y2 - box.y1));
+      }
+      ctx.restore();
+    } else if (dragPreview) {
+      ctx.save();
+      ctx.globalAlpha = 0.9;
       drawElement(ctx, dragPreview);
       const box = getElementBounds(dragPreview);
       if (box) {
@@ -2129,6 +2368,23 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         ctx.setLineDash([5 / vs.zoom, 4 / vs.zoom]);
         ctx.strokeRect(box.x1, box.y1, Math.max(24, box.x2 - box.x1), Math.max(24, box.y2 - box.y1));
       }
+      ctx.restore();
+    }
+
+    if (lassoPts.length > 1) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(lassoPts[0].x, lassoPts[0].y);
+      for (let i = 1; i < lassoPts.length; i++) {
+        ctx.lineTo(lassoPts[i].x, lassoPts[i].y);
+      }
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(59,130,246,0.12)';
+      ctx.fill();
+      ctx.strokeStyle = '#2563eb';
+      ctx.lineWidth = 2 / vs.zoom;
+      ctx.setLineDash([6 / vs.zoom, 5 / vs.zoom]);
+      ctx.stroke();
       ctx.restore();
     }
 
@@ -2189,9 +2445,10 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     if (vs.isTeacher && vs.tool === 'eraser' && eraserCursor) {
       const r = Math.max(6, vs.eraserWidth / 2);
       ctx.save();
-      ctx.lineWidth = 1.8 / vs.zoom;
-      ctx.strokeStyle = vs.eraserMode === 'object' ? '#ef4444' : '#3b82f6';
-      ctx.fillStyle = vs.eraserMode === 'object' ? 'rgba(239,68,68,0.12)' : 'rgba(59,130,246,0.14)';
+      ctx.lineWidth = 2 / vs.zoom;
+      ctx.strokeStyle = '#ef4444';
+      ctx.fillStyle = 'rgba(239,68,68,0.18)';
+      ctx.setLineDash(vs.eraserMode === 'pixel' ? [4 / vs.zoom, 3 / vs.zoom] : []);
       ctx.beginPath();
       ctx.arc(eraserCursor.x, eraserCursor.y, r, 0, Math.PI * 2);
       ctx.fill();
@@ -2237,8 +2494,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     if (!ctx) return;
 
     ctx.setTransform(targetW / width, 0, 0, targetH / height, 0, 0);
-    // Paint opaque page background DIRECTLY onto canvas so Chromium Android WebView
-    // never drops CSS repeating-gradient tiles to a black screen on rotation.
+    // Step 1: Paint opaque page background DIRECTLY onto main canvas so rotation never turns black
     drawBackgroundOnContext(
       ctx,
       width,
@@ -2247,25 +2503,43 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       activePage?.customBgColor
     );
 
-    ctx.save();
-    ctx.translate(pan.x, pan.y);
-    ctx.scale(zoom, zoom);
-
-    const hiddenLayerIds = new Set(
-      (activePage?.layers || []).filter((l) => !l.visible).map((l) => l.id)
-    );
-    const els =
-      enhancerPreview && enhancerPreview.pageId === activePage?.id
-        ? enhancerPreview.elements
-        : activePage?.elements || [];
-    for (const el of els) {
-      if (el.hidden) continue;
-      if (el.layerId && hiddenLayerIds.has(el.layerId)) continue;
-      if (el.tool !== 'image') {
-        drawElement(ctx, el);
-      }
+    // Step 2: Render all ink/shapes/erasers onto a dedicated TRANSPARENT offscreen ink canvas
+    // so destination-out pixel erasers ONLY erase ink and NEVER punch black holes in the background!
+    let inkCanvas = inkCanvasRef.current;
+    if (!inkCanvas) {
+      inkCanvas = document.createElement('canvas');
+      inkCanvasRef.current = inkCanvas;
     }
-    ctx.restore();
+    if (inkCanvas.width !== targetW || inkCanvas.height !== targetH) {
+      inkCanvas.width = targetW;
+      inkCanvas.height = targetH;
+    }
+    const inkCtx = inkCanvas.getContext('2d', { alpha: true });
+    if (inkCtx) {
+      inkCtx.setTransform(1, 0, 0, 1, 0, 0);
+      inkCtx.clearRect(0, 0, targetW, targetH);
+      inkCtx.setTransform(targetW / width, 0, 0, targetH / height, 0, 0);
+      inkCtx.save();
+      inkCtx.translate(pan.x, pan.y);
+      inkCtx.scale(zoom, zoom);
+
+      const hiddenLayerIds = new Set(
+        (activePage?.layers || []).filter((l) => !l.visible).map((l) => l.id)
+      );
+      const els =
+        enhancerPreview && enhancerPreview.pageId === activePage?.id
+          ? enhancerPreview.elements
+          : activePage?.elements || [];
+      for (const el of els) {
+        if (el.hidden) continue;
+        if (el.layerId && hiddenLayerIds.has(el.layerId)) continue;
+        if (el.tool !== 'image') {
+          drawElement(inkCtx, el);
+        }
+      }
+      inkCtx.restore();
+      ctx.drawImage(inkCanvas, 0, 0, width, height);
+    }
   }, [activePage, pan.x, pan.y, zoom, enhancerPreview]);
 
   useEffect(() => {
@@ -2439,21 +2713,83 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     [activePage, pages, safePageIndex, selectedId, persistBoard]
   );
 
+  const replaceElements = useCallback(
+    (updatedList: WhiteboardElement[], saveImmediate = false) => {
+      const byId = new Map(updatedList.map((el) => [el.id, el]));
+      const nextPages = pages.map((p, idx) =>
+        idx === safePageIndex
+          ? { ...p, elements: p.elements.map((el) => byId.get(el.id) || el) }
+          : p
+      );
+      setPages(nextPages);
+      persistBoard(nextPages, safePageIndex, saveImmediate);
+    },
+    [pages, safePageIndex, persistBoard]
+  );
+
+  const deleteSelectedElements = useCallback(() => {
+    if (selectedElements.length === 0) return;
+    const idSet = new Set(selectedElements.map((e) => e.id));
+    const nextPages = pages.map((p, idx) =>
+      idx === safePageIndex ? { ...p, elements: p.elements.filter((el) => !idSet.has(el.id)) } : p
+    );
+    setPages(nextPages);
+    setRedoStack((prev) => ({
+      ...prev,
+      [activePage.id]: [...(prev[activePage.id] || []), ...selectedElements],
+    }));
+    setSelectedId(null);
+    setSelectedIds([]);
+    persistBoard(nextPages, safePageIndex, true);
+  }, [selectedElements, pages, safePageIndex, activePage.id, persistBoard]);
+
   const handleDuplicateSelected = () => {
-    if (!selectedElement) return;
-    const copy: WhiteboardElement = {
-      ...translateElement(selectedElement, 26, 26),
-      id: `${selectedElement.tool}_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      createdAt: Date.now(),
-    };
-    commitElement(copy);
-    setSelectedId(copy.id);
+    if (selectedElements.length === 0) return;
+    const now = Date.now();
+    const copies: WhiteboardElement[] = selectedElements.map((el, i) => ({
+      ...translateElement(el, 26, 26),
+      id: `${el.tool}_${now}_${i}_${Math.random().toString(36).slice(2, 5)}`,
+      createdAt: now + i,
+    }));
+    const nextPages = pages.map((p, idx) =>
+      idx === safePageIndex ? { ...p, elements: [...p.elements, ...copies] } : p
+    );
+    setPages(nextPages);
+    setSelectedId(copies.length === 1 ? copies[0].id : null);
+    setSelectedIds(copies.map((c) => c.id));
+    persistBoard(nextPages, safePageIndex, true);
+  };
+
+  const handleRecolorSelected = (hex: string) => {
+    if (selectedElements.length === 0) return;
+    replaceElements(
+      selectedElements.map((el) => ({ ...el, color: hex })),
+      true
+    );
+    pushRecentColor(hex);
+  };
+
+  const handleFillSelectedShapes = (hex: string | null) => {
+    if (selectedElements.length === 0) return;
+    const updated = selectedElements
+      .filter((el) => CLOSED_FILLABLE_SHAPES.has(el.tool))
+      .map((el) =>
+        hex
+          ? { ...el, filled: true, fillStyle: 'solid' as const, fillColor: hex }
+          : { ...el, filled: false, fillStyle: 'none' as const, fillColor: undefined }
+      );
+    if (updated.length > 0) {
+      replaceElements(updated, true);
+      if (hex) pushRecentColor(hex);
+    }
   };
 
   const handleLayerMove = (dir: 'front' | 'back') => {
-    if (!selectedElement) return;
-    const els = activePage.elements.filter((el) => el.id !== selectedElement.id);
-    const nextEls = dir === 'front' ? [...els, selectedElement] : [selectedElement, ...els];
+    if (selectedElements.length === 0) return;
+    const idSet = new Set(selectedElements.map((e) => e.id));
+    const moved = activePage.elements.filter((el) => idSet.has(el.id));
+    const rest = activePage.elements.filter((el) => !idSet.has(el.id));
+    const nextEls = dir === 'front' ? [...rest, ...moved] : [...moved, ...rest];
     const nextPages = pages.map((p, idx) => (idx === safePageIndex ? { ...p, elements: nextEls } : p));
     setPages(nextPages);
     persistBoard(nextPages, safePageIndex, true);
@@ -2603,10 +2939,12 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   );
 
   const startResizeHandle = (e: React.PointerEvent<HTMLButtonElement>, handle: ResizeHandle) => {
-    if (!isTeacher || !selectedElement || !selectedBounds) return;
+    if (!isTeacher || selectedElements.length === 0 || !selectedBounds) return;
     e.stopPropagation();
     e.preventDefault();
-    const origEl = selectedElement;
+    const isMulti = selectedElements.length > 1;
+    const origEls = selectedElements.map((el) => ({ ...el }));
+    const origEl = origEls[0];
     const origBox = { ...selectedBounds };
     const startRect = canvasRef.current?.getBoundingClientRect() || containerRef.current?.getBoundingClientRect();
     const startLocal = startRect
@@ -2618,10 +2956,11 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     };
 
     dragStateRef.current = {
-      kind: 'resize',
+      kind: isMulti ? 'multi-resize' : 'resize',
       handle,
       startPt,
       origEl,
+      origEls,
       origBox,
     };
     let latestBox: BBox = { ...origBox };
@@ -2638,7 +2977,13 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       if (handle.includes('n')) y1 = Math.min(y2 - 24, wy);
       if (handle.includes('s')) y2 = Math.max(y1 + 24, wy);
       latestBox = { x1, y1, x2, y2 };
-      dragPreviewElRef.current = resizeElementFromBounds(origEl, origBox, latestBox);
+      if (isMulti) {
+        dragPreviewMultiRef.current = origEls.map((el) =>
+          resizeElementFromBounds(el, origBox, latestBox)
+        );
+      } else {
+        dragPreviewElRef.current = resizeElementFromBounds(origEl, origBox, latestBox);
+      }
       syncSelectionBoxDom(latestBox);
       scheduleActiveOverlay();
     };
@@ -2647,11 +2992,15 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       window.removeEventListener('pointermove', onWindowMove);
       window.removeEventListener('pointerup', finishResize);
       window.removeEventListener('pointercancel', finishResize);
+      const committedMulti = dragPreviewMultiRef.current;
       const committed = dragPreviewElRef.current;
       dragStateRef.current = null;
       dragPreviewElRef.current = null;
+      dragPreviewMultiRef.current = null;
       scheduleActiveOverlay();
-      if (committed) {
+      if (committedMulti && committedMulti.length > 0) {
+        replaceElements(committedMulti, true);
+      } else if (committed) {
         replaceElement(committed, true);
       }
     };
@@ -2702,33 +3051,52 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         tool === 'doubleArrow');
     const pt = toWorldPoint(e, canSnapToRuler);
 
+    const rectForDown = canvasRef.current?.getBoundingClientRect();
+    if (rectForDown && rectForDown.width > 0 && rectForDown.height > 0) {
+      publishTeacherPresence(
+        {
+          x: (e.clientX - rectForDown.left) / rectForDown.width,
+          y: (e.clientY - rectForDown.top) / rectForDown.height,
+          down: true,
+        },
+        true
+      );
+    }
+
     if (tool === 'select') {
-      let hit: WhiteboardElement | null = null;
-      for (let i = activePage.elements.length - 1; i >= 0; i--) {
-        const candidate = activePage.elements[i];
-        if (candidate.locked) continue;
-        if (hitTestElement(candidate, pt, 10)) {
-          hit = candidate;
-          break;
-        }
-      }
-      if (hit) {
-        const box = getElementBounds(hit);
-        setSelectedId(hit.id);
-        if (box) {
+      // If user clicks inside an active multi/single selection bounding box, move ALL selected items together!
+      if (selectedElements.length > 0 && selectedBounds) {
+        const pad = 10 / zoom;
+        if (
+          pt.x >= selectedBounds.x1 - pad &&
+          pt.x <= selectedBounds.x2 + pad &&
+          pt.y >= selectedBounds.y1 - pad &&
+          pt.y <= selectedBounds.y2 + pad
+        ) {
           try {
             e.currentTarget.setPointerCapture(e.pointerId);
           } catch {}
           dragStateRef.current = {
-            kind: 'move',
+            kind: selectedElements.length > 1 ? 'multi-move' : 'move',
             startPt: pt,
-            origEl: hit,
-            origBox: box,
+            origEl: selectedElements[0],
+            origEls: selectedElements.map((el) => ({ ...el })),
+            origBox: { ...selectedBounds },
           };
+          return;
         }
-      } else {
-        setSelectedId(null);
       }
+      // Otherwise start a freehand LASSO region selection! (Quick tap on an element still selects it on pointerUp.)
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {}
+      lassoPointsRef.current = [pt];
+      dragStateRef.current = {
+        kind: 'lasso',
+        startPt: pt,
+        origBox: { x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y },
+      };
+      scheduleActiveOverlay();
       return;
     }
 
@@ -2762,11 +3130,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {}
     isDrawingRef.current = true;
-    hasHoldSnappedRef.current = false;
-    if (holdSnapTimerRef.current !== null) {
-      window.clearTimeout(holdSnapTimerRef.current);
-      holdSnapTimerRef.current = null;
-    }
     const isStroke = STROKE_TOOLS_SET.has(tool);
     const currentGroup = getStyleGroupForTool(tool);
     const st = toolStyles[currentGroup];
@@ -2856,7 +3219,26 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
 
     if (tool === 'select' && dragStateRef.current) {
       const ds = dragStateRef.current;
-      if (ds.kind === 'move') {
+      if (ds.kind === 'lasso') {
+        const arr = lassoPointsRef.current;
+        const prev = arr[arr.length - 1];
+        if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 3) {
+          arr.push(pt);
+        }
+        scheduleActiveOverlay();
+        return;
+      }
+      if (ds.kind === 'multi-move' && ds.origEls) {
+        const dx = pt.x - ds.startPt.x;
+        const dy = pt.y - ds.startPt.y;
+        dragPreviewMultiRef.current = ds.origEls.map((el) => translateElement(el, dx, dy));
+        syncSelectionBoxDom({
+          x1: ds.origBox.x1 + dx,
+          y1: ds.origBox.y1 + dy,
+          x2: ds.origBox.x2 + dx,
+          y2: ds.origBox.y2 + dy,
+        });
+      } else if (ds.kind === 'move' && ds.origEl) {
         const dx = pt.x - ds.startPt.x;
         const dy = pt.y - ds.startPt.y;
         const moved = translateElement(ds.origEl, dx, dy);
@@ -2867,7 +3249,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
           x2: ds.origBox.x2 + dx,
           y2: ds.origBox.y2 + dy,
         });
-      } else if (ds.kind === 'resize' && ds.handle) {
+      } else if (ds.kind === 'resize' && ds.handle && ds.origEl) {
         let { x1, y1, x2, y2 } = ds.origBox;
         if (ds.handle.includes('w')) x1 = Math.min(x2 - 24, pt.x);
         if (ds.handle.includes('e')) x2 = Math.max(x1 + 24, pt.x);
@@ -2913,20 +3295,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
           draft.points.push(pt);
         }
       }
-      // Hold-to-Snap: pausing ~380ms at stroke end snaps freehand shape live!
-      if (autoShapeEnabled && (draft.tool === 'pen' || draft.tool === 'pencil') && !hasHoldSnappedRef.current) {
-        if (holdSnapTimerRef.current !== null) window.clearTimeout(holdSnapTimerRef.current);
-        holdSnapTimerRef.current = window.setTimeout(() => {
-          const cur = draftRef.current;
-          if (!cur || !isDrawingRef.current) return;
-          const snapped = detectSmartShape(cur);
-          if (snapped) {
-            draftRef.current = snapped;
-            hasHoldSnappedRef.current = true;
-            scheduleActiveOverlay();
-          }
-        }, 380);
-      }
     } else {
       draft.x2 = pt.x;
       draft.y2 = pt.y;
@@ -2940,23 +3308,78 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       lastPanPointerRef.current = null;
       return;
     }
-    if (holdSnapTimerRef.current !== null) {
-      window.clearTimeout(holdSnapTimerRef.current);
-      holdSnapTimerRef.current = null;
+    const rectForUp = canvasRef.current?.getBoundingClientRect();
+    if (rectForUp && rectForUp.width > 0 && rectForUp.height > 0) {
+      publishTeacherPresence(
+        {
+          x: (e.clientX - rectForUp.left) / rectForUp.width,
+          y: (e.clientY - rectForUp.top) / rectForUp.height,
+          down: false,
+        },
+        true
+      );
     }
     if (tool === 'pan') {
       lastPanPointerRef.current = null;
       return;
     }
     if (tool === 'select' && dragStateRef.current) {
-      const committed = dragPreviewElRef.current;
+      const ds = dragStateRef.current;
       dragStateRef.current = null;
-      dragPreviewElRef.current = null;
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {}
+      if (ds.kind === 'lasso') {
+        const poly = lassoPointsRef.current;
+        lassoPointsRef.current = [];
+        scheduleActiveOverlay();
+        let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+        for (const p of poly) {
+          if (p.x < x1) x1 = p.x;
+          if (p.y < y1) y1 = p.y;
+          if (p.x > x2) x2 = p.x;
+          if (p.y > y2) y2 = p.y;
+        }
+        const diag = Math.hypot(x2 - x1, y2 - y1);
+        if (poly.length < 4 || diag < 18) {
+          // Quick single tap: select element under pointer if any
+          let hit: WhiteboardElement | null = null;
+          for (let i = activePage.elements.length - 1; i >= 0; i--) {
+            const candidate = activePage.elements[i];
+            if (candidate.locked || candidate.hidden) continue;
+            if (hitTestElement(candidate, ds.startPt, 12)) {
+              hit = candidate;
+              break;
+            }
+          }
+          setSelectedId(hit ? hit.id : null);
+          setSelectedIds(hit ? [hit.id] : []);
+          return;
+        }
+        const lassoBox: BBox = { x1, y1, x2, y2 };
+        const matched = activePage.elements.filter((el) =>
+          doesElementMatchLasso(el, poly, lassoBox)
+        );
+        if (matched.length === 1) {
+          setSelectedId(matched[0].id);
+          setSelectedIds([matched[0].id]);
+        } else if (matched.length > 1) {
+          setSelectedId(null);
+          setSelectedIds(matched.map((m) => m.id));
+        } else {
+          setSelectedId(null);
+          setSelectedIds([]);
+        }
+        return;
+      }
+      const committedMulti = dragPreviewMultiRef.current;
+      const committed = dragPreviewElRef.current;
+      dragPreviewElRef.current = null;
+      dragPreviewMultiRef.current = null;
       scheduleActiveOverlay();
-      if (committed) {
+      if (committedMulti && committedMulti.length > 0) {
+        replaceElements(committedMulti, true);
+      } else if (committed) {
         replaceElement(committed, true);
       }
       return;
@@ -2983,15 +3406,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {}
-    let finalElement = draft;
-    if (
-      autoShapeEnabled &&
-      !hasHoldSnappedRef.current &&
-      (draft.tool === 'pen' || draft.tool === 'pencil')
-    ) {
-      const snapped = detectSmartShape(draft);
-      if (snapped) finalElement = snapped;
-    }
+    const finalElement = draft;
     // Disappearing Annotator Ink mode: fades smoothly after 2.4s without cluttering notes!
     if (fadeInkMode && (finalElement.tool === 'pen' || finalElement.tool === 'pencil' || finalElement.tool === 'highlighter' || SHAPE_SET.has(finalElement.tool as WhiteboardTool))) {
       fadingStrokesRef.current.push({ el: finalElement, expiresAt: performance.now() + 2400 });
@@ -4042,8 +4457,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         }`}
       />
 
-      {/* Selection Frame + Corner Resize Handles + Floating Action Bar (Select Tool) */}
-      {isTeacher && tool === 'select' && selectedElement && selectedBounds && (
+      {/* Selection Frame + Corner Resize Handles + Frosted Action Bar (Single or Lasso Multi-Select!) */}
+      {isTeacher && tool === 'select' && selectedElements.length > 0 && selectedBounds && (
         <div
           ref={selectionBoxRef}
           data-no-autohide
@@ -4055,7 +4470,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
             height: Math.max(24, (selectedBounds.y2 - selectedBounds.y1) * zoom),
           }}
         >
-          <div className="w-full h-full border-2 border-blue-500 rounded-md shadow-[0_0_0_1px_rgba(255,255,255,0.65)]" />
+          <div className="w-full h-full border-2 border-dashed border-blue-500 rounded-lg bg-blue-500/[0.04] shadow-[0_0_0_1px_rgba(255,255,255,0.65)]" />
 
           {/* Corner Resize Handles (generous touch-friendly hit targets) */}
           {(['nw', 'ne', 'sw', 'se'] as ResizeHandle[]).map((h) => (
@@ -4075,190 +4490,440 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
             </button>
           ))}
 
-          {/* Floating Contextual Actions Bar */}
-          <div className="pointer-events-auto absolute left-1/2 -translate-x-1/2 -top-11 flex items-center gap-1 px-1.5 py-1 rounded-xl bg-slate-900/95 text-white border border-white/15 shadow-2xl whitespace-nowrap">
-            {(selectedElement.tool === 'text' || selectedElement.tool === 'note') && (
-              <button
-                type="button"
-                onClick={handleEditSelectedText}
-                title="Edit text"
-                className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
-              >
-                <Edit3 className="w-3.5 h-3.5 text-sky-300" />
-              </button>
-            )}
-            {selectedElement.tool === 'image' && (
-              <>
+          {/* Floating Contextual Actions Bar: Recolor + Shape Fill + Transform + Delete */}
+          <div className="pointer-events-auto absolute left-1/2 -translate-x-1/2 -top-[52px] flex flex-col items-center gap-1">
+            <div className="flex items-center gap-1 px-2 py-1 rounded-2xl bg-slate-950/88 backdrop-blur-xl text-white border border-white/15 shadow-2xl whitespace-nowrap">
+              {selectedElements.length > 1 && (
+                <span className="px-1.5 py-0.5 rounded-lg bg-blue-600/80 text-[9.5px] font-bold tabular-nums mr-0.5">
+                  {selectedElements.length}
+                </span>
+              )}
+              {['#0f172a', '#ef4444', '#2563eb', '#16a34a', '#f59e0b', '#9333ea', '#ffffff'].map((hex) => (
+                <button
+                  key={`sc-${hex}`}
+                  type="button"
+                  onClick={() => handleRecolorSelected(hex)}
+                  title={`Change color to ${hex}`}
+                  className="w-4 h-4 rounded-full border border-white/50 hover:scale-125 transition-transform cursor-pointer shrink-0"
+                  style={{ backgroundColor: hex }}
+                />
+              ))}
+              {hasFillableSelected && (
+                <>
+                  <div className="w-px h-4 bg-white/20 mx-0.5" />
+                  <span className="text-[9px] font-bold text-slate-300 uppercase mr-0.5">Fill</span>
+                  <button
+                    type="button"
+                    onClick={() => handleFillSelectedShapes(null)}
+                    title="Clear shape fill"
+                    className="w-4 h-4 rounded border border-white/50 bg-transparent text-[9px] font-bold text-rose-300 flex items-center justify-center hover:scale-110 cursor-pointer shrink-0"
+                  >
+                    ×
+                  </button>
+                  {['#fef08a', '#bae6fd', '#bbf7d0', '#fecdd3', '#ddd6fe', '#fed7aa', '#0f172a'].map((hex) => (
+                    <button
+                      key={`fc-${hex}`}
+                      type="button"
+                      onClick={() => handleFillSelectedShapes(hex)}
+                      title={`Fill shape with ${hex}`}
+                      className="w-4 h-4 rounded border border-white/60 hover:scale-125 transition-transform cursor-pointer shrink-0"
+                      style={{ backgroundColor: hex }}
+                    />
+                  ))}
+                </>
+              )}
+              <div className="w-px h-4 bg-white/20 mx-0.5" />
+              {selectedElement && (selectedElement.tool === 'text' || selectedElement.tool === 'note') && (
                 <button
                   type="button"
-                  onClick={() => handleFillImageToBoard(selectedElement)}
-                  title="Fill entire whiteboard screen & lock behind ink"
-                  className="h-7 px-2 rounded-lg bg-blue-600/80 hover:bg-blue-500 text-white text-[10px] font-bold flex items-center gap-1 cursor-pointer"
-                >
-                  <Maximize2 className="w-3 h-3" />
-                  <span>Fill Screen</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleToggleImageFitMode(selectedElement)}
-                  title="Toggle Contain (no crop) / Cover (edge-to-edge)"
-                  className="h-7 px-2 rounded-lg hover:bg-white/15 text-[10px] font-bold text-slate-100 cursor-pointer"
-                >
-                  {selectedElement.fitMode === 'cover' ? 'Fit' : 'Cover'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleToggleElementLock(selectedElement)}
-                  title="Lock image behind ink"
+                  onClick={handleEditSelectedText}
+                  title="Edit text"
                   className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
                 >
-                  {selectedElement.locked ? (
-                    <Lock className="w-3.5 h-3.5 text-amber-300" />
-                  ) : (
-                    <Unlock className="w-3.5 h-3.5 text-slate-200" />
-                  )}
+                  <Edit3 className="w-3.5 h-3.5 text-sky-300" />
                 </button>
-                <div className="w-px h-4 bg-white/20" />
-              </>
-            )}
-            <button
-              type="button"
-              onClick={handleDuplicateSelected}
-              title="Duplicate (Ctrl+C/V)"
-              className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
-            >
-              <Copy className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => replaceElement({ ...selectedElement, flipX: !selectedElement.flipX }, true)}
-              title="Flip Horizontal"
-              className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
-            >
-              <FlipHorizontal2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => replaceElement({ ...selectedElement, flipY: !selectedElement.flipY }, true)}
-              title="Flip Vertical"
-              className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
-            >
-              <FlipVertical2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                replaceElement({ ...selectedElement, rotation: ((selectedElement.rotation || 0) + 90) % 360 }, true)
-              }
-              title="Rotate 90°"
-              className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
-            >
-              <RotateCw className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => handleLayerMove('front')}
-              title="Bring forward"
-              className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
-            >
-              <ArrowUpToLine className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => handleLayerMove('back')}
-              title="Send back"
-              className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
-            >
-              <ArrowDownToLine className="w-3.5 h-3.5" />
-            </button>
-            <div className="w-px h-4 bg-white/20" />
-            <button
-              type="button"
-              onClick={() => deleteElementById(selectedElement.id)}
-              title="Delete selected item"
-              className="w-7 h-7 rounded-lg hover:bg-rose-500/40 text-rose-300 flex items-center justify-center cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
+              )}
+              {selectedElement && selectedElement.tool === 'image' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleFillImageToBoard(selectedElement)}
+                    title="Fill entire whiteboard screen & lock behind ink"
+                    className="h-7 px-2 rounded-lg bg-blue-600/80 hover:bg-blue-500 text-white text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Maximize2 className="w-3 h-3" />
+                    <span>Fill</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleImageFitMode(selectedElement)}
+                    title="Toggle Contain / Cover"
+                    className="h-7 px-2 rounded-lg hover:bg-white/15 text-[10px] font-bold text-slate-100 cursor-pointer"
+                  >
+                    {selectedElement.fitMode === 'cover' ? 'Fit' : 'Cover'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleElementLock(selectedElement)}
+                    title="Lock image behind ink"
+                    className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+                  >
+                    {selectedElement.locked ? (
+                      <Lock className="w-3.5 h-3.5 text-amber-300" />
+                    ) : (
+                      <Unlock className="w-3.5 h-3.5 text-slate-200" />
+                    )}
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={handleDuplicateSelected}
+                title="Duplicate"
+                className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+              {selectedElement && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => replaceElement({ ...selectedElement, flipX: !selectedElement.flipX }, true)}
+                    title="Flip Horizontal"
+                    className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+                  >
+                    <FlipHorizontal2 className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => replaceElement({ ...selectedElement, flipY: !selectedElement.flipY }, true)}
+                    title="Flip Vertical"
+                    className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+                  >
+                    <FlipVertical2 className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      replaceElement({ ...selectedElement, rotation: ((selectedElement.rotation || 0) + 90) % 360 }, true)
+                    }
+                    title="Rotate 90°"
+                    className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+                  >
+                    <RotateCw className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => handleLayerMove('front')}
+                title="Bring forward"
+                className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+              >
+                <ArrowUpToLine className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => handleLayerMove('back')}
+                title="Send back"
+                className="w-7 h-7 rounded-lg hover:bg-white/15 flex items-center justify-center cursor-pointer"
+              >
+                <ArrowDownToLine className="w-3.5 h-3.5" />
+              </button>
+              <div className="w-px h-4 bg-white/20" />
+              <button
+                type="button"
+                onClick={deleteSelectedElements}
+                title="Delete selected item(s)"
+                className="w-7 h-7 rounded-lg hover:bg-rose-500/40 text-rose-300 flex items-center justify-center cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         </div>
       )}
 
       {/* Laser pointer trail & eraser cursor now render at 120fps on activeCanvasRef above! */}
 
-      {/* STUDENT VIEW-ONLY REPLICA: Live teacher cursor + active tool + active panel banner */}
-      {!isTeacher && teacherPresence && (
+      {/* STUDENT VIEW-ONLY REPLICA: Read-only overlays + live teacher cursor + exact 1:1 dark-glass icon toolbar */}
+      {!isTeacher && (
         <>
-          {typeof teacherPresence.cursorX === 'number' &&
-            typeof teacherPresence.cursorY === 'number' &&
-            Date.now() - (teacherPresence.updatedAt || 0) < 12_000 && (
-              <div
-                className="pointer-events-none absolute z-[26] -translate-x-1/2 -translate-y-1/2 transition-all duration-75 ease-out"
-                style={{
-                  left: `${teacherPresence.cursorX * 100}%`,
-                  top: `${teacherPresence.cursorY * 100}%`,
-                }}
-              >
-                <div
-                  className={`w-4 h-4 rounded-full border-2 border-white shadow-lg flex items-center justify-center ${
-                    teacherPresence.cursorDown ? 'scale-125 ring-4 ring-white/40' : 'scale-100'
-                  }`}
-                  style={{ backgroundColor: teacherPresence.activeColor || '#2563eb' }}
+          {teacherPresence && (
+            <>
+              {/* Exact real-time mirror of teacher's teaching instruments & masks */}
+              {teacherPresence.overlays?.ruler && (
+                <InteractiveRuler
+                  state={teacherPresence.overlays.ruler}
+                  onChange={() => {}}
+                  onClose={() => {}}
+                  forceRotated={forceRotated}
+                  readOnly
                 />
-                <span className="mt-1 block px-1.5 py-0.5 rounded bg-slate-900/88 text-white text-[9.5px] font-bold capitalize whitespace-nowrap shadow">
-                  {teacherPresence.activeTool || 'pen'}
-                </span>
-              </div>
-            )}
+              )}
+              {teacherPresence.overlays?.protractor && (
+                <InteractiveProtractor
+                  state={teacherPresence.overlays.protractor}
+                  onChange={() => {}}
+                  onClose={() => {}}
+                  forceRotated={forceRotated}
+                  readOnly
+                />
+              )}
+              {teacherPresence.overlays?.setSquare && (
+                <InteractiveSetSquare
+                  state={teacherPresence.overlays.setSquare}
+                  onChange={() => {}}
+                  onClose={() => {}}
+                  forceRotated={forceRotated}
+                  readOnly
+                />
+              )}
+              {teacherPresence.overlays?.spotlight && (
+                <SpotlightMask
+                  state={teacherPresence.overlays.spotlight}
+                  onClose={() => {}}
+                  forceRotated={forceRotated}
+                  readOnly
+                />
+              )}
+              {teacherPresence.overlays?.curtain && (
+                <ScreenShadeCurtain
+                  state={teacherPresence.overlays.curtain}
+                  onClose={() => {}}
+                  forceRotated={forceRotated}
+                  readOnly
+                />
+              )}
+              {teacherPresence.overlays?.timer && (
+                <TeachingTimer
+                  state={teacherPresence.overlays.timer}
+                  onClose={() => {}}
+                  forceRotated={forceRotated}
+                  readOnly
+                />
+              )}
 
-          {teacherPresence.activePanel && (
-            <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-[25] px-3 py-1 rounded-full bg-slate-900/90 border border-white/15 text-white text-[11px] font-bold shadow-xl flex items-center gap-1.5 whitespace-nowrap">
-              <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
-              <span className="capitalize">
-                {teacherPresence.activePanel === 'poll'
-                  ? 'Instructor is creating a poll...'
-                  : `Instructor opened ${teacherPresence.activePanel}`}
-              </span>
-            </div>
+              {typeof teacherPresence.cursorX === 'number' &&
+                typeof teacherPresence.cursorY === 'number' &&
+                Date.now() - (teacherPresence.updatedAt || 0) < 12_000 && (
+                  <div
+                    className="pointer-events-none absolute z-[26] -translate-x-1/2 -translate-y-1/2 transition-all duration-75 ease-out"
+                    style={{
+                      left: `${teacherPresence.cursorX * 100}%`,
+                      top: `${teacherPresence.cursorY * 100}%`,
+                    }}
+                  >
+                    {teacherPresence.activeTool === 'laser' ? (
+                      <div className="relative flex flex-col items-center">
+                        <div className="relative flex items-center justify-center">
+                          <span className="absolute w-7 h-7 rounded-full bg-rose-500/35 blur-[2px] animate-ping" />
+                          <span className="w-3.5 h-3.5 rounded-full bg-rose-500 border-2 border-white shadow-[0_0_16px_rgba(244,63,94,0.9)]" />
+                        </div>
+                        <span className="mt-1 block px-1.5 py-0.5 rounded bg-slate-950/85 text-rose-200 text-[9px] font-bold whitespace-nowrap shadow">
+                          {teacherPresence.activeToolLabel || 'Laser'}
+                        </span>
+                      </div>
+                    ) : teacherPresence.activeTool === 'eraser' || teacherPresence.activeTool === 'areaEraser' ? (
+                      <div
+                        className="rounded-full border-2 border-dashed border-rose-500 bg-rose-500/15 shadow-[0_0_12px_rgba(244,63,94,0.4)] backdrop-blur-[1px]"
+                        style={{
+                          width: `${Math.max(22, Math.min(64, teacherPresence.eraserWidth || 28))}px`,
+                          height: `${Math.max(22, Math.min(64, teacherPresence.eraserWidth || 28))}px`,
+                        }}
+                      />
+                    ) : (
+                      <div
+                        className={`w-3.5 h-3.5 rounded-full border-2 border-white shadow-lg ${
+                          teacherPresence.cursorDown ? 'scale-125 ring-4 ring-white/40' : 'scale-100'
+                        }`}
+                        style={{ backgroundColor: teacherPresence.activeColor || '#2563eb' }}
+                      />
+                    )}
+                  </div>
+                )}
+
+              {(teacherPresence.activePanel === 'poll' ||
+                teacherPresence.overlays?.calculatorOpen ||
+                teacherPresence.overlays?.graphOpen ||
+                teacherPresence.overlays?.tableOpen ||
+                teacherPresence.overlays?.stickersOpen) && (
+                <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-[25] px-3.5 py-1 rounded-full bg-slate-950/75 backdrop-blur-xl border border-white/15 text-white text-[11px] font-semibold shadow-2xl flex items-center gap-2 whitespace-nowrap">
+                  <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
+                  <span>
+                    {teacherPresence.activePanel === 'poll'
+                      ? 'Teacher is running a poll'
+                      : teacherPresence.overlays?.calculatorOpen
+                      ? 'Teacher is using Calculator'
+                      : teacherPresence.overlays?.graphOpen
+                      ? 'Teacher is using Graph Plotter'
+                      : teacherPresence.overlays?.tableOpen
+                      ? 'Teacher is inserting a Table'
+                      : 'Teacher is choosing a Diagram'}
+                  </span>
+                </div>
+              )}
+            </>
           )}
 
-          {/* Read-only mini toolbar showing which tool & color the teacher is actively using */}
-          <div className="pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 z-[24] flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-slate-900/85 border border-white/15 text-white shadow-xl">
-            <span
-              className="w-3 h-3 rounded-full border border-white/60 shrink-0"
-              style={{ backgroundColor: teacherPresence.activeColor || '#2563eb' }}
-            />
-            {[
-              { id: 'select', label: 'Select' },
-              { id: 'pen', label: 'Pen' },
-              { id: 'highlighter', label: 'Highlight' },
-              { id: 'eraser', label: 'Eraser' },
-              { id: 'text', label: 'Text' },
-              { id: 'laser', label: 'Laser' },
-            ].map((item) => {
-              const isActive =
-                teacherPresence.activeTool === item.id ||
-                (item.id === 'pen' &&
-                  ['pencil', 'calligraphy', 'marker', 'brush', 'finePen', 'thickPen'].includes(
-                    teacherPresence.activeTool || ''
-                  ));
-              return (
-                <span
-                  key={item.id}
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold transition-colors ${
-                    isActive
-                      ? 'bg-blue-600 text-white shadow-sm'
-                      : 'text-slate-400 opacity-70'
-                  }`}
-                >
-                  {item.label}
+          {/* EXACT 1:1 READ-ONLY MIRROR OF TEACHER'S ICON TOOLBAR (always visible from frame 1) */}
+          {!teacherPresence?.focusZenMode && !teacherPresence?.viewMode && (
+            <div
+              data-no-autohide
+              className={`pointer-events-none absolute ${chromeVisible ? 'bottom-[68px]' : 'bottom-3'} left-1/2 -translate-x-1/2 z-30 max-w-[97vw]`}
+              aria-label="Teacher live toolbar mirror"
+            >
+              <div className="flex items-center gap-1 px-2 py-1.5 rounded-2xl bg-slate-900/[0.97] text-white border border-white/15 shadow-2xl overflow-x-auto no-scrollbar">
+                {(() => {
+                  const tRaw = (teacherPresence?.activeTool || 'pen').toLowerCase();
+                  const pRaw = (teacherPresence?.activePanel || '').toLowerCase();
+                  const ov = teacherPresence?.overlays;
+                  const activeCol = teacherPresence?.activeColor || '#2563eb';
+                  const btnBase =
+                    'h-9 px-2 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 whitespace-nowrap transition-colors';
+                  return toolbarPrefs.order
+                    .filter((id) => !toolbarPrefs.hidden.includes(id))
+                    .map((id) => {
+                      const meta = TOOLBAR_META[id];
+                      if (id === 'select') {
+                        return (
+                          <span key={id} className={`${btnBase} ${tRaw === 'select' ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
+                            <MousePointer2 className="w-4 h-4" />
+                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      if (id === 'drawing') {
+                        const active =
+                          pRaw === 'drawing' ||
+                          ['pen', 'pencil', 'calligraphy', 'marker', 'brush', 'finepen', 'thickpen', 'highlighter', 'laser'].includes(tRaw);
+                        return (
+                          <span key={id} className={`${btnBase} relative ${active ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
+                            <Pen className="w-4 h-4" />
+                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                            <span
+                              className="absolute bottom-1 right-1 w-1.5 h-1.5 rounded-full border border-white/80"
+                              style={{ backgroundColor: activeCol }}
+                            />
+                          </span>
+                        );
+                      }
+                      if (id === 'eraser') {
+                        const active = pRaw === 'eraser' || tRaw === 'eraser' || tRaw === 'areaeraser';
+                        return (
+                          <span key={id} className={`${btnBase} ${active ? 'bg-rose-600 text-white' : 'text-slate-200'}`}>
+                            <Eraser className="w-4 h-4" />
+                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      if (id === 'undo') {
+                        return (
+                          <span key={id} className={`${btnBase} text-slate-200/75`}>
+                            <Undo2 className="w-4 h-4" />
+                          </span>
+                        );
+                      }
+                      if (id === 'redo') {
+                        return (
+                          <React.Fragment key={id}>
+                            <span className={`${btnBase} text-slate-200/50`}>
+                              <Redo2 className="w-4 h-4" />
+                            </span>
+                            <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
+                          </React.Fragment>
+                        );
+                      }
+                      if (id === 'geometry') {
+                        const active =
+                          pRaw === 'geometry' ||
+                          pRaw === 'shapes' ||
+                          ['line', 'dashedline', 'arrow', 'doublearrow', 'rect', 'circle', 'triangle', 'ellipse', 'polygon', 'compass'].includes(tRaw) ||
+                          Boolean(ov?.ruler || ov?.protractor || ov?.setSquare);
+                        return (
+                          <span key={id} className={`${btnBase} ${active ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
+                            <Shapes className="w-4 h-4" />
+                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      if (id === 'math') {
+                        const active = pRaw === 'math' || pRaw === 'equation' || Boolean(ov?.tableOpen);
+                        return (
+                          <span key={id} className={`${btnBase} ${active ? 'bg-indigo-600 text-white' : 'text-amber-300'}`}>
+                            <Sigma className="w-4 h-4" />
+                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      if (id === 'calculator') {
+                        const active = Boolean(ov?.calculatorOpen || pRaw.includes('calc'));
+                        return (
+                          <span key={id} className={`${btnBase} ${active ? 'bg-cyan-600 text-white' : 'text-cyan-300'}`}>
+                            <Calculator className="w-4 h-4" />
+                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      if (id === 'text') {
+                        return (
+                          <span key={id} className={`${btnBase} ${tRaw === 'text' ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
+                            <Type className="w-4 h-4" />
+                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      if (id === 'insert') {
+                        return (
+                          <span key={id} className={`${btnBase} ${pRaw === 'insert' ? 'bg-teal-600 text-white' : 'text-teal-300'}`}>
+                            <Plus className="w-4 h-4" />
+                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      if (id === 'enhancer') {
+                        return (
+                          <span key={id} className={`${btnBase} ${pRaw === 'enhancer' ? 'bg-indigo-600 text-white' : 'text-indigo-300'}`}>
+                            <Wand2 className="w-4 h-4" />
+                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      if (id === 'viewMode') {
+                        return (
+                          <span key={id} className={`${btnBase} text-slate-200`}>
+                            <Eye className="w-4 h-4" />
+                          </span>
+                        );
+                      }
+                      if (id === 'pages') {
+                        return (
+                          <span key={id} className={`${btnBase} ${pRaw === 'pages' ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
+                            <Layers className="w-4 h-4" />
+                          </span>
+                        );
+                      }
+                      if (id === 'more') {
+                        return (
+                          <span key={id} className={`${btnBase} ${pRaw === 'more' ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
+                            <SlidersHorizontal className="w-4 h-4" />
+                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      return null;
+                    });
+                })()}
+                <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
+                <span className={`h-9 px-2 rounded-xl flex items-center justify-center shrink-0 ${(teacherPresence?.activePanel || '').toLowerCase() === 'layers' ? 'bg-purple-600 text-white' : 'text-slate-200'}`}>
+                  <Layers className="w-4 h-4" />
                 </span>
-              );
-            })}
-            <span className="text-[9px] font-semibold text-slate-400 pl-1 border-l border-white/15">
-              View-only
-            </span>
-          </div>
+                <span className="h-9 px-2 rounded-xl flex items-center justify-center shrink-0 text-sky-300">
+                  <SearchIcon className="w-4 h-4" />
+                </span>
+              </div>
+            </div>
+          )}
         </>
       )}
 
@@ -4291,18 +4956,21 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       )}
       {showSpotlight && (
         <SpotlightMask
+          onChange={setSpotlightState}
           onClose={() => setShowSpotlight(false)}
           forceRotated={forceRotated}
         />
       )}
       {showCurtain && (
         <ScreenShadeCurtain
+          onChange={setCurtainState}
           onClose={() => setShowCurtain(false)}
           forceRotated={forceRotated}
         />
       )}
       {showTimer && (
         <TeachingTimer
+          onSyncChange={setTimerState}
           onClose={() => setShowTimer(false)}
           forceRotated={forceRotated}
         />
@@ -4554,7 +5222,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
 
         {/* RIGHT: Teacher-only Zoom Pill + Background + Send Notes + More (Zero Zoom for Students!) */}
         <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
-          {isTeacher && (
+          {isTeacher ? (
             <div className="hidden sm:flex items-center gap-0.5 h-9 px-1 rounded-2xl bg-slate-900/95 text-white border border-white/15 shadow-xl">
               <button
                 type="button"
@@ -4580,6 +5248,18 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
               >
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
+            </div>
+          ) : (
+            <div className="pointer-events-none hidden sm:flex items-center gap-0.5 h-9 px-1 rounded-2xl bg-slate-900/95 text-white/90 border border-white/15 shadow-xl">
+              <span className="w-7 h-7 rounded-xl flex items-center justify-center opacity-70">
+                <ZoomOut className="w-3.5 h-3.5" />
+              </span>
+              <span className="text-[10px] font-bold tabular-nums px-1.5">
+                {Math.round(zoom * 100)}%
+              </span>
+              <span className="w-7 h-7 rounded-xl flex items-center justify-center opacity-70">
+                <ZoomIn className="w-3.5 h-3.5" />
+              </span>
             </div>
           )}
 
@@ -4948,7 +5628,27 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                 if (id === "drawing") {
                   const active = activePanel === "drawing" || (STROKE_TOOLS_SET.has(tool) && tool !== "eraser");
                   return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => { if (!STROKE_TOOLS_SET.has(tool) || tool === "eraser") switchTool("pen"); openOrTogglePanel("drawing"); }} className={`${btnBase} ${active ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                    <button
+                      key={id}
+                      type="button"
+                      title="Tap to draw · Double-tap for pen styles & colors"
+                      onClick={() =>
+                        handleToolButtonTap(
+                          "drawing",
+                          () => {
+                            if (!STROKE_TOOLS_SET.has(tool) || tool === "eraser") {
+                              const restore = lastDrawToolRef.current && STROKE_TOOLS_SET.has(lastDrawToolRef.current) && lastDrawToolRef.current !== "eraser"
+                                ? lastDrawToolRef.current
+                                : "pen";
+                              switchTool(restore);
+                            }
+                            setActivePanel(null);
+                          },
+                          () => openOrTogglePanel("drawing")
+                        )
+                      }
+                      className={`${btnBase} ${active ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}
+                    >
                       <Pen className="w-4 h-4" />
                       <span className="hidden xl:inline">{meta.shortLabel}</span>
                     </button>
@@ -4957,7 +5657,22 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                 if (id === "eraser") {
                   const active = activePanel === "eraser" || tool === "eraser" || tool === "areaEraser";
                   return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => { if (tool !== "eraser" && tool !== "areaEraser") switchTool("eraser"); openOrTogglePanel("eraser"); }} className={`${btnBase} ${active ? "bg-rose-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                    <button
+                      key={id}
+                      type="button"
+                      title="Tap to erase · Double-tap for eraser options"
+                      onClick={() =>
+                        handleToolButtonTap(
+                          "eraser",
+                          () => {
+                            if (tool !== "eraser" && tool !== "areaEraser") switchTool("eraser");
+                            setActivePanel(null);
+                          },
+                          () => openOrTogglePanel("eraser")
+                        )
+                      }
+                      className={`${btnBase} ${active ? "bg-rose-600 text-white" : "text-slate-200 hover:bg-white/10"}`}
+                    >
                       <Eraser className="w-4 h-4" />
                       <span className="hidden xl:inline">{meta.shortLabel}</span>
                     </button>
@@ -4983,7 +5698,22 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                 if (id === "geometry") {
                   const active = activePanel === "geometry" || SHAPE_SET.has(tool) || tool === "compass";
                   return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("geometry")} className={`${btnBase} ${active ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                    <button
+                      key={id}
+                      type="button"
+                      title="Tap for last shape · Double-tap for all shapes & instruments"
+                      onClick={() =>
+                        handleToolButtonTap(
+                          "geometry",
+                          () => {
+                            switchTool(lastShapeVariant || "rect");
+                            setActivePanel(null);
+                          },
+                          () => openOrTogglePanel("geometry")
+                        )
+                      }
+                      className={`${btnBase} ${active ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}
+                    >
                       <Shapes className="w-4 h-4" />
                       <span className="hidden xl:inline">{meta.shortLabel}</span>
                     </button>

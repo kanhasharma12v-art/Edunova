@@ -588,27 +588,27 @@ export const LiveDoubtManager: React.FC<LiveDoubtManagerProps> = ({
             value={chapterInput}
             onChange={(e) => setChapterInput(e.target.value)}
             disabled={!questionsEnabled}
-            placeholder="Chapter / topic (optional)"
-            className="w-full h-8 px-3 rounded-xl bg-white/[0.05] border border-white/10 text-[11px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-blue-400"
+            placeholder="Topic (optional)"
+            className="w-full h-7 px-2.5 rounded-lg bg-white/[0.05] border border-white/10 text-[10.5px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-blue-400"
           />
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <input
               type="text"
               value={questionText}
               onChange={(e) => setQuestionText(e.target.value)}
               disabled={!questionsEnabled || submitting}
               placeholder={
-                questionsEnabled ? 'Ask your academic doubt...' : 'Questions paused by teacher'
+                questionsEnabled ? 'Ask your doubt...' : 'Questions paused by teacher'
               }
-              className="flex-1 h-10 px-3.5 rounded-2xl bg-white/[0.07] border border-white/10 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:border-blue-400"
+              className="flex-1 h-9 px-3 rounded-xl bg-white/[0.07] border border-white/10 text-[11.5px] text-white placeholder:text-slate-400 focus:outline-none focus:border-blue-400"
             />
             <button
               type="submit"
               disabled={!questionsEnabled || submitting || !questionText.trim()}
-              className="w-10 h-10 rounded-2xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center justify-center shrink-0"
+              className="w-9 h-9 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white flex items-center justify-center shrink-0 cursor-pointer"
               aria-label="Submit doubt"
             >
-              <Send className="w-4 h-4" />
+              <Send className="w-3.5 h-3.5" />
             </button>
           </div>
         </form>

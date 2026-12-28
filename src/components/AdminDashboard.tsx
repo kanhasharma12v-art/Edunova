@@ -40,7 +40,7 @@ import {
   setDoc,
   updateDoc,
 } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
 import {
   Doubt,
   Solution,
@@ -54,6 +54,8 @@ import {
 import { SUBJECTS } from '../lib/constants';
 import { AdminTeacherAssignmentsPanel } from './AdminTeacherAssignmentsPanel';
 import { AdminPlatformControlsPanel } from './AdminPlatformControlsPanel';
+import { AdminStudentAccessPanel } from './AdminStudentAccessPanel';
+import { useAuth } from '../context/AuthContext';
 
 export interface AccessCodeRecord {
   id: string;
@@ -146,10 +148,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onDeleteQuiz,
   onPurgeAllData,
 }) => {
+  const { setupAdminPassword } = useAuth();
   const [activeTab, setActiveTab] = useState<'platform' | 'students' | 'codes' | 'teachers' | 'overview' | 'doubts' | 'solutions' | 'subjects' | 'security'>('teachers');
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'accepted' | 'solved'>('all');
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+
+  // Permanent Admin Access Code Rotation State (inside Admin Panel only)
+  const [newAdminCode, setNewAdminCode] = useState('');
+  const [confirmAdminCode, setConfirmAdminCode] = useState('');
+  const [savingAdminCode, setSavingAdminCode] = useState(false);
+  const [adminCodeMsg, setAdminCodeMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // Student Directory & Academic Data State
   const [studentsList, setStudentsList] = useState<UserProfile[]>([]);
@@ -165,8 +174,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [generatingCode, setGeneratingCode] = useState(false);
   const [copiedCodeStr, setCopiedCodeStr] = useState<string | null>(null);
 
-  // Listen to Firestore users and accessCodes in real time
+  // Listen to legacy Firestore users and accessCodes only when a Firebase Auth user is active
   useEffect(() => {
+    if (!auth.currentUser) return;
     // 1. Students listener
     const usersUnsub = onSnapshot(
       collection(db, 'users'),
@@ -335,19 +345,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   return (
-    <div className="space-y-6 pb-28">
-      {/* 1. Admin Editorial Header */}
-      <section className="bg-white dark:bg-[#0f172a] rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+    <div className="space-y-5 pb-28 animate-slide-up">
+      {/* 1. Luminous Frosted Admin Header */}
+      <section className="glass-panel rounded-3xl overflow-hidden">
         <div className="p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
-            <p className="text-xs font-semibold uppercase tracking-widest text-emerald-700 dark:text-emerald-400">
+            <p className="text-xs font-semibold text-blue-600 dark:text-sky-400">
               Platform Administration
             </p>
-            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white">
               EduNova Command Center
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400 max-w-lg">
-              Manage teacher assignments, subject-wise access codes, doubts, curriculum, and platform security.
+              Manage teacher assignments, access codes, doubts, curriculum, and platform security.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
@@ -357,42 +367,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
 
         {/* Hairline-divided KPI Strip */}
-        <div className="border-t border-slate-100 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-100 dark:divide-slate-800 tabular-nums">
+        <div className="border-t border-slate-200/60 dark:border-indigo-300/12 grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-200/60 dark:divide-indigo-300/12 tabular-nums">
           <div className="p-4">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">Total Doubts</div>
-            <div className="text-2xl font-bold text-slate-900 dark:text-white mt-0.5">{doubts.length}</div>
+            <div className="text-2xl font-extrabold text-slate-900 dark:text-white mt-0.5">{doubts.length}</div>
             <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-0.5">
               {solvedCount} solved · {resolutionRate}%
             </p>
           </div>
           <div className="p-4">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">Pending Queue</div>
-            <div className="text-2xl font-bold text-amber-700 dark:text-amber-400 mt-0.5">{pendingCount}</div>
+            <div className="text-2xl font-extrabold text-amber-700 dark:text-amber-400 mt-0.5">{pendingCount}</div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{acceptedCount} in progress</p>
           </div>
           <div className="p-4">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">Video Solutions</div>
-            <div className="text-2xl font-bold text-slate-900 dark:text-white mt-0.5">{videoSolutionsCount}</div>
+            <div className="text-2xl font-extrabold text-slate-900 dark:text-white mt-0.5">{videoSolutionsCount}</div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Recorded by faculty</p>
           </div>
           <div className="p-4">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">Study Assets</div>
-            <div className="text-2xl font-bold text-slate-900 dark:text-white mt-0.5">{flashcards.length}</div>
+            <div className="text-2xl font-extrabold text-slate-900 dark:text-white mt-0.5">{flashcards.length}</div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{quizzes.length} quizzes</p>
           </div>
         </div>
       </section>
 
       {/* 2. Clean Underline Navigation Tabs */}
-      <nav className="flex items-center gap-5 border-b border-slate-200 dark:border-slate-800 overflow-x-auto scrollbar-none px-1">
+      <nav className="flex items-center gap-5 border-b border-slate-200/70 dark:border-indigo-300/15 overflow-x-auto no-scrollbar px-1">
         {[
-          { id: 'teachers' as const, label: 'Teacher Management' },
+          { id: 'teachers' as const, label: 'Teacher Codes' },
+          { id: 'students' as const, label: 'Student Codes' },
           { id: 'platform' as const, label: 'Subjects, Live & Reports' },
           { id: 'overview' as const, label: 'Overview' },
           { id: 'doubts' as const, label: `Doubts (${doubts.length})` },
           { id: 'solutions' as const, label: `Solutions (${solutions.length})` },
           { id: 'subjects' as const, label: 'Curriculum' },
-          { id: 'security' as const, label: 'Security' },
+          { id: 'security' as const, label: 'Security & Admin Code' },
         ].map((tab) => {
           const active = activeTab === tab.id;
           return (
@@ -400,9 +411,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className={`pb-2.5 pt-1 text-xs font-semibold whitespace-nowrap border-b-2 transition cursor-pointer tabular-nums ${
+              className={`pb-2.5 pt-1 text-xs font-semibold whitespace-nowrap border-b-2 transition-colors cursor-pointer tabular-nums ${
                 active
-                  ? 'border-emerald-600 dark:border-emerald-400 text-slate-900 dark:text-white'
+                  ? 'border-blue-600 dark:border-sky-400 text-blue-700 dark:text-sky-300'
                   : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
@@ -415,25 +426,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* 3b. Tab: Teacher Management & Subject-Wise Assignments */}
       {activeTab === 'teachers' && <AdminTeacherAssignmentsPanel />}
 
+      {/* 3b2. Tab: Student Access Codes */}
+      {activeTab === 'students' && <AdminStudentAccessPanel />}
+
       {/* 3c. Tab: Subjects CRUD, All Live Classes End/Delete & Reports 1-Tap Block */}
       {activeTab === 'platform' && <AdminPlatformControlsPanel />}
 
       {/* 4. Tab: Overview & Quick Review */}
       {activeTab === 'overview' && (
-        <div className="space-y-6">
+        <div className="space-y-5">
           {/* Realtime Doubt Queue Alert */}
           {pendingCount > 0 && (
-            <Card className="bg-amber-50/90 border-amber-200/90 p-4">
+            <div className="glass-panel rounded-2xl p-4 border-amber-300/60 dark:border-amber-700/50">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-center space-x-3">
                   <div className="w-9 h-9 rounded-xl bg-amber-600 text-white flex items-center justify-center font-bold shrink-0">
                     <Clock className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-xs font-bold text-amber-950">
+                    <h3 className="text-xs font-bold text-slate-900 dark:text-white tabular-nums">
                       {pendingCount} doubts pending faculty assignment
                     </h3>
-                    <p className="text-[11px] text-amber-800">
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400">
                       Students are waiting for explanations. You can monitor progress or answer directly.
                     </p>
                   </div>
@@ -446,14 +460,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   Inspect Queue
                 </Button>
               </div>
-            </Card>
+            </div>
           )}
 
           {/* Quick Subject Breakdown */}
-          <Card className="space-y-4">
-            <SectionTitle className="flex items-center gap-2">
-              <BookOpen className="w-4 h-4 text-indigo-600" />
-              <span>Subject Performance & Inquiries</span>
+          <div className="glass-panel rounded-2xl p-5 space-y-4">
+            <SectionTitle className="flex items-center gap-2 text-slate-900 dark:text-white">
+              <BookOpen className="w-4 h-4 text-blue-600 dark:text-sky-400" />
+              <span>Subject Performance &amp; Inquiries</span>
             </SectionTitle>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -470,72 +484,75 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 return (
                   <div
                     key={sub.id}
-                    className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/50 hover:bg-white hover:shadow-xs transition"
+                    className="p-3.5 rounded-2xl glass-subtle hover:border-blue-300/80 dark:hover:border-sky-500/40 transition-colors"
                   >
                     <div className="flex items-center justify-between mb-2">
-                      <span className="font-bold text-xs text-slate-900">{sub.name}</span>
-                      <span className="text-[11px] text-slate-500 font-mono">
+                      <span className="font-bold text-xs text-slate-900 dark:text-white">{sub.name}</span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                         {subSolved}/{subDoubts.length} solved
                       </span>
                     </div>
 
-                    <div className="w-full bg-slate-200 rounded-full h-1.5 mb-2 overflow-hidden">
+                    <div className="w-full bg-slate-200/80 dark:bg-slate-800 rounded-full h-1.5 mb-2 overflow-hidden">
                       <div
-                        className="bg-indigo-600 h-1.5 rounded-full transition-all duration-500"
+                        className="bg-gradient-to-r from-sky-500 to-indigo-600 h-1.5 rounded-full transition-all duration-500"
                         style={{ width: `${pct}%` }}
                       />
                     </div>
 
-                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                    <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                       <span>{subMaterials.length} materials published</span>
-                      <span className="font-semibold text-indigo-600">{pct}% clearance</span>
+                      <span className="font-semibold text-blue-600 dark:text-sky-400">{pct}% clearance</span>
                     </div>
                   </div>
                 );
               })}
             </div>
-          </Card>
+          </div>
 
           {/* Recent Doubts Log */}
-          <Card className="space-y-3">
+          <div className="glass-panel rounded-2xl p-5 space-y-3">
             <div className="flex items-center justify-between">
-              <SectionTitle className="flex items-center gap-2">
-                <Clock className="w-4 h-4 text-slate-600" />
+              <SectionTitle className="flex items-center gap-2 text-slate-900 dark:text-white">
+                <Clock className="w-4 h-4 text-slate-500 dark:text-slate-400" />
                 <span>Recent Platform Doubts</span>
               </SectionTitle>
               <button
                 onClick={() => setActiveTab('doubts')}
-                className="text-xs font-semibold text-indigo-600 hover:text-indigo-700 cursor-pointer"
+                className="text-xs font-semibold text-blue-600 dark:text-sky-400 hover:underline cursor-pointer tabular-nums"
               >
                 View all ({doubts.length})
               </button>
             </div>
 
-            <div className="divide-y divide-slate-100">
+            <div className="divide-y divide-slate-200/60 dark:divide-indigo-300/12">
               {doubts.slice(0, 4).map((doubt) => (
                 <div key={doubt.id} className="py-3 flex items-center justify-between gap-3">
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 flex-wrap mb-0.5">
-                      <Badge
-                        variant={
+                    <div className="flex items-center gap-1.5 flex-wrap mb-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span
+                        className={`font-semibold capitalize ${
                           doubt.status === 'solved'
-                            ? 'emerald'
+                            ? 'text-emerald-700 dark:text-emerald-400'
                             : doubt.status === 'accepted'
-                            ? 'indigo'
-                            : 'amber'
-                        }
+                            ? 'text-blue-600 dark:text-sky-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }`}
                       >
                         {doubt.status}
-                      </Badge>
-                      <span className="text-xs font-semibold text-slate-900">{doubt.subjectName}</span>
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 border border-sky-200">
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-semibold text-slate-900 dark:text-white">{doubt.subjectName}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>
                         {doubt.classLevels && doubt.classLevels.length > 0
                           ? doubt.classLevels.join(', ')
                           : doubt.classLevel || 'Unassigned'}
                       </span>
-                      <span className="text-[11px] text-slate-400">· {doubt.studentName}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{doubt.studentName}</span>
                     </div>
-                    <p className="text-xs text-slate-700 truncate">{doubt.questionText}</p>
+                    <p className="text-xs text-slate-700 dark:text-slate-300 truncate">{doubt.questionText}</p>
                   </div>
 
                   <Button
@@ -550,7 +567,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               ))}
             </div>
-          </Card>
+          </div>
         </div>
       )}
 
@@ -1426,24 +1443,97 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div>
-                  <span className="font-bold text-xs text-slate-900 dark:text-white">Platform Admin Access Code</span>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">Configured in server environment via ADMIN_ACCESS_CODE</p>
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <span className="font-bold text-xs text-slate-900 dark:text-white">Permanent Fixed Admin Access Code</span>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Saved permanently on the server. Only an authenticated Admin can change it here.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-mono font-bold bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 px-3 py-1 rounded-lg tracking-widest">
+                      ••••••••
+                    </span>
+                    <Badge variant="emerald">Protected</Badge>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-mono font-bold bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 px-3 py-1 rounded-lg tracking-widest">
-                    ••••••••
-                  </span>
-                  <Badge variant="emerald">Protected</Badge>
-                </div>
+
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setAdminCodeMsg(null);
+                    const nextCode = newAdminCode.trim();
+                    const confCode = confirmAdminCode.trim();
+                    if (nextCode.length < 8) {
+                      setAdminCodeMsg({ type: 'err', text: 'Admin code must be at least 8 characters long.' });
+                      return;
+                    }
+                    if (nextCode !== confCode) {
+                      setAdminCodeMsg({ type: 'err', text: 'Both code fields must match.' });
+                      return;
+                    }
+                    setSavingAdminCode(true);
+                    try {
+                      const res = await setupAdminPassword(nextCode, confCode);
+                      if (res.success) {
+                        setNewAdminCode('');
+                        setConfirmAdminCode('');
+                        setAdminCodeMsg({
+                          type: 'ok',
+                          text: res.message || 'Admin fixed code updated and saved permanently.',
+                        });
+                      } else {
+                        setAdminCodeMsg({ type: 'err', text: res.error || 'Could not update admin code.' });
+                      }
+                    } finally {
+                      setSavingAdminCode(false);
+                    }
+                  }}
+                  className="grid sm:grid-cols-3 gap-2 pt-2 border-t border-slate-200 dark:border-slate-700"
+                >
+                  <input
+                    type="password"
+                    value={newAdminCode}
+                    onChange={(e) => setNewAdminCode(e.target.value)}
+                    placeholder="New fixed admin code"
+                    autoComplete="new-password"
+                    className="h-9 px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <input
+                    type="password"
+                    value={confirmAdminCode}
+                    onChange={(e) => setConfirmAdminCode(e.target.value)}
+                    placeholder="Confirm new code"
+                    autoComplete="new-password"
+                    className="h-9 px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingAdminCode || !newAdminCode.trim() || !confirmAdminCode.trim()}
+                    className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                  >
+                    {savingAdminCode ? 'Saving...' : 'Save Fixed Admin Code'}
+                  </button>
+                </form>
+
+                {adminCodeMsg && (
+                  <p
+                    className={`text-xs font-semibold ${
+                      adminCodeMsg.type === 'ok'
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : 'text-rose-600 dark:text-rose-300'
+                    }`}
+                  >
+                    {adminCodeMsg.text}
+                  </p>
+                )}
               </div>
             </div>
 
             <div className="pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
               <p>
-                <strong className="text-slate-700 dark:text-slate-200">Student Access:</strong> Direct zero-friction access with instant profile setup.
-                Faculty and Administration protected by secure role access codes.
+                <strong className="text-slate-700 dark:text-slate-200">Unified Continue Entry:</strong> Students, Teachers, and Admin all paste their assigned code on the single blank entry screen. The server strictly verifies each code and routes to the exact permitted dashboard only.
               </p>
             </div>
           </Card>

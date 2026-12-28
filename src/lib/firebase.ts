@@ -178,8 +178,10 @@ export function formatGoogleAuthError(err: any): {
     case 'auth/cancelled-popup-request':
       return {
         code,
-        canRetryRedirect: false,
-        message: 'Google Sign-In was cancelled. Click "Continue with Google" whenever you are ready.',
+        canRetryRedirect: !isInIframe(),
+        message: isInIframe()
+          ? 'The Google Sign-In popup closed before completing. Allow popups or tap "Open in Browser" below to sign in smoothly.'
+          : 'The Google Sign-In popup closed before completing. Retry below or use Redirect Sign-In.',
       };
     case 'auth/popup-blocked':
       return {
@@ -292,6 +294,7 @@ export async function checkGoogleRedirectResult(): Promise<User | null> {
 
 export async function logoutUser() {
   try {
+    consumeGoogleRedirectPending();
     await fbSignOut(auth);
   } catch (error) {
     console.error('Error signing out:', error);

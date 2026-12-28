@@ -18,6 +18,8 @@ import {
   Layers,
   Award,
   Sparkles,
+  Trash2,
+  VideoOff,
 } from 'lucide-react';
 import type { LiveClass, Quiz, QuizAttempt, StudyMaterial } from '../types';
 import {
@@ -39,6 +41,9 @@ export interface LectureCardProps {
   onStartQuiz?: (quiz: Quiz) => void;
   onViewQuizResult?: (quiz: Quiz, attempt: QuizAttempt) => void;
   isTeacher?: boolean;
+  canManage?: boolean;
+  onDeleteRecording?: (liveClass: LiveClass) => void;
+  onDeleteClass?: (liveClass: LiveClass) => void;
 }
 
 function normKey(s?: string): string {
@@ -129,6 +134,29 @@ export interface LectureDateGroup {
   items: LiveClass[];
 }
 
+function getLectureEffectiveTimestamp(cls: LiveClass): string {
+  const isCompleted = cls.status === 'AVAILABLE' || cls.status === 'ENDED' || Boolean(cls.recordingUrl);
+  if (isCompleted) {
+    return cls.actualStartedAt || cls.actualEndedAt || cls.createdAt || cls.scheduledStartAt || cls.scheduledDate || '';
+  }
+  return cls.scheduledStartAt || cls.actualStartedAt || cls.createdAt || cls.scheduledDate || '';
+}
+
+function getLectureDisplayDate(cls: LiveClass): string {
+  const raw = getLectureEffectiveTimestamp(cls);
+  if (raw) {
+    const dt = new Date(raw);
+    if (!Number.isNaN(dt.getTime())) {
+      return dt.toLocaleDateString('en-IN', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+      });
+    }
+  }
+  return cls.scheduledDate || 'Recorded';
+}
+
 export function groupLecturesByDate(classes: LiveClass[]): LectureDateGroup[] {
   const today = new Date();
   const todayKey = toDateKey(today);
@@ -138,7 +166,7 @@ export function groupLecturesByDate(classes: LiveClass[]): LectureDateGroup[] {
   const map = new Map<string, { label: string; sortTs: number; items: LiveClass[] }>();
 
   for (const cls of classes) {
-    const rawDate = cls.scheduledStartAt || cls.actualStartedAt || cls.createdAt || '';
+    const rawDate = getLectureEffectiveTimestamp(cls);
     let dt = rawDate ? new Date(rawDate) : null;
     if (!dt || Number.isNaN(dt.getTime())) {
       dt = cls.scheduledDate ? new Date(cls.scheduledDate) : null;
@@ -174,8 +202,8 @@ export function groupLecturesByDate(classes: LiveClass[]): LectureDateGroup[] {
       dateKey,
       label: g.label,
       items: g.items.sort((x, y) => {
-        const tx = new Date(x.scheduledStartAt || x.createdAt || 0).getTime() || 0;
-        const ty = new Date(y.scheduledStartAt || y.createdAt || 0).getTime() || 0;
+        const tx = new Date(getLectureEffectiveTimestamp(x) || 0).getTime() || 0;
+        const ty = new Date(getLectureEffectiveTimestamp(y) || 0).getTime() || 0;
         return ty - tx;
       }),
     }));
@@ -189,7 +217,7 @@ function toDateKey(d: Date): string {
 }
 
 function formatScheduledTime(cls: LiveClass): string {
-  const raw = cls.scheduledStartAt || cls.actualStartedAt;
+  const raw = getLectureEffectiveTimestamp(cls);
   if (raw) {
     const dt = new Date(raw);
     if (!Number.isNaN(dt.getTime())) {
@@ -215,7 +243,7 @@ function getLectureTypeLabel(cls: LiveClass): { label: string; isLive: boolean; 
   if (cls.status === 'LIVE') return { label: 'Live Now', isLive: true, isReplay: false };
   if (cls.status === 'SCHEDULED') return { label: 'Scheduled', isLive: false, isReplay: false };
   if (cls.recordingUrl || cls.status === 'AVAILABLE') {
-    return { label: 'Recorded Live', isLive: false, isReplay: true };
+    return { label: 'Recorded', isLive: false, isReplay: true };
   }
   return { label: 'Completed Session', isLive: false, isReplay: true };
 }
@@ -575,6 +603,10 @@ export const LectureCard: React.FC<LectureCardProps> = ({
   onOpenMaterial,
   onStartQuiz,
   onViewQuizResult,
+  isTeacher = false,
+  canManage = false,
+  onDeleteRecording,
+  onDeleteClass,
 }) => {
   const [notesSheetOpen, setNotesSheetOpen] = useState(false);
   const [resultModalOpen, setResultModalOpen] = useState(false);
@@ -718,7 +750,7 @@ export const LectureCard: React.FC<LectureCardProps> = ({
               <span className="inline-flex items-center gap-1 tabular-nums">
                 <Calendar className="w-3 h-3 shrink-0" />
                 <span>
-                  {liveClass.scheduledDate || 'Recorded'}
+                  {getLectureDisplayDate(liveClass)}
                   {timeStr ? ` · ${timeStr}` : ''}
                 </span>
               </span>
@@ -842,6 +874,36 @@ export const LectureCard: React.FC<LectureCardProps> = ({
                 <span>Attempt Quiz</span>
               </button>
             )
+          )}
+
+          {/* Teacher / Admin Management Actions (Delete Recording Only / Delete Class) */}
+          {(canManage || isTeacher) && (onDeleteRecording || onDeleteClass) && (
+            <div className="flex items-center gap-1.5 ml-auto">
+              {Boolean(liveClass.recordingUrl) && onDeleteRecording && (
+                <button
+                  type="button"
+                  onClick={() => onDeleteRecording(liveClass)}
+                  title="Delete recording video only"
+                  aria-label={`Delete recording for ${liveClass.title}`}
+                  className="h-9 px-2.5 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-amber-800 dark:text-amber-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <VideoOff className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Remove Video</span>
+                </button>
+              )}
+              {onDeleteClass && (
+                <button
+                  type="button"
+                  onClick={() => onDeleteClass(liveClass)}
+                  title="Delete this class permanently"
+                  aria-label={`Delete class ${liveClass.title}`}
+                  className="h-9 px-2.5 rounded-xl border border-rose-200 dark:border-rose-800/70 bg-rose-50/70 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-700 dark:text-rose-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Delete</span>
+                </button>
+              )}
+            </div>
           )}
         </div>
       </article>

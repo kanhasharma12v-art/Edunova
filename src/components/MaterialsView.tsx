@@ -10,6 +10,7 @@ import {
   Plus,
   ArrowLeft,
   ArrowRight,
+  ChevronRight,
   ExternalLink,
   X,
   Loader2,
@@ -602,8 +603,16 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
         })();
 
       const data = await new Promise<{ url?: string; error?: string }>((resolve, reject) => {
+        const subjParam = teacherLockedAssignment?.subjectName || selectedSubjectFolder?.name || '';
+        const classParam = teacherLockedAssignment?.classLevel || (selectedSubjectFolder?.classLevels?.[0]) || '';
+        const queryParams = [
+          `folder=materials`,
+          `fileName=${encodeURIComponent(file.name)}`,
+          subjParam ? `subjectName=${encodeURIComponent(subjParam)}` : '',
+          classParam ? `classLevel=${encodeURIComponent(classParam)}` : '',
+        ].filter(Boolean).join('&');
+        const url = `/api/upload/media-binary?${queryParams}`;
         const xhr = new XMLHttpRequest();
-        const url = `/api/upload/media-binary?folder=materials&fileName=${encodeURIComponent(file.name)}`;
         xhr.open('POST', url, true);
         xhr.setRequestHeader('Content-Type', 'application/pdf');
         if (token) {
@@ -650,9 +659,15 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   // ================= Modal Openers & Savers =================
   const openNewSubjectModal = () => {
     setEditingSubjectFolder(null);
-    setSubjName('');
+    setSubjName(teacherLockedAssignment?.subjectName || '');
     setSubjDesc('');
-    setSubjClasses(classFilter === 'ALL' ? ['Class 11', 'Class 12'] : [classFilter]);
+    setSubjClasses(
+      teacherLockedAssignment?.classLevel
+        ? [teacherLockedAssignment.classLevel]
+        : classFilter === 'ALL'
+        ? ['Class 11', 'Class 12']
+        : [classFilter]
+    );
     setSubjImageUrl('');
     setSubjError(null);
     setSubjectModalOpen(true);
@@ -2059,38 +2074,38 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   if (selectedSubjectFolder) {
     const isRealSubject = !selectedSubjectFolder.id.startsWith('virtual-subj-');
     return (
-      <div className="space-y-6 pb-8">
+      <div className="space-y-4 sm:space-y-5 pb-8 min-w-0">
         {/* Top Back + Subject Banner */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => {
                 setSelectedSubjectFolderId(null);
                 setSearchQuery('');
               }}
-              className="h-9 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-900 dark:text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+              className="h-9 px-2.5 sm:px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-900 dark:text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0 active:scale-95 transition-transform"
             >
               <ArrowLeft className="w-4 h-4" />
               <span>Subjects</span>
             </button>
             <div className="min-w-0">
-              <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white truncate">
+              <h1 className="text-lg sm:text-2xl font-extrabold text-slate-900 dark:text-white truncate">
                 {selectedSubjectFolder.name}
               </h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
+              <p className="text-xs text-slate-500 dark:text-slate-400 truncate tabular-nums">
                 {formatClassSummary(selectedSubjectFolder.classLevels)} · {mergedChapterFolders.length}{' '}
                 {mergedChapterFolders.length === 1 ? 'chapter' : 'chapters'}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
             {isTeacher && isRealSubject && onUpdateSubjectFolder && (
               <button
                 type="button"
                 onClick={() => openEditSubjectModal(selectedSubjectFolder)}
-                className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer active:scale-95 transition-transform"
               >
                 <Pencil className="w-3.5 h-3.5" />
                 <span>Edit</span>
@@ -2100,7 +2115,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
               <button
                 type="button"
                 onClick={openNewChapterModal}
-                className="h-9 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                className="h-9 px-3.5 sm:px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 active:scale-95 transition-transform"
               >
                 <FolderPlus className="w-4 h-4" />
                 <span>New Chapter</span>
@@ -2110,14 +2125,14 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
         </div>
 
         {/* Search */}
-        <div className="relative max-w-md">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+        <div className="relative max-w-sm">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search chapters..."
-            className="w-full h-10 pl-10 pr-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+            className="w-full h-9 pl-9 pr-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/40"
           />
         </div>
 
@@ -2135,8 +2150,8 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
         )}
 
         {visibleChapterFolders.length === 0 ? (
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-12 text-center">
-            <Layers className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center">
+            <Layers className="w-9 h-9 text-slate-300 dark:text-slate-600 mx-auto mb-2.5" />
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">No chapters yet</h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
               {isTeacher
@@ -2145,7 +2160,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2 sm:gap-2.5">
             {visibleChapterFolders.map((chapter) => {
               const { chMaterials, chQuizzes, chLectures } = getChapterItems(
                 selectedSubjectFolder,
@@ -2161,10 +2176,10 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                     setSelectedChapterFolderId(chapter.id);
                     setActiveChapterTab('lectures');
                   }}
-                  className="group bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden cursor-pointer hover:border-blue-400 dark:hover:border-blue-600 hover:shadow-md transition-all flex flex-col"
+                  className="group bg-white/95 dark:bg-slate-900/95 rounded-xl border border-slate-200/90 dark:border-slate-800 p-2 sm:p-2.5 cursor-pointer hover:border-blue-400 dark:hover:border-blue-500/80 hover:shadow-sm active:scale-[0.985] transition-all flex items-center gap-2.5 sm:gap-3 min-w-0"
                 >
                   <div
-                    className={`h-32 relative overflow-hidden bg-gradient-to-br ${getGradient(
+                    className={`w-11 h-11 sm:w-12 sm:h-12 rounded-lg relative overflow-hidden shrink-0 bg-gradient-to-br ${getGradient(
                       chapter.name
                     )}`}
                   >
@@ -2178,52 +2193,57 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                       />
                     ) : (
                       <div className="w-full h-full flex items-center justify-center">
-                        <Folder className="w-11 h-11 text-white/80" />
+                        <Folder className="w-5 h-5 text-white/90" />
                       </div>
                     )}
+                  </div>
+
+                  <div className="flex-1 min-w-0">
+                    <h3 className="text-xs sm:text-[13px] font-bold text-slate-900 dark:text-white truncate leading-snug">
+                      {chapter.name}
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5 tabular-nums">
+                      {totalCount} {totalCount === 1 ? 'item' : 'items'}
+                      {chapter.description ? ` · ${chapter.description}` : ''}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
                     {isTeacher && isRealChapter && (
-                      <div
-                        className="absolute top-2.5 right-2.5 flex items-center gap-1.5"
-                        onClick={(e) => e.stopPropagation()}
-                      >
+                      <>
                         <button
                           type="button"
                           onClick={() => openEditChapterModal(chapter)}
-                          className="w-8 h-8 rounded-lg bg-slate-950/60 hover:bg-slate-950/80 text-white inline-flex items-center justify-center cursor-pointer"
+                          className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 inline-flex items-center justify-center cursor-pointer"
                           title="Edit chapter"
+                          aria-label={`Edit ${chapter.name}`}
                         >
-                          <Pencil className="w-3.5 h-3.5" />
+                          <Pencil className="w-3 h-3" />
                         </button>
                         <button
                           type="button"
                           onClick={() =>
                             setConfirmDelete({ kind: 'chapter', id: chapter.id, label: chapter.name })
                           }
-                          className="w-8 h-8 rounded-lg bg-rose-600/85 hover:bg-rose-600 text-white inline-flex items-center justify-center cursor-pointer"
+                          className="w-7 h-7 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 dark:hover:bg-rose-900/60 text-rose-600 dark:text-rose-400 inline-flex items-center justify-center cursor-pointer"
                           title="Delete chapter"
+                          aria-label={`Delete ${chapter.name}`}
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Trash2 className="w-3 h-3" />
                         </button>
-                      </div>
+                      </>
                     )}
-                  </div>
-                  <div className="p-4 flex-1 flex flex-col">
-                    <h3 className="text-base font-extrabold text-slate-900 dark:text-white line-clamp-1">
-                      {chapter.name}
-                    </h3>
-                    {chapter.description && (
-                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">
-                        {chapter.description}
-                      </p>
-                    )}
-                    <div className="mt-auto pt-3 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                      <span className="tabular-nums">
-                        {totalCount} {totalCount === 1 ? 'item' : 'items'}
-                      </span>
-                      <span className="text-blue-600 dark:text-blue-400 font-bold inline-flex items-center gap-1">
-                        Open <ArrowRight className="w-3.5 h-3.5" />
-                      </span>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedChapterFolderId(chapter.id);
+                        setActiveChapterTab('lectures');
+                      }}
+                      className="w-6 h-7 inline-flex items-center justify-center text-slate-400 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors cursor-pointer"
+                      aria-label={`Open ${chapter.name}`}
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
                   </div>
                 </div>
               );
@@ -2252,13 +2272,13 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
 
   // ================= Level 1: Subject Folders Grid =================
   return (
-    <div className="space-y-6 pb-8">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">
+    <div className="space-y-4 sm:space-y-5 pb-8 min-w-0">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">
             Study Library
           </h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
+          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
             Browse subject folders, chapters, recorded lectures, PDF notes, DPPs, and tests.
           </p>
         </div>
@@ -2267,7 +2287,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
           <button
             type="button"
             onClick={openNewSubjectModal}
-            className="h-10 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 self-start sm:self-auto"
+            className="h-9 sm:h-10 px-3.5 sm:px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold inline-flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 self-start sm:self-auto active:scale-95 transition-transform"
           >
             <FolderPlus className="w-4 h-4" />
             <span>New Subject Folder</span>
@@ -2278,7 +2298,12 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
       {/* Filter & Search Bar */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1 md:pb-0">
-          {isTeacher ? (
+          {teacherLockedAssignment ? (
+            <div className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-xl bg-blue-600/10 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-xs font-bold whitespace-nowrap shrink-0">
+              <GraduationCap className="w-3.5 h-3.5" />
+              <span>Assigned: {teacherLockedAssignment.subjectName} · {teacherLockedAssignment.classLevel}</span>
+            </div>
+          ) : isTeacher ? (
             ['ALL', ...CLASS_LEVEL_OPTIONS].map((cls) => {
               const active = classFilter === cls;
               return (
@@ -2340,7 +2365,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2.5 sm:gap-3.5">
           {visibleSubjectFolders.map((folder) => {
             const isReal = !folder.id.startsWith('virtual-subj-');
             const explicitChapCount = chapterFolders.filter((c) => c.subjectFolderId === folder.id).length;
@@ -2355,10 +2380,10 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                   setSelectedSubjectFolderId(folder.id);
                   setSearchQuery('');
                 }}
-                className="group bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden cursor-pointer hover:border-blue-400 dark:hover:border-blue-600 hover:shadow-md transition-all flex flex-col"
+                className="group bg-white/95 dark:bg-slate-900/95 rounded-xl border border-slate-200/90 dark:border-slate-800 overflow-hidden cursor-pointer hover:border-blue-400 dark:hover:border-blue-500/80 hover:shadow-md active:scale-[0.98] transition-all flex flex-col min-w-0"
               >
                 <div
-                  className={`h-36 relative overflow-hidden bg-gradient-to-br ${getGradient(
+                  className={`h-20 sm:h-24 relative overflow-hidden bg-gradient-to-br ${getGradient(
                     folder.name
                   )}`}
                 >
@@ -2372,58 +2397,52 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                     />
                   ) : (
                     <div className="w-full h-full flex items-center justify-center">
-                      <BookOpen className="w-12 h-12 text-white/80" />
+                      <BookOpen className="w-7 h-7 sm:w-8 sm:h-8 text-white/85" />
                     </div>
                   )}
 
                   {isTeacher && isReal && (
                     <div
-                      className="absolute top-2.5 right-2.5 flex items-center gap-1.5"
+                      className="absolute top-1.5 right-1.5 flex items-center gap-1"
                       onClick={(e) => e.stopPropagation()}
                     >
                       <button
                         type="button"
                         onClick={() => openEditSubjectModal(folder)}
-                        className="w-8 h-8 rounded-lg bg-slate-950/60 hover:bg-slate-950/80 text-white inline-flex items-center justify-center cursor-pointer"
+                        className="w-7 h-7 rounded-lg bg-slate-950/65 hover:bg-slate-950/85 text-white inline-flex items-center justify-center cursor-pointer backdrop-blur-xs"
                         title="Edit folder"
+                        aria-label={`Edit ${folder.name}`}
                       >
-                        <Pencil className="w-3.5 h-3.5" />
+                        <Pencil className="w-3 h-3" />
                       </button>
                       <button
                         type="button"
                         onClick={() =>
                           setConfirmDelete({ kind: 'subject', id: folder.id, label: folder.name })
                         }
-                        className="w-8 h-8 rounded-lg bg-rose-600/85 hover:bg-rose-600 text-white inline-flex items-center justify-center cursor-pointer"
+                        className="w-7 h-7 rounded-lg bg-rose-600/85 hover:bg-rose-600 text-white inline-flex items-center justify-center cursor-pointer backdrop-blur-xs"
                         title="Delete folder"
+                        aria-label={`Delete ${folder.name}`}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-3 h-3" />
                       </button>
                     </div>
                   )}
                 </div>
 
-                <div className="p-4 sm:p-5 flex-1 flex flex-col">
-                  <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white line-clamp-1">
+                <div className="p-2.5 sm:p-3 flex-1 flex flex-col min-w-0">
+                  <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white line-clamp-1 leading-snug">
                     {folder.name}
                   </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-1 tabular-nums">
                     {formatClassSummary(folder.classLevels)} ·{' '}
-                    <span className="tabular-nums">
-                      {explicitChapCount > 0
-                        ? `${explicitChapCount} ${explicitChapCount === 1 ? 'chapter' : 'chapters'}`
-                        : `${matCount} ${matCount === 1 ? 'item' : 'items'}`}
-                    </span>
+                    {explicitChapCount > 0
+                      ? `${explicitChapCount} ch`
+                      : `${matCount} ${matCount === 1 ? 'item' : 'items'}`}
                   </p>
-                  {folder.description && (
-                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-2 line-clamp-2">
-                      {folder.description}
-                    </p>
-                  )}
-                  <div className="mt-auto pt-3 flex items-center justify-end text-xs font-bold text-blue-600 dark:text-blue-400">
-                    <span className="inline-flex items-center gap-1">
-                      Open Subject <ArrowRight className="w-3.5 h-3.5" />
-                    </span>
+                  <div className="mt-auto pt-2 flex items-center justify-between text-[11px] font-semibold text-blue-600 dark:text-blue-400">
+                    <span>Open</span>
+                    <ArrowRight className="w-3 h-3 group-hover:translate-x-0.5 transition-transform" />
                   </div>
                 </div>
               </div>

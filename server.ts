@@ -9,6 +9,7 @@ import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
 import { GoogleGenAI } from '@google/genai';
 import { humanizeAIText } from './src/lib/humanizeText.ts';
 import { registerTeacherAssignmentSystem } from './server/teacherAssignments.ts';
+import { registerStudentAccessSystem } from './server/studentAccess.ts';
 import { registerCommunityChatRoutes } from './server/communityChat.ts';
 import { registerLiveDvrRoutes, resizeFrameForQuality } from './server/liveDvr.ts';
 import { registerReplayStoreRoutes } from './server/replayStore.ts';
@@ -111,6 +112,16 @@ app.use('/api', (req: Request, res: Response, next) => {
   next();
 });
 
+// Protect lightweight JSON routes against oversized payloads before the global media body parser
+app.use(['/api/auth', '/api/student-access', '/api/live/signal'], (req: Request, res: Response, next) => {
+  const len = Number(req.headers['content-length'] || 0);
+  const maxBytes = req.path.includes('signal') || req.baseUrl.includes('signal') ? 256 * 1024 : 64 * 1024;
+  if (len > maxBytes) {
+    return res.status(413).json({ success: false, error: 'Request payload too large.' });
+  }
+  next();
+});
+
 // Middleware with large limits for media + NoSQL/prototype injection guard
 app.use(express.json({ limit: '75mb' }));
 app.use(express.urlencoded({ extended: true, limit: '75mb' }));
@@ -122,9 +133,11 @@ app.use(
   (_req: Request, res: Response, next) => {
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
     next();
   },
-  express.static(UPLOADS_DIR, { maxAge: '7d', etag: true })
+  express.static(UPLOADS_DIR, { maxAge: '7d', etag: true, acceptRanges: true })
 );
 
 // Rate Limiting & Lockout Tracker
@@ -234,8 +247,45 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const serverLiveClasses: any[] = [];
 const DATA_DIR = path.resolve(__dirname, 'data');
 const LIVE_CLASSES_FILE = path.join(DATA_DIR, 'live_classes_store.json');
+const DELETED_LIVE_CLASSES_FILE = path.join(DATA_DIR, 'deleted_live_classes.json');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions_store.json');
 const backupManager = new BackupManager(DATA_DIR, 12);
+
+const deletedLiveClassIds = new Set<string>(
+  (() => {
+    try {
+      const parsed = readJsonWithRollback<string[]>(DELETED_LIVE_CLASSES_FILE, []);
+      return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string' && id.trim()) : [];
+    } catch {
+      return [];
+    }
+  })()
+);
+
+function persistDeletedLiveClassIds() {
+  try {
+    writeJsonAtomic(DELETED_LIVE_CLASSES_FILE, Array.from(deletedLiveClassIds).slice(-500));
+  } catch (err) {
+    console.warn('Could not persist deletedLiveClassIds:', err);
+  }
+}
+
+function safeDeleteLocalUploadFile(url: unknown): boolean {
+  if (typeof url !== 'string' || !url.startsWith('/uploads/')) return false;
+  try {
+    const relativePart = decodeURIComponent(url.split('?')[0].slice('/uploads/'.length));
+    if (!relativePart || relativePart.includes('..')) return false;
+    const resolved = path.resolve(UPLOADS_DIR, relativePart);
+    if (!resolved.startsWith(UPLOADS_DIR + path.sep)) return false;
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      fs.unlinkSync(resolved);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 interface PersistedSessionsPayload {
   activeSessions: ServerSession[];
@@ -290,12 +340,98 @@ function savePersistedSessions() {
   }
 }
 
+function mergeRecoveredLiveClass(targetMap: Map<string, any>, candidate: any): boolean {
+  if (!candidate || typeof candidate !== 'object') return false;
+  const id = String(candidate.id || '').trim();
+  if (!id || deletedLiveClassIds.has(id)) return false;
+  const existing = targetMap.get(id);
+  if (!existing) {
+    targetMap.set(id, { ...candidate, id });
+    return true;
+  }
+  const exRank = LIVE_TERMINAL_STATUS_RANK[String(existing.status || 'SCHEDULED')] || 1;
+  const candRank = LIVE_TERMINAL_STATUS_RANK[String(candidate.status || 'SCHEDULED')] || 1;
+  const exTs = new Date(existing.updatedAt || existing.createdAt || 0).getTime() || 0;
+  const candTs = new Date(candidate.updatedAt || candidate.createdAt || 0).getTime() || 0;
+  const winner = candRank > exRank || (candRank === exRank && candTs > exTs) ? candidate : existing;
+  const loser = winner === candidate ? existing : candidate;
+  const merged = {
+    ...loser,
+    ...winner,
+    id,
+    title: !isGenericLiveTitle(winner.title) ? winner.title : loser.title || winner.title,
+    classLevel: isRealClassLevel(winner.classLevel) ? winner.classLevel : loser.classLevel || winner.classLevel,
+    recordingUrl: winner.recordingUrl || loser.recordingUrl || undefined,
+    recordingStatus: winner.recordingUrl
+      ? winner.recordingStatus || 'READY'
+      : loser.recordingUrl
+      ? loser.recordingStatus || 'READY'
+      : winner.recordingStatus || loser.recordingStatus || 'NOT_STARTED',
+    recordingDurationSeconds:
+      Number(winner.recordingDurationSeconds) || Number(loser.recordingDurationSeconds) || 0,
+  };
+  if (!merged.recordingUrl) delete merged.recordingUrl;
+  const changed =
+    merged.status !== existing.status ||
+    merged.title !== existing.title ||
+    merged.recordingUrl !== existing.recordingUrl ||
+    merged.updatedAt !== existing.updatedAt;
+  targetMap.set(id, merged);
+  return changed;
+}
+
 function loadPersistedLiveClasses() {
   try {
+    const byId = new Map<string, any>();
     const parsed = readJsonWithRollback<any[]>(LIVE_CLASSES_FILE, []);
     if (Array.isArray(parsed)) {
-      serverLiveClasses.length = 0;
-      serverLiveClasses.push(...parsed);
+      for (const item of parsed) {
+        if (item?.id && !deletedLiveClassIds.has(String(item.id))) {
+          byId.set(String(item.id), item);
+        }
+      }
+    }
+    const baseCount = byId.size;
+    let recovered = false;
+    // Recover any non-deleted live classes from rolling backup snapshots so a stale snapshot never wipes classes
+    const backupsDir = path.join(DATA_DIR, 'backups');
+    if (fs.existsSync(backupsDir)) {
+      const dirs = fs
+        .readdirSync(backupsDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && d.name.startsWith('snap_'))
+        .map((d) => d.name)
+        .sort()
+        .reverse();
+      for (const dirName of dirs) {
+        const snapFile = path.join(backupsDir, dirName, 'live_classes_store.json');
+        if (!fs.existsSync(snapFile)) continue;
+        try {
+          const snapList = JSON.parse(fs.readFileSync(snapFile, 'utf8'));
+          if (Array.isArray(snapList)) {
+            for (const item of snapList) {
+              if (mergeRecoveredLiveClass(byId, item)) {
+                recovered = true;
+              }
+            }
+          }
+        } catch {
+          // Skip corrupt snapshot file and continue checking older snapshots
+        }
+      }
+    }
+    const mergedList = Array.from(byId.values()).sort((a, b) => {
+      const ta = new Date(a.updatedAt || a.createdAt || a.scheduledStartAt || 0).getTime() || 0;
+      const tb = new Date(b.updatedAt || b.createdAt || b.scheduledStartAt || 0).getTime() || 0;
+      return tb - ta;
+    });
+    serverLiveClasses.length = 0;
+    serverLiveClasses.push(...mergedList);
+    if (recovered || mergedList.length > baseCount) {
+      savePersistedLiveClasses();
+      logger.info('live_classes_recovered_from_backups', {
+        baseCount,
+        totalCount: mergedList.length,
+      });
     }
   } catch (err) {
     logger.warn('live_classes_load_failed', { error: String((err as Error)?.message || err) });
@@ -324,12 +460,29 @@ function isTerminalClassStatus(status?: string): boolean {
   return status === 'ENDED' || status === 'AVAILABLE' || status === 'CANCELLED' || status === 'PROCESSING';
 }
 
-function reconcileLiveClassesWithLifecycle(lifecycleMap: Map<string, { status: string; endTime?: string; startTime?: string; updatedAt?: string }>) {
+function isGenericLiveTitle(title?: string | null): boolean {
+  const t = String(title || '').trim().toLowerCase();
+  return !t || t === 'live class' || t === 'live lecture' || t === 'untitled' || t === 'untitled class';
+}
+
+function isRealClassLevel(level?: string | null): boolean {
+  const c = String(level || '').trim().toLowerCase();
+  return Boolean(c && c !== 'all' && c !== 'all classes' && c !== 'all class');
+}
+
+function reconcileLiveClassesWithLifecycle(lifecycleMap: Map<string, { title?: string; subject?: string; status: string; endTime?: string; startTime?: string; updatedAt?: string }>) {
   let changed = false;
   for (const cls of serverLiveClasses) {
     if (!cls?.id) continue;
     const lc = lifecycleMap.get(String(cls.id));
     if (!lc) continue;
+    // Sync real title/subject back onto lifecycle so lifecycle never stays stuck at "Live Class"
+    if (!isGenericLiveTitle(cls.title) && isGenericLiveTitle(lc.title)) {
+      lc.title = cls.title;
+    }
+    if (cls.subjectName && !lc.subject) {
+      lc.subject = cls.subjectName;
+    }
     const clsRank = LIVE_TERMINAL_STATUS_RANK[String(cls.status || 'SCHEDULED')] || 1;
     const lcRank = LIVE_TERMINAL_STATUS_RANK[String(lc.status || 'SCHEDULED')] || 1;
     if (isTerminalClassStatus(lc.status) && lcRank > clsRank) {
@@ -351,23 +504,52 @@ function upsertServerLiveClass(classId: string, patch: Record<string, any>) {
   const nowIso = new Date().toISOString();
   const idx = serverLiveClasses.findIndex((c) => c.id === classId);
   if (idx >= 0) {
-    serverLiveClasses[idx] = { ...serverLiveClasses[idx], ...patch, updatedAt: patch.updatedAt || nowIso };
+    const existing = serverLiveClasses[idx];
+    const safePatch: Record<string, any> = { ...patch };
+    // Never overwrite a real title, subject, teacher, classLevel, or schedule date with generic/empty stubs
+    if (isGenericLiveTitle(safePatch.title) && !isGenericLiveTitle(existing.title)) {
+      delete safePatch.title;
+    }
+    if (!isRealClassLevel(safePatch.classLevel) && isRealClassLevel(existing.classLevel)) {
+      delete safePatch.classLevel;
+    }
+    if (!safePatch.subjectName && existing.subjectName) delete safePatch.subjectName;
+    if (!safePatch.subjectId && existing.subjectId) delete safePatch.subjectId;
+    if (!safePatch.teacherName && existing.teacherName) delete safePatch.teacherName;
+    if (!safePatch.teacherId && existing.teacherId) delete safePatch.teacherId;
+    if (!safePatch.scheduledDate && existing.scheduledDate) delete safePatch.scheduledDate;
+    if (!safePatch.scheduledStartAt && existing.scheduledStartAt) delete safePatch.scheduledStartAt;
+    if (!safePatch.actualStartedAt && existing.actualStartedAt) delete safePatch.actualStartedAt;
+    serverLiveClasses[idx] = {
+      ...existing,
+      ...safePatch,
+      updatedAt: safePatch.updatedAt || nowIso,
+    };
   } else {
+    // Only invent a server entry when we actually have a real classLevel (prevents leaking stub "Live Class" to Class 12)
+    const cleanClassLevel = isRealClassLevel(patch.classLevel) ? String(patch.classLevel).trim() : '';
+    const cleanTitle = !isGenericLiveTitle(patch.title) ? String(patch.title).trim() : '';
+    if (!cleanClassLevel && !cleanTitle) {
+      return;
+    }
+    const baseDate = patch.actualStartedAt || patch.scheduledStartAt || patch.createdAt || nowIso;
     serverLiveClasses.unshift({
       id: classId,
-      title: patch.title || 'Live Class',
-      subjectId: patch.subjectId || 'physics',
-      subjectName: patch.subjectName || 'Physics',
-      classLevel: patch.classLevel || 'Class 12',
+      title: cleanTitle || 'Live Class',
+      subjectId: patch.subjectId || 'general',
+      subjectName: patch.subjectName || 'General',
+      classLevel: cleanClassLevel,
       teacherName: patch.teacherName || 'Instructor',
-      scheduledDate: patch.scheduledDate || nowIso.slice(0, 10),
-      scheduledStartAt: patch.scheduledStartAt || nowIso,
+      scheduledDate: patch.scheduledDate || String(baseDate).slice(0, 10),
+      scheduledStartAt: patch.scheduledStartAt || baseDate,
       expectedDurationMinutes: Number(patch.expectedDurationMinutes) || 60,
       status: patch.status || 'LIVE',
       recordingStatus: patch.recordingStatus || 'NOT_STARTED',
       createdAt: patch.createdAt || nowIso,
       updatedAt: patch.updatedAt || nowIso,
       ...patch,
+      ...(cleanTitle ? { title: cleanTitle } : {}),
+      ...(cleanClassLevel ? { classLevel: cleanClassLevel } : {}),
     });
   }
   savePersistedLiveClasses();
@@ -376,21 +558,61 @@ function upsertServerLiveClass(classId: string, patch: Record<string, any>) {
 loadPersistedLiveClasses();
 loadPersistedSessions();
 
+let studentAccessServiceRef: ReturnType<typeof registerStudentAccessSystem> | null = null;
+
+async function matchesAdminSecretCandidate(rawCode: string): Promise<boolean> {
+  const candidate = String(rawCode || '').trim();
+  if (!candidate) return false;
+  const envCode = (process.env.ADMIN_ACCESS_CODE || '').trim();
+  if (envCode) {
+    return matchesAccessCode(candidate, [envCode]);
+  }
+  const claimed = loadClaimedAdminCredentials();
+  if (!claimed) return false;
+  return verifyClaimedAdminSecret(candidate, claimed);
+}
+
 const teacherAssignmentService = registerTeacherAssignmentSystem({
   app,
   dataDir: DATA_DIR,
   activeSessions,
   serverLiveClasses,
   sessionTtlMs: SESSION_TTL_MS,
+  matchesExternalCode: async (rawCode: string) => {
+    if (studentAccessServiceRef?.hasMatchingCode(rawCode)) return true;
+    return matchesAdminSecretCandidate(rawCode);
+  },
   onLiveClassesMutated: savePersistedLiveClasses,
   onSessionsMutated: savePersistedSessions,
 });
+
+const studentAccessService = registerStudentAccessSystem({
+  app,
+  dataDir: DATA_DIR,
+  authorizeAdmin: authorizeOwnerOrAdmin,
+  matchesOtherRoleCode: async (rawCode: string, role: 'admin' | 'teacher') => {
+    if (role === 'teacher') return teacherAssignmentService.hasMatchingCode(rawCode);
+    return matchesAdminSecretCandidate(rawCode);
+  },
+  onRevokeStudentSessions: (studentId: string) => {
+    let changed = false;
+    for (const [tok, s] of studentHandoffSessions.entries()) {
+      if (s.uid === studentId) {
+        studentHandoffSessions.delete(tok);
+        changed = true;
+      }
+    }
+    if (changed) savePersistedSessions();
+  },
+});
+studentAccessServiceRef = studentAccessService;
 
 registerCommunityChatRoutes({
   app,
   dataDir: DATA_DIR,
   resolveRequesterRole,
   resolveRequesterClassLevel,
+  resolveRequesterClassLevels,
 });
 
 const liveDvrEngine = registerLiveDvrRoutes(app, {
@@ -593,6 +815,14 @@ app.post('/api/auth/admin-setup', async (req: Request, res: Response) => {
     });
   }
 
+  // Prevent Admin code from colliding with any active Teacher or Student code
+  if (teacherAssignmentService.hasMatchingCode(password) || studentAccessService.hasMatchingCode(password)) {
+    return res.status(409).json({
+      success: false,
+      error: 'This code is already assigned to a teacher or student. Please choose a unique admin code.',
+    });
+  }
+
   try {
     const hash = await hashPasswordArgon2id(password);
     const record: StoredAdminCredentials = {
@@ -629,6 +859,125 @@ app.post('/api/auth/owner-admin-login', async (req: Request, res: Response) => {
     });
   }
   return createAdminSessionResponse(res, 'Owner admin session verified.');
+});
+
+// POST: Unified Fast Access Code Login ("Continue")
+// Strictly verifies the entered code on the server and routes to Admin, Teacher, or Student ONLY.
+// Client never supplies a role; invalid codes return a neutral error without leaking role info.
+app.post('/api/auth/continue-code', async (req: Request, res: Response) => {
+  const clientIp = getClientIp(req);
+  const rateLimitStatus = checkRateLimit(clientIp);
+  if (rateLimitStatus.locked) {
+    return res.status(429).json({
+      success: false,
+      error: `Too many invalid attempts. Please wait ${rateLimitStatus.remainingLockoutSeconds} seconds and try again.`,
+      locked: true,
+      retryAfterSeconds: rateLimitStatus.remainingLockoutSeconds,
+    });
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const cleanCode = typeof body.code === 'string' || typeof body.code === 'number' ? String(body.code).trim() : '';
+  if (!cleanCode || cleanCode.length < 4 || cleanCode.length > 128) {
+    return res.status(400).json({
+      success: false,
+      error: 'Please enter a valid access code.',
+    });
+  }
+
+  // 1) Check fixed Admin code first (env var takes priority, otherwise persisted Argon2id hash)
+  const adminMatch = await matchesAdminSecretCandidate(cleanCode);
+  if (adminMatch) {
+    clearRateLimit(clientIp);
+    return createAdminSessionResponse(res, 'Access verified.');
+  }
+
+  // 2) Check Teacher assigned codes (O(1) lookup + timing-safe scrypt verification)
+  const teacherResult = teacherAssignmentService.verifyTeacherCodeForLogin(cleanCode, clientIp);
+  if (teacherResult.matched) {
+    if (!teacherResult.ok || !teacherResult.token) {
+      return res.status(teacherResult.status || 403).json({
+        success: false,
+        error: teacherResult.error || 'This access code is currently unavailable.',
+        codeStatus: teacherResult.codeStatus,
+      });
+    }
+    clearRateLimit(clientIp);
+    setSecureSessionCookie(res, teacherResult.token, Math.floor(SESSION_TTL_MS / 1000));
+    return res.json({
+      success: true,
+      role: 'teacher',
+      token: teacherResult.token,
+      userProfile: teacherResult.userProfile,
+      assignments: teacherResult.assignments,
+      activeAssignmentId: teacherResult.activeAssignmentId,
+      permissionStatus: teacherResult.permissionStatus,
+      permissionVersion: teacherResult.permissionVersion,
+    });
+  }
+
+  // 3) Check Student assigned codes (O(1) lookup + timing-safe scrypt verification)
+  const studentResult = studentAccessService.verifyStudentCode(cleanCode);
+  if (studentResult.matched) {
+    if (!studentResult.ok || !studentResult.student) {
+      return res.status(studentResult.status || 403).json({
+        success: false,
+        error: studentResult.error || 'This access code is currently unavailable.',
+      });
+    }
+    clearRateLimit(clientIp);
+    const stu = studentResult.student;
+    const token = crypto.randomBytes(32).toString('hex');
+    const now = Date.now();
+    // Strictly stored in studentHandoffSessions — NEVER in activeSessions (teacher/admin)!
+    const studentSession: StudentHandoffSession = {
+      token,
+      role: 'student',
+      displayName: stu.studentName,
+      email: stu.studentEmail || `${stu.studentId}@student.edunova.edu`,
+      grade: stu.classLevel,
+      stream: stu.stream,
+      onboarded: true,
+      uid: stu.studentId,
+      createdAt: now,
+      expiresAt: now + SESSION_TTL_MS,
+    };
+    studentHandoffSessions.set(token, studentSession);
+    savePersistedSessions();
+    setSecureSessionCookie(res, token, Math.floor(SESSION_TTL_MS / 1000));
+
+    return res.json({
+      success: true,
+      role: 'student',
+      token,
+      userProfile: {
+        id: studentSession.uid,
+        email: studentSession.email,
+        displayName: studentSession.displayName,
+        role: 'student',
+        grade: studentSession.grade,
+        stream: studentSession.stream,
+        onboarded: true,
+        createdAt: stu.createdAt,
+      },
+    });
+  }
+
+  // 4) Unrecognized code — neutral error, strict rate limiting
+  const failure = recordFailedAttempt(clientIp);
+  if (failure.locked) {
+    return res.status(429).json({
+      success: false,
+      error: 'Too many invalid attempts. Temporary lockout active for 5 minutes.',
+      locked: true,
+      retryAfterSeconds: failure.remainingLockoutSeconds,
+    });
+  }
+  return res.status(401).json({
+    success: false,
+    error: `Invalid access code. ${failure.remainingAttempts} attempt(s) remaining.`,
+    remainingAttempts: failure.remainingAttempts,
+  });
 });
 
 // POST: Verify Role Access Code (Teacher / Admin)
@@ -807,171 +1156,6 @@ app.post('/api/auth/logout', (req: Request, res: Response) => {
   return res.json({ success: true, message: 'Logged out successfully.' });
 });
 
-// Single-use App Handoff Codes (lets users who signed in on Chrome jump straight into Web2APK with the same account)
-interface AppHandoffRecord {
-  code: string;
-  uid: string;
-  email: string;
-  displayName: string;
-  photoURL?: string;
-  grade?: string;
-  stream?: string;
-  onboarded?: boolean;
-  role: 'student' | 'teacher' | 'admin';
-  expiresAt: number;
-}
-const appHandoffCodes = new Map<string, AppHandoffRecord>();
-const APP_HANDOFF_TTL_MS = 5 * 60 * 1000;
-
-function pruneExpiredAppHandoffs() {
-  const now = Date.now();
-  for (const [k, v] of appHandoffCodes.entries()) {
-    if (v.expiresAt <= now) appHandoffCodes.delete(k);
-  }
-}
-
-app.post('/api/auth/app-handoff', async (req: Request, res: Response) => {
-  pruneExpiredAppHandoffs();
-  try {
-    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
-    const { token } = extractSessionToken(req);
-
-    let uid = '';
-    let email = '';
-    let displayName = 'Student';
-    let photoURL: string | undefined;
-    let grade: string | undefined =
-      typeof req.body?.grade === 'string' && req.body.grade.trim() ? req.body.grade.trim().slice(0, 40) : undefined;
-    let stream: string | undefined =
-      typeof req.body?.stream === 'string' && ['PCM', 'PCB', 'PCMB'].includes(req.body.stream.trim().toUpperCase())
-        ? req.body.stream.trim().toUpperCase()
-        : undefined;
-    let onboarded: boolean | undefined = typeof req.body?.onboarded === 'boolean' ? req.body.onboarded : undefined;
-    let role: 'student' | 'teacher' | 'admin' = 'student';
-
-    if (idToken) {
-      const verified = await verifyAnyFirebaseIdToken(idToken, getFirebaseProjectId());
-      if (!verified.valid || !verified.uid || !verified.email) {
-        return res.status(401).json({ error: 'Invalid or expired sign-in token.' });
-      }
-      uid = verified.uid;
-      email = verified.email;
-      displayName =
-        (typeof req.body?.displayName === 'string' && req.body.displayName.trim().slice(0, 60)) ||
-        verified.name ||
-        email.split('@')[0];
-      photoURL =
-        (typeof req.body?.photoURL === 'string' && /^https?:\/\//i.test(req.body.photoURL)
-          ? req.body.photoURL.slice(0, 400)
-          : verified.picture) || undefined;
-      role = 'student';
-    } else if (token && activeSessions.has(token)) {
-      const sess = activeSessions.get(token)!;
-      if (sess.expiresAt <= Date.now()) {
-        activeSessions.delete(token);
-        savePersistedSessions();
-        return res.status(401).json({ error: 'Session expired.' });
-      }
-      uid = sess.uid;
-      email = sess.email || `${sess.uid}@edunova.local`;
-      displayName = sess.displayName || 'Member';
-      role = sess.role;
-    } else if (token && studentHandoffSessions.has(token)) {
-      const sess = studentHandoffSessions.get(token)!;
-      if (sess.expiresAt <= Date.now()) {
-        studentHandoffSessions.delete(token);
-        savePersistedSessions();
-        return res.status(401).json({ error: 'Session expired.' });
-      }
-      uid = sess.uid;
-      email = sess.email;
-      displayName = sess.displayName || 'Student';
-      photoURL = sess.photoURL;
-      grade = grade || sess.grade;
-      stream = stream || sess.stream;
-      onboarded = onboarded ?? sess.onboarded;
-      role = 'student';
-    } else {
-      return res.status(401).json({ error: 'Please sign in first to generate an app sync code.' });
-    }
-
-    let code = '';
-    for (let i = 0; i < 8; i++) {
-      const candidate = String(crypto.randomInt(100000, 1000000));
-      if (!appHandoffCodes.has(candidate)) {
-        code = candidate;
-        break;
-      }
-    }
-    if (!code) code = String(crypto.randomInt(100000, 1000000));
-
-    const expiresAt = Date.now() + APP_HANDOFF_TTL_MS;
-    appHandoffCodes.set(code, { code, uid, email, displayName, photoURL, grade, stream, onboarded, role, expiresAt });
-    return res.json({ code, expiresAt, expiresInSeconds: Math.round(APP_HANDOFF_TTL_MS / 1000) });
-  } catch (err: any) {
-    return res.status(500).json({ error: err?.message || 'Could not create app sync code.' });
-  }
-});
-
-app.post('/api/auth/app-handoff/redeem', (req: Request, res: Response) => {
-  pruneExpiredAppHandoffs();
-  const code = String(req.body?.code || '').replace(/\D/g, '').slice(0, 6);
-  if (code.length !== 6) {
-    return res.status(400).json({ error: 'Enter a valid 6-digit app sync code.' });
-  }
-  const rec = appHandoffCodes.get(code);
-  if (!rec || rec.expiresAt <= Date.now()) {
-    appHandoffCodes.delete(code);
-    return res.status(404).json({ error: 'Sync code expired or already used. Please sign in on browser again.' });
-  }
-  appHandoffCodes.delete(code); // single-use
-
-  const newToken = crypto.randomBytes(24).toString('hex');
-  const now = Date.now();
-  if (rec.role === 'teacher' || rec.role === 'admin') {
-    activeSessions.set(newToken, {
-      token: newToken,
-      uid: rec.uid,
-      email: rec.email,
-      role: rec.role,
-      displayName: rec.displayName,
-      createdAt: now,
-      expiresAt: now + SESSION_TTL_MS,
-    });
-  } else {
-    studentHandoffSessions.set(newToken, {
-      token: newToken,
-      uid: rec.uid,
-      email: rec.email,
-      photoURL: rec.photoURL,
-      ...(rec.grade ? { grade: rec.grade } : {}),
-      ...(rec.stream ? { stream: rec.stream } : {}),
-      onboarded: Boolean(rec.onboarded && rec.grade),
-      role: 'student',
-      displayName: rec.displayName,
-      createdAt: now,
-      expiresAt: now + SESSION_TTL_MS,
-    });
-  }
-  savePersistedSessions();
-  setSecureSessionCookie(res, newToken);
-
-  return res.json({
-    success: true,
-    token: newToken,
-    user: {
-      uid: rec.uid,
-      email: rec.email,
-      displayName: rec.displayName,
-      photoURL: rec.photoURL || '',
-      ...(rec.grade ? { grade: rec.grade } : {}),
-      ...(rec.stream ? { stream: rec.stream } : {}),
-      onboarded: Boolean(rec.onboarded && rec.grade),
-      role: rec.role,
-    },
-  });
-});
-
 // POST: Save student onboarding / profile edits for handoff-session students (persists across restarts)
 app.post('/api/auth/student-profile', (req: Request, res: Response) => {
   const { token } = extractSessionToken(req);
@@ -1063,6 +1247,28 @@ app.post('/api/auth/student-profile', (req: Request, res: Response) => {
 // Persistent Media Upload Endpoint (Guarantees video/image persistence across refreshes)
 app.post('/api/upload/media', async (req: Request, res: Response) => {
   try {
+    const authActor = resolveRequesterRole(req);
+    const hasServerSession = (() => {
+      const { token } = extractSessionToken(req);
+      if (!token) return false;
+      const now = Date.now();
+      const s = activeSessions.get(token);
+      if (s && s.expiresAt > now) return true;
+      const st = studentHandoffSessions.get(token);
+      if (st && st.expiresAt > now) return true;
+      return false;
+    })();
+    if (!hasServerSession) {
+      const authHeader = req.headers.authorization;
+      const bearer =
+        typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const firebaseVerified =
+        bearer && bearer.includes('.') ? await verifyAnyFirebaseIdToken(bearer, getFirebaseProjectId()) : { valid: false };
+      if (!firebaseVerified.valid) {
+        return res.status(401).json({ error: 'Authentication required to upload files.' });
+      }
+    }
+
     const { fileBase64, dataUrl, fileName, mimeType, folder = 'videos' } = req.body || {};
     const rawPayload = typeof fileBase64 === 'string' && fileBase64 ? fileBase64 : (typeof dataUrl === 'string' ? dataUrl : '');
 
@@ -1073,6 +1279,14 @@ app.post('/api/upload/media', async (req: Request, res: Response) => {
     const safeFolderRaw = String(folder || 'videos').replace(/[^a-zA-Z0-9_-]/g, '');
     const allowedFolders = ['videos', 'materials', 'whiteboard_images', 'live_recordings', 'images', 'audio', 'community'];
     const safeFolder = allowedFolders.includes(safeFolderRaw) ? safeFolderRaw : 'materials';
+    if (
+      (safeFolder === 'live_recordings' || safeFolder === 'materials') &&
+      hasServerSession &&
+      authActor.role !== 'teacher' &&
+      authActor.role !== 'admin'
+    ) {
+      return res.status(403).json({ error: 'Only teachers or admins can upload to this folder.' });
+    }
     const targetFolder = path.resolve(UPLOADS_DIR, safeFolder);
     if (!targetFolder.startsWith(UPLOADS_DIR + path.sep)) {
       return res.status(400).json({ error: 'Invalid upload folder.' });
@@ -1084,15 +1298,6 @@ app.post('/api/upload/media', async (req: Request, res: Response) => {
     // Detect MIME type from data URL header if caller didn't pass mimeType explicitly
     const headerMatch = rawPayload.match(/^data:([a-zA-Z0-9/+.-]+);base64,/);
     let resolvedMime = String(mimeType || headerMatch?.[1] || '').toLowerCase();
-    const cleanBase64 = rawPayload.replace(/^data:[a-zA-Z0-9/+.-]+;base64,/, '');
-    let buffer = Buffer.from(cleanBase64, 'base64');
-    if (buffer.length === 0) {
-      return res.status(400).json({ error: 'Empty media payload.' });
-    }
-
-    const originalBytes = buffer.length;
-    let convertedToWebp = false;
-
     const extFromMime: Record<string, string> = {
       'image/png': '.png',
       'image/jpeg': '.jpg',
@@ -1113,6 +1318,21 @@ app.post('/api/upload/media', async (req: Request, res: Response) => {
     };
     const rawExt = path.extname(String(fileName || '')).toLowerCase();
     const allowedExts = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.webm', '.mp4', '.m4a', '.pdf', '.txt', '.csv', '.doc', '.docx', '.ppt', '.pptx'];
+    if (resolvedMime && !extFromMime[resolvedMime]) {
+      return res.status(400).json({ error: 'Unsupported file type.' });
+    }
+    if (!resolvedMime && !allowedExts.includes(rawExt)) {
+      return res.status(400).json({ error: 'Unsupported file type.' });
+    }
+
+    const cleanBase64 = rawPayload.replace(/^data:[a-zA-Z0-9/+.-]+;base64,/, '');
+    let buffer = Buffer.from(cleanBase64, 'base64');
+    if (buffer.length === 0) {
+      return res.status(400).json({ error: 'Empty media payload.' });
+    }
+
+    const originalBytes = buffer.length;
+    let convertedToWebp = false;
     let ext = allowedExts.includes(rawExt) ? rawExt : (extFromMime[resolvedMime] || '.png');
 
     // Automatically convert raster photos (JPEG/PNG) to smaller WebP format using sharp
@@ -1261,6 +1481,51 @@ function savePersistedLibrary() {
   }
 }
 
+interface ManagedSubjectRecord {
+  id: string;
+  name: string;
+  color?: string;
+  icon?: string;
+  code?: string;
+  order?: number;
+  chapters?: string[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+const SUBJECTS_STORE_FILE = path.join(DATA_DIR, 'subjects_store.json');
+const DEFAULT_SERVER_SUBJECTS: ManagedSubjectRecord[] = [
+  { id: 'physics', name: 'Physics', icon: 'Atom', color: '#2563eb', order: 1, chapters: [] },
+  { id: 'chemistry', name: 'Chemistry', icon: 'FlaskConical', color: '#059669', order: 2, chapters: [] },
+  { id: 'biology', name: 'Biology', icon: 'Dna', color: '#dc2626', order: 3, chapters: [] },
+  { id: 'mathematics', name: 'Mathematics', icon: 'Calculator', color: '#d97706', order: 4, chapters: [] },
+  { id: 'computer-science', name: 'Computer Science', icon: 'Cpu', color: '#7c3aed', order: 5, chapters: [] },
+];
+
+let managedSubjectsList: ManagedSubjectRecord[] = [...DEFAULT_SERVER_SUBJECTS];
+
+function loadPersistedSubjects() {
+  try {
+    const parsed = readJsonWithRollback<{ subjects?: ManagedSubjectRecord[] }>(SUBJECTS_STORE_FILE, {});
+    if (parsed && Array.isArray(parsed.subjects) && parsed.subjects.length > 0) {
+      managedSubjectsList = parsed.subjects;
+    } else {
+      managedSubjectsList = [...DEFAULT_SERVER_SUBJECTS];
+      savePersistedSubjects();
+    }
+  } catch (err) {
+    logger.warn('subjects_store_load_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+function savePersistedSubjects() {
+  try {
+    writeJsonAtomic(SUBJECTS_STORE_FILE, { subjects: managedSubjectsList });
+  } catch (err) {
+    logger.warn('subjects_store_persist_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
 function isSafeLibraryId(raw: unknown): raw is string {
   return typeof raw === 'string' && /^[a-zA-Z0-9_\-:.]{1,120}$/.test(raw);
 }
@@ -1368,9 +1633,80 @@ function requireLibraryEditor(req: Request, res: Response) {
 }
 
 loadPersistedLibrary();
+loadPersistedSubjects();
 // Run permanent cleanup for 24h+ fully deleted records on startup and every hour
 runDeletedDataPurge();
 setInterval(runDeletedDataPurge, 60 * 60 * 1000).unref?.();
+
+app.get('/api/subjects', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json({ ok: true, subjects: managedSubjectsList });
+});
+
+app.post('/api/subjects', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Only admins can add official subjects.' });
+  }
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+  if (!name) return res.status(400).json({ error: 'Subject name is required.' });
+  const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || `subj-${Date.now()}`;
+  if (managedSubjectsList.some((s) => s.id === id || s.name.toLowerCase() === name.toLowerCase())) {
+    return res.status(409).json({ error: 'A subject with this name already exists.' });
+  }
+  const color = typeof req.body?.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(req.body.color.trim())
+    ? req.body.color.trim()
+    : '#2563eb';
+  const nowIso = new Date().toISOString();
+  const newSubject: ManagedSubjectRecord = {
+    id,
+    name,
+    color,
+    icon: 'BookOpen',
+    order: managedSubjectsList.length + 1,
+    chapters: [],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  managedSubjectsList.push(newSubject);
+  savePersistedSubjects();
+  return res.json({ ok: true, subject: newSubject, subjects: managedSubjectsList });
+});
+
+app.patch('/api/subjects/:id', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Only admins can update official subjects.' });
+  }
+  const id = String(req.params.id || '').trim();
+  const idx = managedSubjectsList.findIndex((s) => s.id === id);
+  if (idx < 0) return res.status(404).json({ error: 'Subject not found.' });
+  const updates: Partial<ManagedSubjectRecord> = {};
+  if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+    updates.name = req.body.name.trim().slice(0, 80);
+  }
+  if (typeof req.body?.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(req.body.color.trim())) {
+    updates.color = req.body.color.trim();
+  }
+  updates.updatedAt = new Date().toISOString();
+  managedSubjectsList[idx] = { ...managedSubjectsList[idx], ...updates };
+  savePersistedSubjects();
+  return res.json({ ok: true, subject: managedSubjectsList[idx], subjects: managedSubjectsList });
+});
+
+app.delete('/api/subjects/:id', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Only admins can delete official subjects.' });
+  }
+  const id = String(req.params.id || '').trim();
+  if (!managedSubjectsList.some((s) => s.id === id)) {
+    return res.status(404).json({ error: 'Subject not found.' });
+  }
+  managedSubjectsList = managedSubjectsList.filter((s) => s.id !== id);
+  savePersistedSubjects();
+  return res.json({ ok: true, subjects: managedSubjectsList });
+});
 
 app.get('/api/library/sync', (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -1578,10 +1914,10 @@ app.post(
       const rawFolder = String(req.query.folder || 'live_recordings').replace(/[^a-zA-Z0-9_-]/g, '');
       const allowedFolders = ['live_recordings', 'videos', 'audio', 'materials'];
       const folder = allowedFolders.includes(rawFolder) ? rawFolder : 'live_recordings';
-      if (folder === 'live_recordings') {
+      if (folder === 'live_recordings' || folder === 'videos' || folder === 'audio') {
         const actor = resolveRelayActor(req);
         if (actor.role !== 'teacher' && actor.role !== 'admin') {
-          return res.status(403).json({ error: 'Only teachers or admins can upload class recordings.' });
+          return res.status(403).json({ error: 'Only teachers or admins can upload class recordings or media.' });
         }
       }
       if (folder === 'materials') {
@@ -1612,6 +1948,14 @@ app.post(
         if (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
           return res.status(400).json({ error: 'Invalid PDF file. Please upload a valid .pdf document.' });
         }
+      } else if (folder === 'live_recordings' || folder === 'videos' || folder === 'audio') {
+        const isAllowedMediaMime =
+          mimeType.startsWith('video/') ||
+          mimeType.startsWith('audio/') ||
+          mimeType === 'application/octet-stream';
+        if (!isAllowedMediaMime) {
+          return res.status(400).json({ error: 'Only video or audio files are allowed in this folder.' });
+        }
       }
 
       const extMap: Record<string, string> = {
@@ -1623,7 +1967,16 @@ app.post(
         'video/ogg': '.ogv',
         'audio/webm': '.webm',
         'audio/mp4': '.m4a',
-        'application/octet-stream': isPdfRequest ? '.pdf' : '.webm',
+        'audio/mpeg': '.mp3',
+        'application/octet-stream': isPdfRequest
+          ? '.pdf'
+          : rawFileName.endsWith('.mp4')
+          ? '.mp4'
+          : rawFileName.endsWith('.mov')
+          ? '.mov'
+          : rawFileName.endsWith('.mkv')
+          ? '.mkv'
+          : '.webm',
       };
       const ext = isPdfRequest ? '.pdf' : (extMap[mimeType] || (mimeType.includes('mp4') ? '.mp4' : '.webm'));
       const safeName = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
@@ -1693,7 +2046,7 @@ const roomPeers = new Map<
 >();
 const reactionRateLimits = new Map<string, number>();
 
-// Periodically clean stale WebRTC signals and peers
+// Periodically clean stale WebRTC signals, peers, rate-limit entries, and expired sessions
 setInterval(() => {
   const now = Date.now();
   for (const [roomId, signals] of roomSignals.entries()) {
@@ -1715,7 +2068,36 @@ setInterval(() => {
       roomPeers.delete(roomId);
     }
   }
-}, 30000);
+
+  for (const [key, ts] of reactionRateLimits.entries()) {
+    if (now - ts > 60_000) {
+      reactionRateLimits.delete(key);
+    }
+  }
+
+  for (const [ip, rec] of rateLimitMap.entries()) {
+    if ((rec.lockedUntil > 0 && rec.lockedUntil <= now) || now - rec.lastAttempt > WINDOW_DURATION_MS) {
+      rateLimitMap.delete(ip);
+    }
+  }
+
+  let sessionsPruned = false;
+  for (const [tok, sess] of activeSessions.entries()) {
+    if (sess.expiresAt <= now) {
+      activeSessions.delete(tok);
+      sessionsPruned = true;
+    }
+  }
+  for (const [tok, sess] of studentHandoffSessions.entries()) {
+    if (sess.expiresAt <= now) {
+      studentHandoffSessions.delete(tok);
+      sessionsPruned = true;
+    }
+  }
+  if (sessionsPruned) {
+    savePersistedSessions();
+  }
+}, 30000).unref?.();
 
 // Ephemeral fallback secret for non-LiveKit signaling mode (never hardcoded)
 const FALLBACK_TOKEN_SECRET = crypto.randomBytes(32).toString('hex');
@@ -1759,9 +2141,9 @@ app.post('/api/live/token', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Room ID and User ID are required.' });
     }
 
-    const reqRole = String(role || '').toLowerCase();
-    const isTeacher = reqRole === 'teacher' || reqRole === 'admin';
-    const safeName = String(userName || (isTeacher ? 'Instructor' : 'Student')).trim().slice(0, 80);
+    const actor = resolveRequesterRole(req);
+    const isTeacher = actor.role === 'teacher' || actor.role === 'admin';
+    const safeName = String(userName || actor.name || (isTeacher ? 'Instructor' : 'Student')).trim().slice(0, 80);
     const lkCfg = getLiveKitConfig();
 
     if (lkCfg) {
@@ -1838,10 +2220,9 @@ app.post('/api/live/token', async (req: Request, res: Response) => {
 app.post('/api/live/rooms/:roomId/moderate', async (req: Request, res: Response) => {
   try {
     const safeRoomId = String(req.params.roomId || '').trim().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 128);
-    const { action, targetUserId, actorId, role } = req.body || {};
+    const { action, targetUserId, actorId } = req.body || {};
     const actor = resolveRequesterRole(req);
-    const reqRole = actor.role !== 'student' ? actor.role : String(role || '').toLowerCase();
-    if (reqRole !== 'teacher' && reqRole !== 'admin') {
+    if (actor.role !== 'teacher' && actor.role !== 'admin') {
       return res.status(403).json({ error: 'Only instructors can moderate classroom participants.' });
     }
     if (!safeRoomId || !['mute', 'mute_all', 'remove'].includes(String(action))) {
@@ -1960,7 +2341,8 @@ app.post('/api/live/signal/send', (req: Request, res: Response) => {
     'unmute_request',
     'stage_invite',
   ];
-  if (teacherOnlySignals.includes(type) && role !== 'teacher' && role !== 'admin') {
+  const signalActor = resolveRequesterRole(req);
+  if (teacherOnlySignals.includes(type) && signalActor.role !== 'teacher' && signalActor.role !== 'admin') {
     return res.status(403).json({ error: 'Only instructors can perform moderation actions.' });
   }
 
@@ -1996,7 +2378,7 @@ app.post('/api/live/signal/send', (req: Request, res: Response) => {
     peers.set(signal.fromUserId, {
       userId: signal.fromUserId,
       userName: signal.fromUserName,
-      role: role || prev?.role || 'student',
+      role: signalActor.role,
       lastSeen: Date.now(),
       isMuted: type === 'stream_state' && typeof payload?.isMuted === 'boolean' ? payload.isMuted : prev?.isMuted,
       hasVideo: type === 'stream_state' && typeof payload?.hasVideo === 'boolean' ? payload.hasVideo : prev?.hasVideo,
@@ -2085,18 +2467,9 @@ app.post('/api/live/classes/:classId/chat', (req: Request, res: Response) => {
   const senderId = String(body.senderId || '').trim();
   const senderName = String(body.senderName || 'Student').trim().slice(0, 80);
   const rawMessage = typeof body.message === 'string' ? body.message.trim() : '';
-  const requestedRole = String(body.senderRole || 'student').toLowerCase();
   const resolvedActor = resolveRequesterRole(req);
-  const isPrivileged =
-    resolvedActor.role === 'teacher' ||
-    resolvedActor.role === 'admin' ||
-    requestedRole === 'teacher' && req.headers['x-edunova-role'] === 'teacher';
-  const senderRole: 'teacher' | 'student' | 'moderator' =
-    resolvedActor.role === 'teacher' || resolvedActor.role === 'admin'
-      ? 'teacher'
-      : requestedRole === 'moderator'
-      ? 'moderator'
-      : 'student';
+  const isPrivileged = resolvedActor.role === 'teacher' || resolvedActor.role === 'admin';
+  const senderRole: 'teacher' | 'student' | 'moderator' = isPrivileged ? 'teacher' : 'student';
   const slowModeSeconds = Math.max(0, Math.min(120, Number(body.slowModeSeconds || 0)));
   const chatDisabled = Boolean(body.chatDisabled);
   const isMutedUser = Boolean(body.isMutedUser);
@@ -2357,6 +2730,26 @@ app.post('/api/live/classes/schedule', (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Class title and scheduled date are required.' });
     }
 
+    // Reject past-time scheduling on the server (2-minute grace window for clock skew)
+    const rawStartStr =
+      typeof rawData.scheduledStartAt === 'string' && rawData.scheduledStartAt.trim()
+        ? rawData.scheduledStartAt.trim()
+        : typeof rawData.scheduledTime === 'string' && /^\d{2}:\d{2}$/.test(rawData.scheduledTime.trim())
+          ? `${String(rawData.scheduledDate).trim()}T${rawData.scheduledTime.trim()}:00`
+          : '';
+    if (!rawStartStr) {
+      return res.status(400).json({ error: 'Scheduled start date and time are required.' });
+    }
+    const parsedStartMs = Date.parse(rawStartStr);
+    if (!Number.isFinite(parsedStartMs)) {
+      return res.status(400).json({ error: 'Invalid scheduled date or time.' });
+    }
+    if (parsedStartMs < Date.now() - 2 * 60 * 1000) {
+      return res.status(400).json({
+        error: 'Cannot schedule a live class in the past. Please choose a current or future date and time.',
+      });
+    }
+
     const enforcement = teacherAssignmentService.enforceTeacherClassSchedule(req, rawData);
     if (!enforcement.allowed) {
       return res.status(enforcement.status || 403).json({ error: enforcement.error || 'Access denied.' });
@@ -2365,6 +2758,9 @@ app.post('/api/live/classes/schedule', (req: Request, res: Response) => {
     const classData = enforcement.enforcedData || rawData;
     const id = `live_${Date.now()}_${Math.random().toString(36).substr(2, 7)}`;
     const nowIso = new Date().toISOString();
+    const durationMins = Math.min(360, Math.max(15, Number(classData.expectedDurationMinutes) || 60));
+    const normalizedStartIso = new Date(parsedStartMs).toISOString();
+    const normalizedEndIso = new Date(parsedStartMs + durationMins * 60 * 1000).toISOString();
     const newClass = {
       id,
       title: classData.title,
@@ -2381,9 +2777,9 @@ app.post('/api/live/classes/schedule', (req: Request, res: Response) => {
       ...(classData.chapterFolderId ? { chapterFolderId: String(classData.chapterFolderId) } : {}),
       chapterTitle: classData.chapterTitle || 'Core Concepts',
       scheduledDate: classData.scheduledDate,
-      scheduledStartAt: classData.scheduledStartAt || `${classData.scheduledDate}T17:00:00.000Z`,
-      scheduledEndAt: classData.scheduledEndAt || `${classData.scheduledDate}T18:00:00.000Z`,
-      expectedDurationMinutes: Number(classData.expectedDurationMinutes) || 60,
+      scheduledStartAt: normalizedStartIso,
+      scheduledEndAt: normalizedEndIso,
+      expectedDurationMinutes: durationMins,
       classType: classData.classType || 'Regular Lecture',
       recordingPreference: classData.recordingPreference || 'record',
       studentAccess: classData.studentAccess || 'batch',
@@ -2404,19 +2800,226 @@ app.post('/api/live/classes/schedule', (req: Request, res: Response) => {
   }
 });
 
+app.post('/api/live/classes/upload-recording', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin' && actor.role !== 'teacher') {
+    return res.status(403).json({ error: 'Only teachers or admins can upload standalone recordings.' });
+  }
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : '';
+  const classLevel = typeof req.body?.classLevel === 'string' ? req.body.classLevel.trim().slice(0, 40) : '';
+  const recordingUrl = typeof req.body?.recordingUrl === 'string' ? req.body.recordingUrl.trim() : '';
+  if (!title) return res.status(400).json({ error: 'Lecture title is required.' });
+  if (!classLevel || !isRealClassLevel(classLevel)) {
+    return res.status(400).json({ error: 'Please select a valid class level (e.g. Class 11 or Class 12).' });
+  }
+  const isSafeMediaUrl =
+    recordingUrl.startsWith('/uploads/') ||
+    recordingUrl.startsWith('https://') ||
+    recordingUrl.startsWith('http://');
+  if (!isSafeMediaUrl) {
+    return res.status(400).json({ error: 'A valid uploaded video URL is required.' });
+  }
+
+  const nowIso = new Date().toISOString();
+  const requestedId = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+  const id = requestedId && isSafeLibraryId(requestedId) ? requestedId : `rec_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const rawDate = typeof req.body?.scheduledDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.scheduledDate.trim())
+    ? req.body.scheduledDate.trim()
+    : nowIso.slice(0, 10);
+  const conductedIso = new Date(`${rawDate}T12:00:00.000Z`).toISOString();
+  const durationSeconds = Number(req.body?.recordingDurationSeconds) > 0
+    ? Math.round(Number(req.body.recordingDurationSeconds))
+    : undefined;
+  const expectedDurationMinutes = durationSeconds
+    ? Math.max(1, Math.round(durationSeconds / 60))
+    : Math.max(1, Number(req.body?.expectedDurationMinutes) || 45);
+
+  const newRecording = stripUndefinedFields({
+    id,
+    title,
+    description: typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 1000) : '',
+    classLevel,
+    stream: typeof req.body?.stream === 'string' ? req.body.stream.trim().slice(0, 20) : undefined,
+    subjectId: typeof req.body?.subjectId === 'string' ? req.body.subjectId.trim().slice(0, 60) : 'general',
+    subjectName: typeof req.body?.subjectName === 'string' ? req.body.subjectName.trim().slice(0, 80) : 'General',
+    subjectFolderId: typeof req.body?.subjectFolderId === 'string' ? req.body.subjectFolderId.trim() : undefined,
+    chapterFolderId: typeof req.body?.chapterFolderId === 'string' ? req.body.chapterFolderId.trim() : undefined,
+    chapterTitle: typeof req.body?.chapterTitle === 'string' ? req.body.chapterTitle.trim().slice(0, 120) : '',
+    teacherId: typeof req.body?.teacherId === 'string' ? req.body.teacherId.trim() : actor.uid,
+    teacherName: typeof req.body?.teacherName === 'string' ? req.body.teacherName.trim().slice(0, 80) : actor.name || 'Instructor',
+    batchId: typeof req.body?.batchId === 'string' ? req.body.batchId.trim().slice(0, 80) : 'Uploaded Recording',
+    classType: 'Recorded Lecture',
+    status: 'AVAILABLE',
+    recordingStatus: 'READY',
+    recordingUrl,
+    recordingDurationSeconds: durationSeconds,
+    expectedDurationMinutes,
+    scheduledDate: rawDate,
+    scheduledStartAt: conductedIso,
+    actualStartedAt: conductedIso,
+    actualEndedAt: nowIso,
+    publishedAt: nowIso,
+    isStandaloneRecording: true,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+
+  deletedLiveClassIds.delete(id);
+  persistDeletedLiveClassIds();
+  const existingIdx = serverLiveClasses.findIndex((c) => c.id === id);
+  if (existingIdx >= 0) serverLiveClasses[existingIdx] = newRecording;
+  else serverLiveClasses.unshift(newRecording);
+  savePersistedLiveClasses();
+  void cacheService.invalidatePrefix('live:classes:');
+  return res.status(201).json({ ok: true, liveClass: newRecording });
+});
+
 app.get('/api/live/classes', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const pageParams = parsePagination(req.query as Record<string, unknown>, 25, 100);
   const cacheKey = `live:classes:${pageParams.page}:${pageParams.limit}:${pageParams.requested ? 'p' : 'all'}`;
   const { value, hit } = await cacheService.getOrSet(cacheKey, 15, () => {
+    const visible = serverLiveClasses.filter((c) => c?.id && !deletedLiveClassIds.has(c.id));
+    const deletedIds = Array.from(deletedLiveClassIds).slice(-200);
     if (pageParams.requested) {
-      const paginated = paginateArray(serverLiveClasses, pageParams);
-      return { liveClasses: paginated.items, pagination: paginated.pagination };
+      const paginated = paginateArray(visible, pageParams);
+      return { liveClasses: paginated.items, pagination: paginated.pagination, deletedIds };
     }
-    return { liveClasses: serverLiveClasses, total: serverLiveClasses.length };
+    return { liveClasses: visible, total: visible.length, deletedIds };
   });
   res.setHeader('X-Cache', hit ? 'HIT' : 'MISS');
   return res.json(value);
+});
+
+// Bidirectional sync endpoint: lets teacher/admin hydrate server store from durable Firestore liveClasses
+app.post('/api/live/classes/sync', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin' && actor.role !== 'teacher') {
+    return res.status(403).json({ error: 'Only teachers or admins can sync live classes.' });
+  }
+  const incoming = Array.isArray(req.body?.liveClasses) ? req.body.liveClasses.slice(0, 100) : [];
+  let changed = 0;
+  for (const raw of incoming) {
+    if (!raw || typeof raw !== 'object') continue;
+    const id = String(raw.id || '').trim();
+    if (!id || !isSafeLibraryId(id) || deletedLiveClassIds.has(id)) continue;
+    const existing = serverLiveClasses.find((c) => c.id === id);
+    if (!existing) {
+      if (!isRealClassLevel(raw.classLevel) && isGenericLiveTitle(raw.title)) continue;
+      upsertServerLiveClass(id, {
+        ...raw,
+        id,
+      });
+      changed += 1;
+      continue;
+    }
+    const exRank = LIVE_TERMINAL_STATUS_RANK[String(existing.status || 'SCHEDULED')] || 1;
+    const inRank = LIVE_TERMINAL_STATUS_RANK[String(raw.status || 'SCHEDULED')] || 1;
+    const exTs = new Date(existing.updatedAt || existing.createdAt || 0).getTime() || 0;
+    const inTs = new Date(raw.updatedAt || raw.createdAt || 0).getTime() || 0;
+    const needsMerge =
+      inRank > exRank ||
+      (inRank === exRank && inTs > exTs) ||
+      (Boolean(raw.recordingUrl) && !existing.recordingUrl) ||
+      (!isGenericLiveTitle(raw.title) && isGenericLiveTitle(existing.title));
+    if (needsMerge) {
+      const safePatch: Record<string, any> = { ...raw, id };
+      if (inRank < exRank) {
+        safePatch.status = existing.status;
+      }
+      if (!safePatch.recordingUrl && existing.recordingUrl) {
+        safePatch.recordingUrl = existing.recordingUrl;
+        safePatch.recordingStatus = existing.recordingStatus || 'READY';
+      }
+      upsertServerLiveClass(id, safePatch);
+      changed += 1;
+    }
+  }
+  if (changed > 0) {
+    savePersistedLiveClasses();
+    void cacheService.invalidatePrefix('live:classes:');
+  }
+  const visible = serverLiveClasses.filter((c) => c?.id && !deletedLiveClassIds.has(c.id));
+  return res.json({
+    ok: true,
+    synced: changed,
+    liveClasses: visible,
+    deletedIds: Array.from(deletedLiveClassIds).slice(-200),
+  });
+});
+
+// Durable Whiteboard state & presence backup relay (keeps teacher board & student mirror in sync even if Firestore rejects a write)
+const WHITEBOARD_STATES_DIR = path.join(DATA_DIR, 'whiteboard_states');
+const whiteboardPresenceMemory = new Map<string, any>();
+
+function getSafeWhiteboardFilePath(rawClassId: string): string | null {
+  const cleanId = String(rawClassId || '').trim();
+  if (!cleanId || !isSafeLibraryId(cleanId)) return null;
+  if (!fs.existsSync(WHITEBOARD_STATES_DIR)) {
+    fs.mkdirSync(WHITEBOARD_STATES_DIR, { recursive: true });
+  }
+  const resolved = path.resolve(WHITEBOARD_STATES_DIR, `${cleanId}.json`);
+  if (!resolved.startsWith(WHITEBOARD_STATES_DIR + path.sep)) return null;
+  return resolved;
+}
+
+app.get('/api/live/classes/:id/whiteboard', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const filePath = getSafeWhiteboardFilePath(String(req.params.id || ''));
+  if (!filePath) return res.status(400).json({ error: 'Invalid class ID.' });
+  try {
+    if (!fs.existsSync(filePath)) return res.json({ exists: false, state: null });
+    const parsed = readJsonWithRollback<any>(filePath, null);
+    return res.json({ exists: Boolean(parsed), state: parsed });
+  } catch {
+    return res.json({ exists: false, state: null });
+  }
+});
+
+app.post('/api/live/classes/:id/whiteboard', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin' && actor.role !== 'teacher') {
+    return res.status(403).json({ error: 'Only teachers or admins can save whiteboard state.' });
+  }
+  const filePath = getSafeWhiteboardFilePath(String(req.params.id || ''));
+  if (!filePath) return res.status(400).json({ error: 'Invalid class ID.' });
+  const pages = Array.isArray(req.body?.pages) ? req.body.pages.slice(0, 30) : null;
+  if (!pages) return res.status(400).json({ error: 'pages array is required.' });
+  const state = {
+    pages,
+    activePageIndex: Math.max(0, Math.min(pages.length - 1, Number(req.body?.activePageIndex) || 0)),
+    importedResourceIds: Array.isArray(req.body?.importedResourceIds)
+      ? req.body.importedResourceIds.map(String).slice(0, 100)
+      : [],
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    writeJsonAtomic(filePath, state);
+    return res.json({ ok: true, updatedAt: state.updatedAt });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to save whiteboard state.' });
+  }
+});
+
+app.get('/api/live/classes/:id/whiteboard-presence', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const classId = String(req.params.id || '').trim();
+  if (!classId || !isSafeLibraryId(classId)) return res.status(400).json({ error: 'Invalid class ID.' });
+  return res.json({ presence: whiteboardPresenceMemory.get(classId) || null });
+});
+
+app.post('/api/live/classes/:id/whiteboard-presence', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin' && actor.role !== 'teacher') {
+    return res.status(403).json({ error: 'Only teachers or admins can update board presence.' });
+  }
+  const classId = String(req.params.id || '').trim();
+  if (!classId || !isSafeLibraryId(classId)) return res.status(400).json({ error: 'Invalid class ID.' });
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const existing = whiteboardPresenceMemory.get(classId) || {};
+  const next = { ...existing, ...body, updatedAt: Date.now() };
+  whiteboardPresenceMemory.set(classId, next);
+  return res.json({ ok: true });
 });
 
 // Public single-class lookup for guest student invite links (even unpublished/testing classes)
@@ -2425,16 +3028,18 @@ app.get('/api/live/classes/:id', (req: Request, res: Response) => {
   const found = serverLiveClasses.find((c) => c.id === classId);
   if (!found) {
     const lifecycle = classLifecycleMap.get(classId);
-    if (lifecycle) {
+    if (lifecycle && !isGenericLiveTitle(lifecycle.title)) {
       return res.json({
         liveClass: {
           id: lifecycle.classId,
-          title: lifecycle.title || 'Live Class',
+          title: lifecycle.title,
           subjectName: lifecycle.subject || 'General',
-          classLevel: 'All Classes',
-          teacherName: 'Instructor',
+          classLevel: (lifecycle as any).classLevel || '',
+          teacherName: (lifecycle as any).teacherName || 'Instructor',
           status: lifecycle.status,
-          scheduledDate: (lifecycle.startTime || new Date().toISOString()).slice(0, 10),
+          scheduledDate: (lifecycle.startTime || lifecycle.updatedAt || '').slice(0, 10),
+          actualStartedAt: lifecycle.startTime || undefined,
+          actualEndedAt: lifecycle.endTime || undefined,
           expectedDurationMinutes: 60,
           updatedAt: lifecycle.updatedAt,
         },
@@ -2445,12 +3050,40 @@ app.get('/api/live/classes/:id', (req: Request, res: Response) => {
   return res.json({ liveClass: found });
 });
 
+app.delete('/api/live/classes/:id', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin' && actor.role !== 'teacher') {
+    return res.status(403).json({ error: 'Only admins or teachers can delete live classes.' });
+  }
+  const classId = String(req.params.id || '').trim();
+  if (!classId || !isSafeLibraryId(classId)) {
+    return res.status(400).json({ error: 'Invalid live class ID.' });
+  }
+  const idx = serverLiveClasses.findIndex((c) => c.id === classId);
+  if (idx >= 0) {
+    safeDeleteLocalUploadFile(serverLiveClasses[idx]?.recordingUrl);
+    serverLiveClasses.splice(idx, 1);
+    savePersistedLiveClasses();
+  }
+  if (classLifecycleMap.has(classId)) {
+    classLifecycleMap.delete(classId);
+    persistLifecycleStore();
+  }
+  deletedLiveClassIds.add(classId);
+  persistDeletedLiveClassIds();
+  void cacheService.invalidatePrefix('live:classes:');
+  return res.json({ ok: true, id: classId, deletedIds: Array.from(deletedLiveClassIds).slice(-200) });
+});
+
 // Dynamic server-side Gemini API key resolution (supports GEMINI_API_KEY and common aliases)
 const GEMINI_ENV_CANDIDATES = [
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
   'GOOGLE_GEMINI_API_KEY',
   'GEMINI_KEY',
+  'GEMINI_API',
+  'Gemini API',
+  'GEMINI API',
   'GEMINI',
   'Gemini',
   'Gemini API key',
@@ -2467,12 +3100,13 @@ function resolveGeminiApiKey(): { key: string; source: string | null } {
     const val = sanitizeEnvSecret(process.env[name]);
     if (val) return { key: val, source: name };
   }
-  // Case-insensitive normalized fallback (handles typos like "gemini_api_key" or "Gemini API Key")
+  // Case-insensitive normalized fallback (handles typos like "gemini_api_key", "Gemini API", or "Gemini API Key")
   for (const envName of Object.keys(process.env)) {
     const normalized = envName.toLowerCase().replace(/[^a-z0-9]/g, '');
     if (
       normalized === 'geminiapikey' ||
       normalized === 'googlegeminiapikey' ||
+      normalized === 'geminiapi' ||
       normalized === 'geminikey' ||
       normalized === 'gemini' ||
       normalized === 'googleapikey'
@@ -3432,6 +4066,48 @@ function resolveRequesterClassLevel(req: Request): string {
   return '';
 }
 
+function resolveRequesterClassLevels(req: Request): string[] | 'all' {
+  const { token } = extractSessionToken(req);
+  if (token && activeSessions.has(token)) {
+    const sess = activeSessions.get(token)!;
+    if (sess.expiresAt > Date.now()) {
+      if (sess.role === 'admin') return 'all';
+      if (sess.role === 'teacher') {
+        const snap = teacherAssignmentService.getTeacherPermissionSnapshot(sess.uid);
+        const list = Array.isArray(snap.assignments) ? snap.assignments : [];
+        const uniqueLabels: string[] = [];
+        const normSet = new Set<string>();
+        for (const a of list) {
+          const raw = String(a?.classLevel || '').trim();
+          if (!raw) continue;
+          const low = raw.toLowerCase();
+          if (low === 'all' || low === 'all classes' || low.includes('all class')) {
+            return 'all';
+          }
+          const digitMatch = low.match(/\b(\d{1,2})\b/);
+          const norm = digitMatch ? `class ${digitMatch[1]}` : low;
+          if (!normSet.has(norm)) {
+            normSet.add(norm);
+            uniqueLabels.push(raw);
+          }
+        }
+        const coreGrades = ['class 9', 'class 10', 'class 11', 'class 12'];
+        if (coreGrades.every((g) => normSet.has(g))) {
+          return 'all';
+        }
+        return uniqueLabels;
+      }
+    }
+  }
+  if (token && studentHandoffSessions.has(token)) {
+    const sess = studentHandoffSessions.get(token)!;
+    if (sess.expiresAt > Date.now() && sess.grade) {
+      return [sess.grade];
+    }
+  }
+  return [];
+}
+
 // 1. System Health, Readiness & Observability Probes
 app.get('/api/health/live', (_req: Request, res: Response) => {
   return res.json({ status: 'alive', uptimeSeconds: Math.round(process.uptime()) });
@@ -3628,25 +4304,41 @@ app.post('/api/classes/:id/start', (req: Request, res: Response) => {
 
   const patch: Record<string, any> = {
     status: 'LIVE',
-    actualStartedAt: existingServer?.actualStartedAt || nowIso,
+    actualStartedAt: existingServer?.actualStartedAt || req.body?.actualStartedAt || nowIso,
     updatedAt: nowIso,
   };
-  if (req.body?.title) patch.title = String(req.body.title);
+  if (req.body?.title && !isGenericLiveTitle(req.body.title)) patch.title = String(req.body.title).trim();
   if (req.body?.subjectName) patch.subjectName = String(req.body.subjectName);
   if (req.body?.subjectId) patch.subjectId = String(req.body.subjectId);
   if (req.body?.subjectFolderId) patch.subjectFolderId = String(req.body.subjectFolderId);
   if (req.body?.chapterFolderId) patch.chapterFolderId = String(req.body.chapterFolderId);
   if (req.body?.chapterTitle) patch.chapterTitle = String(req.body.chapterTitle);
-  if (req.body?.classLevel) patch.classLevel = String(req.body.classLevel);
+  if (req.body?.classLevel && isRealClassLevel(req.body.classLevel)) patch.classLevel = String(req.body.classLevel).trim();
   if (req.body?.batchId) patch.batchId = String(req.body.batchId);
-  if (req.body?.userName) patch.teacherName = String(req.body.userName);
+  if (req.body?.scheduledDate) patch.scheduledDate = String(req.body.scheduledDate);
+  if (req.body?.scheduledStartAt) patch.scheduledStartAt = String(req.body.scheduledStartAt);
+  if (req.body?.teacherId) patch.teacherId = String(req.body.teacherId);
+  if (req.body?.teacherName || req.body?.userName) {
+    patch.teacherName = String(req.body?.teacherName || req.body?.userName);
+  }
+  if (req.body?.expectedDurationMinutes) {
+    patch.expectedDurationMinutes = Number(req.body.expectedDurationMinutes) || 60;
+  }
   upsertServerLiveClass(classId, patch);
+  const resolvedClass = serverLiveClasses.find((c) => c.id === classId);
+  if (resolvedClass?.title && !isGenericLiveTitle(resolvedClass.title)) item.title = resolvedClass.title;
+  else if (patch.title) item.title = patch.title;
+  if (resolvedClass?.subjectName) item.subject = resolvedClass.subjectName;
+  else if (patch.subjectName) item.subject = patch.subjectName;
+  if (resolvedClass?.classLevel) (item as any).classLevel = resolvedClass.classLevel;
+  else if (patch.classLevel) (item as any).classLevel = patch.classLevel;
 
   if (item.status === 'LIVE') {
-    return res.json({ success: true, duplicate: true, status: 'LIVE', classId, liveClass: serverLiveClasses.find((c) => c.id === classId) });
+    persistLifecycleStore();
+    return res.json({ success: true, duplicate: true, status: 'LIVE', classId, liveClass: resolvedClass });
   }
   item.status = 'LIVE';
-  item.startTime = nowIso;
+  item.startTime = patch.actualStartedAt || nowIso;
   item.updatedAt = nowIso;
   persistLifecycleStore();
   const ev = emitClassEvent('class.started', classId, actor.uid, { startedAt: item.startTime });
@@ -3718,11 +4410,28 @@ app.post('/api/classes/:id/end', (req: Request, res: Response) => {
   item.endTime = item.endTime || nowIso;
   item.updatedAt = nowIso;
   item.activeParticipants.clear();
-  upsertServerLiveClass(classId, {
+  const endPatch: Record<string, any> = {
     status: nextStatus,
     actualEndedAt: existingServer?.actualEndedAt || nowIso,
     updatedAt: nowIso,
-  });
+  };
+  if (req.body?.title && !isGenericLiveTitle(req.body.title)) endPatch.title = String(req.body.title).trim();
+  if (req.body?.classLevel && isRealClassLevel(req.body.classLevel)) endPatch.classLevel = String(req.body.classLevel).trim();
+  if (req.body?.subjectId) endPatch.subjectId = String(req.body.subjectId);
+  if (req.body?.subjectName) endPatch.subjectName = String(req.body.subjectName);
+  if (req.body?.subjectFolderId) endPatch.subjectFolderId = String(req.body.subjectFolderId);
+  if (req.body?.chapterFolderId) endPatch.chapterFolderId = String(req.body.chapterFolderId);
+  if (req.body?.chapterTitle) endPatch.chapterTitle = String(req.body.chapterTitle);
+  if (req.body?.teacherId) endPatch.teacherId = String(req.body.teacherId);
+  if (req.body?.teacherName) endPatch.teacherName = String(req.body.teacherName);
+  if (req.body?.scheduledDate) endPatch.scheduledDate = String(req.body.scheduledDate);
+  if (req.body?.scheduledStartAt) endPatch.scheduledStartAt = String(req.body.scheduledStartAt);
+  if (req.body?.actualStartedAt && !existingServer?.actualStartedAt) endPatch.actualStartedAt = String(req.body.actualStartedAt);
+  upsertServerLiveClass(classId, endPatch);
+  const resolvedEnded = serverLiveClasses.find((c) => c.id === classId);
+  if (resolvedEnded?.title && !isGenericLiveTitle(resolvedEnded.title)) item.title = resolvedEnded.title;
+  if (resolvedEnded?.subjectName) item.subject = resolvedEnded.subjectName;
+  if (resolvedEnded?.classLevel) (item as any).classLevel = resolvedEnded.classLevel;
   liveDvrEngine.markEnded(classId, nextStatus);
   persistLifecycleStore();
   const ev = emitClassEvent('class.ended', classId, actor.uid, { endedAt: item.endTime });
@@ -3805,7 +4514,16 @@ app.post('/api/classes/:id/recording', (req: Request, res: Response) => {
   const classId = String(req.params.id);
   const patch: Record<string, any> = { updatedAt: new Date().toISOString() };
   if (req.body?.recordingStatus) patch.recordingStatus = String(req.body.recordingStatus);
-  if (req.body?.recordingUrl) patch.recordingUrl = String(req.body.recordingUrl);
+  if (req.body?.recordingUrl) {
+    const candidateUrl = String(req.body.recordingUrl).trim();
+    const isSafeUrl =
+      candidateUrl.startsWith('/uploads/') ||
+      /^https?:\/\//i.test(candidateUrl);
+    if (!isSafeUrl) {
+      return res.status(400).json({ error: 'Invalid recording URL scheme.' });
+    }
+    patch.recordingUrl = candidateUrl;
+  }
   if (typeof req.body?.recordingDurationSeconds === 'number') {
     patch.recordingDurationSeconds = req.body.recordingDurationSeconds;
   }
@@ -3816,9 +4534,53 @@ app.post('/api/classes/:id/recording', (req: Request, res: Response) => {
       patch.status = 'AVAILABLE';
     }
   }
+  if (req.body?.title && !isGenericLiveTitle(req.body.title)) patch.title = String(req.body.title).trim();
+  if (req.body?.classLevel && isRealClassLevel(req.body.classLevel)) patch.classLevel = String(req.body.classLevel).trim();
+  if (req.body?.subjectId) patch.subjectId = String(req.body.subjectId);
+  if (req.body?.subjectName) patch.subjectName = String(req.body.subjectName);
+  if (req.body?.subjectFolderId) patch.subjectFolderId = String(req.body.subjectFolderId);
+  if (req.body?.chapterFolderId) patch.chapterFolderId = String(req.body.chapterFolderId);
+  if (req.body?.chapterTitle) patch.chapterTitle = String(req.body.chapterTitle);
+  if (req.body?.teacherId) patch.teacherId = String(req.body.teacherId);
+  if (req.body?.teacherName) patch.teacherName = String(req.body.teacherName);
+  if (req.body?.scheduledDate) patch.scheduledDate = String(req.body.scheduledDate);
+  if (req.body?.scheduledStartAt) patch.scheduledStartAt = String(req.body.scheduledStartAt);
+  if (req.body?.actualStartedAt) patch.actualStartedAt = String(req.body.actualStartedAt);
+  if (req.body?.actualEndedAt) patch.actualEndedAt = String(req.body.actualEndedAt);
   if (req.body?.publishedAt) patch.publishedAt = String(req.body.publishedAt);
   upsertServerLiveClass(classId, patch);
+  void cacheService.invalidatePrefix('live:classes:');
   return res.json({ success: true, liveClass: serverLiveClasses.find((c) => c.id === classId) });
+});
+
+app.delete('/api/classes/:id/recording', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'teacher' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Only the instructor or admin can delete recordings.' });
+  }
+  const classId = String(req.params.id || '').trim();
+  if (!classId || !isSafeLibraryId(classId)) {
+    return res.status(400).json({ error: 'Invalid class ID.' });
+  }
+  const idx = serverLiveClasses.findIndex((c) => c.id === classId);
+  if (idx >= 0) {
+    safeDeleteLocalUploadFile(serverLiveClasses[idx]?.recordingUrl);
+    serverLiveClasses[idx] = {
+      ...serverLiveClasses[idx],
+      recordingUrl: '',
+      recordingStatus: 'NOT_STARTED',
+      recordingDurationSeconds: 0,
+      status: serverLiveClasses[idx].status === 'AVAILABLE' ? 'ENDED' : serverLiveClasses[idx].status,
+      updatedAt: new Date().toISOString(),
+    };
+    savePersistedLiveClasses();
+  }
+  void cacheService.invalidatePrefix('live:classes:');
+  return res.json({
+    ok: true,
+    id: classId,
+    liveClass: idx >= 0 ? serverLiveClasses[idx] : null,
+  });
 });
 
 app.get('/api/classes/upcoming', async (req: Request, res: Response) => {
@@ -4359,20 +5121,34 @@ function pruneIdleRelayRooms() {
 setInterval(pruneIdleRelayRooms, 60_000).unref?.();
 
 function resolveRelayActor(req: Request): { role: 'admin' | 'teacher' | 'student'; uid: string; name: string } {
-  const authHeader = req.headers.authorization;
-  const bearer = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  if (bearer && activeSessions.has(bearer)) {
-    const sess = activeSessions.get(bearer)!;
-    if (sess.expiresAt > Date.now()) {
+  const { token } = extractSessionToken(req);
+  const now = Date.now();
+  if (token && activeSessions.has(token)) {
+    const sess = activeSessions.get(token)!;
+    if (sess.expiresAt > now) {
       return { role: sess.role, uid: sess.uid, name: sess.displayName };
     }
+    activeSessions.delete(token);
   }
-  const rawRole = String(req.headers['x-edunova-role'] || req.query.role || req.body?.role || 'student').toLowerCase();
-  const safeRole = rawRole === 'admin' || rawRole === 'teacher' ? rawRole : 'student';
+  if (token && studentHandoffSessions.has(token)) {
+    const sess = studentHandoffSessions.get(token)!;
+    if (sess.expiresAt > now) {
+      return { role: 'student', uid: sess.uid, name: sess.displayName };
+    }
+    studentHandoffSessions.delete(token);
+  }
+  // Never trust client-supplied role headers, query params, or body fields for privilege elevation
+  const rawNameHeader = String(req.headers['x-edunova-name'] || req.query.userName || req.body?.userName || 'Student');
+  let decodedName = rawNameHeader;
+  try {
+    decodedName = decodeURIComponent(rawNameHeader);
+  } catch {
+    decodedName = rawNameHeader;
+  }
   return {
-    role: safeRole,
-    uid: String(req.headers['x-edunova-uid'] || req.query.userId || req.body?.userId || 'anonymous'),
-    name: String(req.headers['x-edunova-name'] || req.query.userName || req.body?.userName || 'Instructor').slice(0, 80),
+    role: 'student',
+    uid: String(req.headers['x-edunova-uid'] || req.query.userId || req.body?.userId || 'anonymous').slice(0, 80),
+    name: decodedName.slice(0, 80),
   };
 }
 
@@ -4660,9 +5436,15 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), { maxAge: '365d', immutable: true, etag: true })
+    );
+    app.use(express.static(distDir, { maxAge: '5m', etag: true }));
     app.get(/.*/, (_req: Request, res: Response) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 

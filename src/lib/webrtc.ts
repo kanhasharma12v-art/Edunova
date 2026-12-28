@@ -473,8 +473,14 @@ export class ClassroomRecorder {
       mr.onstop = finalize;
       mr.onerror = finalize;
 
-      // Fast safety timeout so ending class never feels stuck
-      setTimeout(finalize, 1200);
+      // Safety timeout long enough for mobile encoders to flush the final chunk
+      const safetyTimer = setTimeout(finalize, 2600);
+      const safeFinalize = () => {
+        clearTimeout(safetyTimer);
+        finalize();
+      };
+      mr.onstop = safeFinalize;
+      mr.onerror = safeFinalize;
 
       try {
         if (mr.state === 'recording' && typeof mr.requestData === 'function') {
@@ -488,10 +494,10 @@ export class ClassroomRecorder {
         if (mr.state !== 'inactive') {
           mr.stop();
         } else {
-          finalize();
+          safeFinalize();
         }
       } catch {
-        finalize();
+        safeFinalize();
       }
     });
   }
@@ -623,9 +629,19 @@ export class WebRTCRoomSignaling {
     targetUserId?: string
   ): Promise<{ ok: boolean; status?: number; error?: string }> {
     try {
+      let token = '';
+      try {
+        token = localStorage.getItem('edunova_session_token') || '';
+      } catch {
+        token = '';
+      }
       const res = await fetch('/api/live/signal/send', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify({
           roomId: this.roomId,
           fromUserId: this.userId,

@@ -1,6 +1,23 @@
 {
   "groups": [
     {
+      "id": "grp_1798463687688_43f9fb",
+      "name": "Class 11",
+      "description": "",
+      "classLevel": "Class 11",
+      "termsAndConditions": "1. Respect all classmates, teachers, and admins at all times.\n2. Use strictly academic and constructive language—no abusive words, bullying, or spam.\n3. Share your study progress, notes, subject questions, and study timetable honestly.\n4. Violation of these Terms & Conditions (including abusive language) results in immediate termination and blocking from this group.",
+      "chatEnabled": true,
+      "bannedKeywords": [],
+      "createdBy": "edunova-admin-master",
+      "createdByName": "EduNova Administrator",
+      "createdAt": "2026-12-28T13:14:47.688Z",
+      "updatedAt": "2026-12-28T13:14:47.688Z",
+      "blockedMembers": [],
+      "acceptedTermsBy": [
+        "edunova-admin-master"
+      ]
+    },
+    {
       "id": "grp_general_study",
       "name": "General Study Hub",
       "description": "Discuss daily lessons, share what you are studying, and coordinate your study timetable.",
@@ -28,15 +45,33 @@
         "text": "Welcome to the General Study Hub! Please read and accept the group Terms & Conditions before chatting. Share your daily study updates and timetable anytime.",
         "createdAt": "2026-12-26T16:32:53.036Z"
       }
+    ],
+    "grp_1798463687688_43f9fb": [
+      {
+        "id": "cmsg_1798463687688",
+        "groupId": "grp_1798463687688_43f9fb",
+        "userId": "edunova-admin-master",
+        "userName": "EduNova Administrator",
+        "userRole": "admin",
+        "classLevel": "Class 11",
+        "text": "Group \"Class 11\" created. Please review and accept the Terms & Conditions before participating.",
+        "createdAt": "2026-12-28T13:14:47.688Z"
+      }
     ]
   },
   "posts": {
-    "grp_general_study": []
+    "grp_general_study": [],
+    "grp_1798463687688_43f9fb": []
   },
   "timetable": {
-    "grp_general_study": []
+    "grp_general_study": [],
+    "grp_1798463687688_43f9fb": []
   },
   "violations": {
-    "grp_general_study": []
-  }
+    "grp_general_study": [],
+    "grp_1798463687688_43f9fb": []
+  },
+  "deletedGroupIds": [],
+  "deletedPostIds": [],
+  "deletedTimetableIds": []
 }

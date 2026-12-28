@@ -31,6 +31,7 @@ export interface ServerSessionRef {
 interface StoredTeacherAssignment extends TeacherAssignment {
   codeSalt: string;
   codeHash: string;
+  codeLookup?: string;
 }
 
 interface StoredTeacherAccount {
@@ -108,6 +109,10 @@ function maskCode(raw: string): string {
   return `••••-${norm.slice(-4)}`;
 }
 
+function computeLookupHash(raw: string): string {
+  return crypto.createHash('sha256').update(`edunova-code-v1:${normalizeCode(raw)}`).digest('hex');
+}
+
 function hashAccessCode(raw: string, salt: string): string {
   const normalized = normalizeCode(raw);
   return crypto.scryptSync(normalized, salt, 64).toString('hex');
@@ -139,7 +144,7 @@ export function generateSecureAssignmentCode(subjectId = 'GEN'): string {
 }
 
 function stripSecrets(assignment: StoredTeacherAssignment): TeacherAssignment {
-  const { codeSalt: _s, codeHash: _h, ...safe } = assignment;
+  const { codeSalt: _s, codeHash: _h, codeLookup: _l, ...safe } = assignment;
   return safe;
 }
 
@@ -316,8 +321,23 @@ export interface RegisterTeacherAssignmentDeps {
   activeSessions: Map<string, ServerSessionRef>;
   serverLiveClasses: LiveClass[];
   sessionTtlMs: number;
+  matchesExternalCode?: (rawCode: string) => Promise<boolean> | boolean;
   onLiveClassesMutated?: () => void;
   onSessionsMutated?: () => void;
+}
+
+export interface TeacherUnifiedVerifyResult {
+  matched: boolean;
+  ok: boolean;
+  status?: number;
+  error?: string;
+  codeStatus?: string;
+  token?: string;
+  userProfile?: Record<string, unknown>;
+  assignments?: TeacherAssignment[];
+  activeAssignmentId?: string | null;
+  permissionStatus?: 'active' | 'unassigned' | 'suspended' | 'revoked' | 'expired';
+  permissionVersion?: number;
 }
 
 export interface TeacherAssignmentService {
@@ -332,11 +352,22 @@ export interface TeacherAssignmentService {
     assignments: TeacherAssignment[];
     permissionVersion: number;
   };
+  hasMatchingCode: (rawCode: string) => boolean;
+  verifyTeacherCodeForLogin: (rawCode: string, ip?: string) => TeacherUnifiedVerifyResult;
   purgeFullyDeletedDoubts: (maxAgeMs?: number) => { purgedDoubts: number; purgedSolutions: number };
 }
 
 export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentDeps): TeacherAssignmentService {
-  const { app, dataDir, activeSessions, serverLiveClasses, sessionTtlMs, onLiveClassesMutated, onSessionsMutated } = deps;
+  const {
+    app,
+    dataDir,
+    activeSessions,
+    serverLiveClasses,
+    sessionTtlMs,
+    matchesExternalCode,
+    onLiveClassesMutated,
+    onSessionsMutated,
+  } = deps;
 
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -610,12 +641,32 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
     return { ok: true, assignment: chosen };
   }
 
+  function hasMatchingCode(rawCode: string): boolean {
+    const normalized = normalizeCode(rawCode);
+    if (!normalized) return false;
+    const lookup = computeLookupHash(normalized);
+    for (const a of store.assignments) {
+      if (a.status === 'revoked') continue;
+      if (a.codeLookup && a.codeLookup !== lookup) continue;
+      if (verifyHash(normalized, a.codeSalt, a.codeHash)) {
+        if (!a.codeLookup) {
+          a.codeLookup = lookup;
+          saveStore();
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
   function isCodeUnique(rawCode: string, excludeAssignmentId?: string, allowSameTeacherId?: string): boolean {
     const normalized = normalizeCode(rawCode);
+    const lookup = computeLookupHash(normalized);
     for (const a of store.assignments) {
       if (excludeAssignmentId && a.id === excludeAssignmentId) continue;
       if (a.status === 'revoked') continue;
       if (allowSameTeacherId && a.teacherId === allowSameTeacherId) continue;
+      if (a.codeLookup && a.codeLookup !== lookup) continue;
       if (verifyHash(normalized, a.codeSalt, a.codeHash)) {
         return false;
       }
@@ -829,7 +880,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
   });
 
   // POST /api/admin/assignments — create teacher assignment(s) (supports multi-class with one unique code)
-  app.post('/api/admin/assignments', (req: Request, res: Response) => {
+  app.post('/api/admin/assignments', async (req: Request, res: Response) => {
     const admin = requireAdmin(req, res);
     if (!admin) return;
 
@@ -892,6 +943,11 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
         error: 'This access code is already assigned to another active teacher. Please choose a unique code.',
       });
     }
+    if (matchesExternalCode && (await matchesExternalCode(plainCode))) {
+      return res.status(409).json({
+        error: 'This access code is already in use for another account role. Please choose a unique code.',
+      });
+    }
 
     const teacherAccount = upsertTeacherAccount(teacherId, teacherName, teacherEmail || `${slugifyId(teacherName)}@edunova.edu`);
     const nowIso = new Date().toISOString();
@@ -901,6 +957,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
     for (const classLevel of targetClasses) {
       const codeSalt = crypto.randomBytes(16).toString('hex');
       const codeHash = hashAccessCode(plainCode, codeSalt);
+      const codeLookup = computeLookupHash(plainCode);
 
       const newAssignment: StoredTeacherAssignment = {
         id: `asgn_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
@@ -926,6 +983,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
         createdBy: admin.email || admin.displayName,
         codeSalt,
         codeHash,
+        codeLookup,
         codeMasked: maskCode(plainCode),
         version: 1,
         notes,
@@ -1106,7 +1164,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
   });
 
   // POST /api/admin/assignments/:id/regenerate-code
-  app.post('/api/admin/assignments/:id/regenerate-code', (req: Request, res: Response) => {
+  app.post('/api/admin/assignments/:id/regenerate-code', async (req: Request, res: Response) => {
     const admin = requireAdmin(req, res);
     if (!admin) return;
 
@@ -1122,10 +1180,14 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
     if (!isCodeUnique(newPlainCode, target.id)) {
       return res.status(409).json({ error: 'That code is already in use by another assignment.' });
     }
+    if (matchesExternalCode && (await matchesExternalCode(newPlainCode))) {
+      return res.status(409).json({ error: 'That code is already in use for another account role.' });
+    }
 
     const salt = crypto.randomBytes(16).toString('hex');
     target.codeSalt = salt;
     target.codeHash = hashAccessCode(newPlainCode, salt);
+    target.codeLookup = computeLookupHash(newPlainCode);
     target.codeMasked = maskCode(newPlainCode);
     target.isUsed = false;
     target.usedAt = null;
@@ -2403,11 +2465,132 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
     return { purgedDoubts, purgedSolutions };
   }
 
+  function verifyTeacherCodeForLogin(rawCode: string, ip = 'unknown'): TeacherUnifiedVerifyResult {
+    const normalized = normalizeCode(rawCode);
+    if (!normalized || normalized.length < 4) return { matched: false, ok: false };
+
+    const lookup = computeLookupHash(normalized);
+    let matched: StoredTeacherAssignment | null = null;
+    for (const asgn of store.assignments) {
+      if (asgn.codeLookup && asgn.codeLookup !== lookup) continue;
+      if (verifyHash(normalized, asgn.codeSalt, asgn.codeHash)) {
+        if (!asgn.codeLookup) {
+          asgn.codeLookup = lookup;
+        }
+        matched = asgn;
+        break;
+      }
+    }
+    if (!matched) return { matched: false, ok: false };
+
+    if (matched.status === 'revoked') {
+      return {
+        matched: true,
+        ok: false,
+        status: 403,
+        error: 'This access code has been disabled. Please contact your administrator.',
+        codeStatus: 'revoked',
+      };
+    }
+    if (matched.status === 'suspended' || matched.status === 'inactive') {
+      return {
+        matched: true,
+        ok: false,
+        status: 403,
+        error: 'This access code is currently inactive. Please contact your administrator.',
+        codeStatus: matched.status,
+      };
+    }
+    if (isExpired(matched)) {
+      return {
+        matched: true,
+        ok: false,
+        status: 403,
+        error: 'This access code has expired. Please request a new code from your administrator.',
+        codeStatus: 'expired',
+      };
+    }
+    if (matched.singleUse && matched.isUsed && matched.usedByTeacherId && matched.usedByTeacherId !== matched.teacherId) {
+      return {
+        matched: true,
+        ok: false,
+        status: 409,
+        error: 'This single-use access code has already been used.',
+        codeStatus: 'used',
+      };
+    }
+
+    codeRateLimits.delete(ip);
+    const nowIso = new Date().toISOString();
+    matched.isUsed = true;
+    matched.usedAt = matched.usedAt || nowIso;
+    matched.usedByTeacherId = matched.teacherId;
+    matched.lastActiveAt = nowIso;
+    matched.updatedAt = nowIso;
+
+    const acct = upsertTeacherAccount(matched.teacherId, matched.teacherName, matched.teacherEmail);
+    acct.lastActiveAt = nowIso;
+
+    const newToken = crypto.randomBytes(32).toString('hex');
+    const now = Date.now();
+    const upgradedSession: ServerSessionRef = {
+      token: newToken,
+      role: 'teacher',
+      displayName: matched.teacherName,
+      email: matched.teacherEmail,
+      uid: matched.teacherId,
+      createdAt: now,
+      expiresAt: now + sessionTtlMs,
+      activeAssignmentId: matched.id,
+    };
+    activeSessions.set(newToken, upgradedSession);
+    onSessionsMutated?.();
+
+    addAudit({
+      action: 'code_verified',
+      actorId: matched.teacherId,
+      actorName: matched.teacherName,
+      actorRole: 'teacher',
+      teacherId: matched.teacherId,
+      teacherName: matched.teacherName,
+      assignmentId: matched.id,
+      subjectName: matched.subjectName,
+      classLevel: matched.classLevel,
+      batchId: matched.batchId,
+      details: `Verified unified access code for ${matched.teacherName} (${matched.subjectName}, ${matched.classLevel}, ${matched.batchId}).`,
+    });
+    saveStore();
+
+    const snapshot = getTeacherPermissionSnapshot(matched.teacherId);
+    const assignedSubjects = Array.from(new Set(snapshot.assignments.map((a) => a.subjectName)));
+
+    return {
+      matched: true,
+      ok: true,
+      token: newToken,
+      assignments: snapshot.assignments,
+      activeAssignmentId: matched.id,
+      permissionStatus: snapshot.permissionStatus,
+      permissionVersion: snapshot.permissionVersion,
+      userProfile: {
+        id: matched.teacherId,
+        email: matched.teacherEmail,
+        displayName: matched.teacherName,
+        role: 'teacher',
+        subjects: assignedSubjects,
+        createdAt: acct.createdAt,
+        onboarded: true,
+      },
+    };
+  }
+
   return {
     enforceTeacherClassSchedule,
     recordClassScheduledAudit,
     getActiveAssignmentsForTeacher,
     getTeacherPermissionSnapshot,
+    hasMatchingCode,
+    verifyTeacherCodeForLogin,
     purgeFullyDeletedDoubts,
   };
 }

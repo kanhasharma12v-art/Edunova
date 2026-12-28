@@ -1,6 +1,6 @@
 import React, { useState, useRef, useMemo, useEffect } from 'react';
 import {
-  X,
+  ArrowLeft,
   Radio,
   AlertCircle,
   Loader2,
@@ -10,6 +10,10 @@ import {
   Link2,
   Trash2,
   Paperclip,
+  CheckCircle2,
+  XCircle,
+  CalendarClock,
+  FolderOpen,
 } from 'lucide-react';
 import {
   LiveClass,
@@ -22,6 +26,74 @@ import {
 import { SUBJECTS } from '../lib/constants';
 import { useManagedSubjects } from '../lib/subjectsStore';
 import { useAuth } from '../context/AuthContext';
+
+function normalizeSubjectToken(val: string): string {
+  return val.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function canonicalSubjectKey(val: string): string {
+  const c = normalizeSubjectToken(val);
+  if (!c) return '';
+  if (/\b(math|maths|mathematics)\b/.test(c)) return 'mathematics';
+  if (/\b(phy|physics)\b/.test(c)) return 'physics';
+  if (/\b(chem|chemistry)\b/.test(c)) return 'chemistry';
+  if (/\b(bio|biology)\b/.test(c)) return 'biology';
+  if (/\b(eng|english)\b/.test(c)) return 'english';
+  if (/\b(hin|hindi)\b/.test(c)) return 'hindi';
+  if (/\b(cs|comp|computer science|computer)\b/.test(c)) return 'computer science';
+  if (/\b(sst|social science|social studies)\b/.test(c)) return 'social science';
+  if (/\b(sci|science)\b/.test(c)) return 'science';
+  return c;
+}
+
+function subjectLabelsMatch(a: string, b: string): boolean {
+  const na = normalizeSubjectToken(a);
+  const nb = normalizeSubjectToken(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const ca = canonicalSubjectKey(na);
+  const cb = canonicalSubjectKey(nb);
+  if (ca && cb && ca === cb) return true;
+  return na.length >= 3 && nb.length >= 3 && (na.includes(nb) || nb.includes(na));
+}
+
+function folderMatchesClass(classLevels: string[] | undefined, targetClass: string): boolean {
+  if (!Array.isArray(classLevels) || classLevels.length === 0) return false;
+  const tNorm = normalizeSubjectToken(targetClass);
+  const tDigits = tNorm.match(/\b(\d{1,2})\b/)?.[1];
+  return classLevels.some((lv) => {
+    const lNorm = normalizeSubjectToken(lv);
+    if (!lNorm) return false;
+    if (lNorm === 'all' || lNorm === 'all classes') return true;
+    if (lNorm === tNorm) return true;
+    const lDigits = lNorm.match(/\b(\d{1,2})\b/)?.[1];
+    return Boolean(tDigits && lDigits && tDigits === lDigits);
+  });
+}
+
+function formatLocalDateInput(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function getDefaultUpcomingSlot(): { date: string; time: string } {
+  const now = new Date();
+  const candidate = new Date(now.getTime() + 15 * 60 * 1000);
+  const rem = candidate.getMinutes() % 15;
+  if (rem !== 0) {
+    candidate.setMinutes(candidate.getMinutes() + (15 - rem), 0, 0);
+  } else {
+    candidate.setSeconds(0, 0);
+  }
+  const hh = String(candidate.getHours()).padStart(2, '0');
+  const mm = String(candidate.getMinutes()).padStart(2, '0');
+  return {
+    date: formatLocalDateInput(candidate),
+    time: `${hh}:${mm}`,
+  };
+}
 
 export interface PreClassAttachmentDraft {
   id: string;
@@ -42,6 +114,7 @@ interface CreateLiveClassModalProps {
   ) => Promise<void>;
   existingDraft?: Partial<LiveClass> | null;
   lockedAssignment?: TeacherAssignment | null;
+  teacherAssignments?: TeacherAssignment[];
   subjectFolders?: SubjectFolder[];
   chapterFolders?: ChapterFolder[];
 }
@@ -52,16 +125,47 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
   onSubmit,
   existingDraft,
   lockedAssignment,
+  teacherAssignments = [],
   subjectFolders = [],
   chapterFolders = [],
 }) => {
-  const { userProfile, currentUser } = useAuth();
+  const { userProfile, currentUser, sessionToken } = useAuth();
+  const managedSubjects = useManagedSubjects();
+  const initialSlot = useMemo(() => getDefaultUpcomingSlot(), []);
 
-  // Form State (auto-filled and locked when lockedAssignment is present)
+  // All schedulable teacher assignments (falls back to single lockedAssignment)
+  const effectiveAssignments = useMemo(() => {
+    if (Array.isArray(teacherAssignments) && teacherAssignments.length > 0) {
+      const schedulable = teacherAssignments.filter(
+        (a) => a.permissions?.canScheduleClasses !== false
+      );
+      return schedulable.length > 0 ? schedulable : teacherAssignments;
+    }
+    return lockedAssignment ? [lockedAssignment] : [];
+  }, [teacherAssignments, lockedAssignment]);
+
+  const isTeacherScoped = effectiveAssignments.length > 0;
+  const availableTeacherClasses = useMemo(() => {
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const a of effectiveAssignments) {
+      const raw = String(a.classLevel || '').trim();
+      const key = normalizeSubjectToken(raw);
+      if (raw && key && !seen.has(key)) {
+        seen.add(key);
+        unique.push(raw);
+      }
+    }
+    return unique;
+  }, [effectiveAssignments]);
+
   const [title, setTitle] = useState(existingDraft?.title || '');
   const [description, setDescription] = useState(existingDraft?.description || '');
-  const [classLevel, setClassLevel] = useState<string>(
-    lockedAssignment?.classLevel || existingDraft?.classLevel || 'Class 12'
+  const [selectedClassLevel, setSelectedClassLevel] = useState<string>(
+    lockedAssignment?.classLevel || existingDraft?.classLevel || availableTeacherClasses[0] || 'Class 11'
+  );
+  const [selectedAssignmentId, setSelectedAssignmentId] = useState<string>(
+    lockedAssignment?.id || effectiveAssignments[0]?.id || ''
   );
   const [stream, setStream] = useState<'PCM' | 'PCB' | 'PCMB'>(
     (lockedAssignment?.stream as 'PCM' | 'PCB' | 'PCMB') || 'PCM'
@@ -72,6 +176,7 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
   const [subjectId, setSubjectId] = useState(
     lockedAssignment?.subjectId || existingDraft?.subjectId || 'physics'
   );
+  const [subjectInput, setSubjectInput] = useState(existingDraft?.subjectName || '');
   const [subjectFolderId, setSubjectFolderId] = useState<string>(
     existingDraft?.subjectFolderId || ''
   );
@@ -80,13 +185,8 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
   );
   const [chapterTitle, setChapterTitle] = useState(existingDraft?.chapterTitle || '');
 
-  // Tomorrow's date default
-  const tomorrow = new Date();
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  const defaultDateStr = tomorrow.toISOString().split('T')[0];
-
-  const [scheduledDate, setScheduledDate] = useState(existingDraft?.scheduledDate || defaultDateStr);
-  const [scheduledTime, setScheduledTime] = useState('17:00');
+  const [scheduledDate, setScheduledDate] = useState(existingDraft?.scheduledDate || initialSlot.date);
+  const [scheduledTime, setScheduledTime] = useState(initialSlot.time);
   const [expectedDurationMinutes, setExpectedDurationMinutes] = useState<number>(60);
   const [classType, setClassType] = useState<LiveClassType>('Regular Lecture');
   const [recordingPreference, setRecordingPreference] = useState<'record' | 'no_record'>('record');
@@ -100,40 +200,221 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
   const [linkUrl, setLinkUrl] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Assignments matching the currently picked Class (for multi-class teachers)
+  const assignmentsForSelectedClass = useMemo(() => {
+    if (!isTeacherScoped) return [];
+    const targetNorm = normalizeSubjectToken(selectedClassLevel);
+    return effectiveAssignments.filter(
+      (a) => normalizeSubjectToken(a.classLevel) === targetNorm
+    );
+  }, [isTeacherScoped, effectiveAssignments, selectedClassLevel]);
+
+  const activeTeacherAssignment = useMemo(() => {
+    if (!isTeacherScoped) return null;
+    return (
+      assignmentsForSelectedClass.find((a) => a.id === selectedAssignmentId) ||
+      assignmentsForSelectedClass[0] ||
+      effectiveAssignments[0] ||
+      null
+    );
+  }, [isTeacherScoped, assignmentsForSelectedClass, selectedAssignmentId, effectiveAssignments]);
+
+  const effectiveClassForFolders = activeTeacherAssignment?.classLevel || selectedClassLevel;
+
+  const catalogSubjects = useMemo(() => {
+    const map = new Map<string, { id: string; name: string }>();
+    for (const s of [...managedSubjects, ...SUBJECTS]) {
+      const k = canonicalSubjectKey(s.name || s.id);
+      if (k && !map.has(k)) map.set(k, { id: s.id, name: s.name });
+    }
+    return Array.from(map.values());
+  }, [managedSubjects]);
+
+  // Verify typed subject name against active class assignment (teachers) or catalog/folders (admins)
+  const subjectVerification = useMemo<{
+    status: 'idle' | 'accepted' | 'rejected';
+    reason: string;
+    matchedSubjectId?: string;
+    matchedSubjectName?: string;
+  }>(() => {
+    const trimmed = subjectInput.trim();
+    if (!trimmed) {
+      return { status: 'idle', reason: 'Type the subject name to verify.' };
+    }
+    if (activeTeacherAssignment) {
+      const targetName = activeTeacherAssignment.subjectName || activeTeacherAssignment.subjectId || '';
+      const ok =
+        subjectLabelsMatch(trimmed, targetName) ||
+        subjectLabelsMatch(trimmed, activeTeacherAssignment.subjectId || '');
+      if (ok) {
+        return {
+          status: 'accepted',
+          reason: `Matched ${activeTeacherAssignment.subjectName} for ${activeTeacherAssignment.classLevel}.`,
+          matchedSubjectId: activeTeacherAssignment.subjectId,
+          matchedSubjectName: activeTeacherAssignment.subjectName,
+        };
+      }
+      return {
+        status: 'rejected',
+        reason: `Assigned subject for ${activeTeacherAssignment.classLevel} is ${activeTeacherAssignment.subjectName}.`,
+      };
+    }
+
+    const matchedCatalog = catalogSubjects.find(
+      (s) => subjectLabelsMatch(trimmed, s.name) || subjectLabelsMatch(trimmed, s.id)
+    );
+    if (matchedCatalog) {
+      return {
+        status: 'accepted',
+        reason: `Verified ${matchedCatalog.name} for ${effectiveClassForFolders}.`,
+        matchedSubjectId: matchedCatalog.id,
+        matchedSubjectName: matchedCatalog.name,
+      };
+    }
+    const matchedFolder = subjectFolders.find(
+      (f) =>
+        folderMatchesClass(f.classLevels, effectiveClassForFolders) &&
+        subjectLabelsMatch(trimmed, f.name)
+    );
+    if (matchedFolder) {
+      return {
+        status: 'accepted',
+        reason: `Verified ${matchedFolder.name} folder for ${effectiveClassForFolders}.`,
+        matchedSubjectId: canonicalSubjectKey(matchedFolder.name) || matchedFolder.id,
+        matchedSubjectName: matchedFolder.name,
+      };
+    }
+    return {
+      status: 'rejected',
+      reason: `"${trimmed}" is not a recognized subject for ${effectiveClassForFolders}.`,
+    };
+  }, [subjectInput, activeTeacherAssignment, catalogSubjects, subjectFolders, effectiveClassForFolders]);
+
+  // Strictly scoped subject folders for the chosen Class + Subject
+  const visibleSubjectFolders = useMemo(() => {
+    if (activeTeacherAssignment) {
+      const targetName = activeTeacherAssignment.subjectName || '';
+      const targetId = activeTeacherAssignment.subjectId || '';
+      return subjectFolders.filter((f) => {
+        const classOk = folderMatchesClass(f.classLevels, activeTeacherAssignment.classLevel);
+        if (!classOk) return false;
+        const folderSubjId = String((f as { subjectId?: string }).subjectId || '');
+        return (
+          (folderSubjId && targetId && subjectLabelsMatch(folderSubjId, targetId)) ||
+          subjectLabelsMatch(f.name, targetName) ||
+          subjectLabelsMatch(f.name, targetId)
+        );
+      });
+    }
+    const classScoped = subjectFolders.filter((f) =>
+      folderMatchesClass(f.classLevels, effectiveClassForFolders)
+    );
+    if (subjectVerification.status === 'accepted' && subjectVerification.matchedSubjectName) {
+      const subjMatched = classScoped.filter((f) =>
+        subjectLabelsMatch(f.name, subjectVerification.matchedSubjectName!)
+      );
+      if (subjMatched.length > 0) return subjMatched;
+    }
+    return classScoped;
+  }, [subjectFolders, activeTeacherAssignment, effectiveClassForFolders, subjectVerification]);
+
   useEffect(() => {
     if (!isOpen) return;
     setFormError(null);
     if (!existingDraft) {
+      const slot = getDefaultUpcomingSlot();
+      const firstAssign = lockedAssignment || effectiveAssignments[0] || null;
       setTitle('');
       setDescription('');
-      setClassLevel(lockedAssignment?.classLevel || 'Class 11');
-      setStream((lockedAssignment?.stream as 'PCM' | 'PCB' | 'PCMB') || 'PCM');
-      setBatchId(lockedAssignment?.batchId || 'Batch 2026 - Academic Scholars');
-      setSubjectId(lockedAssignment?.subjectId || 'physics');
+      setSelectedClassLevel(firstAssign?.classLevel || 'Class 11');
+      setSelectedAssignmentId(firstAssign?.id || '');
+      setStream((firstAssign?.stream as 'PCM' | 'PCB' | 'PCMB') || 'PCM');
+      setBatchId(firstAssign?.batchId || 'Batch 2026 - Academic Scholars');
+      setSubjectId(firstAssign?.subjectId || 'physics');
+      setSubjectInput('');
       setSubjectFolderId('');
       setChapterFolderId('');
       setChapterTitle('');
-      const nextDay = new Date();
-      nextDay.setDate(nextDay.getDate() + 1);
-      setScheduledDate(nextDay.toISOString().split('T')[0]);
+      setScheduledDate(slot.date);
+      setScheduledTime(slot.time);
       setPreClassResources([]);
     }
-  }, [isOpen, lockedAssignment?.id, lockedAssignment?.classLevel, lockedAssignment?.stream, lockedAssignment?.batchId, lockedAssignment?.subjectId, existingDraft]);
+  }, [isOpen, lockedAssignment?.id, existingDraft]);
+
+  // Auto-sync assignment & folder whenever teacher switches Class
+  useEffect(() => {
+    if (!isOpen || !activeTeacherAssignment) return;
+    setSelectedAssignmentId(activeTeacherAssignment.id);
+    setStream((activeTeacherAssignment.stream as 'PCM' | 'PCB' | 'PCMB') || 'PCM');
+    setBatchId(activeTeacherAssignment.batchId || 'Batch 2026 - Academic Scholars');
+    setSubjectId(activeTeacherAssignment.subjectId || 'physics');
+    if (visibleSubjectFolders.length > 0) {
+      if (!visibleSubjectFolders.some((f) => f.id === subjectFolderId)) {
+        setSubjectFolderId(visibleSubjectFolders[0].id);
+        setChapterFolderId('');
+      }
+    } else if (subjectFolderId) {
+      setSubjectFolderId('');
+      setChapterFolderId('');
+    }
+  }, [isOpen, activeTeacherAssignment, visibleSubjectFolders, subjectFolderId]);
+
+  useEffect(() => {
+    if (!isOpen || activeTeacherAssignment) return;
+    if (subjectFolderId && !visibleSubjectFolders.some((f) => f.id === subjectFolderId)) {
+      setSubjectFolderId('');
+      setChapterFolderId('');
+    }
+  }, [isOpen, activeTeacherAssignment, visibleSubjectFolders, subjectFolderId]);
+
+  const effectiveSubjectFolderId =
+    activeTeacherAssignment && visibleSubjectFolders.length > 0
+      ? visibleSubjectFolders.some((f) => f.id === subjectFolderId)
+        ? subjectFolderId
+        : visibleSubjectFolders[0].id
+      : subjectFolderId;
 
   const selectedSubjectFolder = useMemo(
-    () => subjectFolders.find((f) => f.id === subjectFolderId) || null,
-    [subjectFolders, subjectFolderId]
+    () => visibleSubjectFolders.find((f) => f.id === effectiveSubjectFolderId) || null,
+    [visibleSubjectFolders, effectiveSubjectFolderId]
   );
 
   const availableChapters = useMemo(
     () =>
-      subjectFolderId
-        ? chapterFolders.filter((c) => c.subjectFolderId === subjectFolderId)
+      effectiveSubjectFolderId
+        ? chapterFolders.filter((c) => c.subjectFolderId === effectiveSubjectFolderId)
         : [],
-    [chapterFolders, subjectFolderId]
+    [chapterFolders, effectiveSubjectFolderId]
   );
 
+  const todayLocalStr = formatLocalDateInput(new Date());
+  const scheduledStartMs = useMemo(() => {
+    if (!scheduledDate || !scheduledTime) return NaN;
+    return new Date(`${scheduledDate}T${scheduledTime}:00`).getTime();
+  }, [scheduledDate, scheduledTime]);
+  const isScheduledInPast =
+    Number.isFinite(scheduledStartMs) && scheduledStartMs < Date.now() - 2 * 60 * 1000;
+
   if (!isOpen) return null;
+
+  const handleClassSwitch = (nextClass: string) => {
+    setSelectedClassLevel(nextClass);
+    setSubjectFolderId('');
+    setChapterFolderId('');
+    setChapterTitle('');
+    setFormError(null);
+    if (isTeacherScoped) {
+      const nextMatches = effectiveAssignments.filter(
+        (a) => normalizeSubjectToken(a.classLevel) === normalizeSubjectToken(nextClass)
+      );
+      if (nextMatches[0]) {
+        setSelectedAssignmentId(nextMatches[0].id);
+        setSubjectInput(nextMatches[0].subjectName || '');
+      } else {
+        setSubjectInput('');
+      }
+    }
+  };
 
   const handleUploadPreClassFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -143,6 +424,21 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
     setUploadingFile(true);
     try {
       const added: PreClassAttachmentDraft[] = [];
+      let tok = sessionToken || '';
+      if (!tok) {
+        try {
+          tok = localStorage.getItem('edunova_session_token') || '';
+        } catch {}
+      }
+      const uploadHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (tok) {
+        uploadHeaders.Authorization = `Bearer ${tok}`;
+      } else if (currentUser) {
+        try {
+          const idTok = await currentUser.getIdToken();
+          if (idTok) uploadHeaders.Authorization = `Bearer ${idTok}`;
+        } catch {}
+      }
       for (const file of files) {
         if (file.size > 15 * 1024 * 1024) {
           throw new Error(`"${file.name}" is larger than 15 MB.`);
@@ -155,7 +451,8 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
         });
         const res = await fetch('/api/upload/media', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers: uploadHeaders,
           body: JSON.stringify({
             fileBase64: dataUrl,
             fileName: file.name,
@@ -204,21 +501,32 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
     setLinkUrl('');
   };
 
-  const managedSubjects = useManagedSubjects();
   const currentSubjectObj =
     managedSubjects.find((s) => s.id === subjectId) ||
     SUBJECTS.find((s) => s.id === subjectId) ||
     managedSubjects[0] ||
     SUBJECTS[0];
-  const isSenior = classLevel === 'Class 11' || classLevel === 'Class 12';
+  const isSenior = effectiveClassForFolders === 'Class 11' || effectiveClassForFolders === 'Class 12';
 
   const handleSubmit = async (isDraft = false) => {
     if (!title.trim()) {
       setFormError('Class Title is required.');
       return;
     }
+    if (subjectVerification.status !== 'accepted') {
+      setFormError(
+        subjectVerification.status === 'rejected'
+          ? `Rejected — ${subjectVerification.reason}`
+          : 'Please type and verify the Subject Name before scheduling.'
+      );
+      return;
+    }
     if (!scheduledDate || !scheduledTime) {
       setFormError('Scheduled Date and Start Time are required.');
+      return;
+    }
+    if (!Number.isFinite(scheduledStartMs) || scheduledStartMs < Date.now() - 2 * 60 * 1000) {
+      setFormError('Cannot schedule a live class in the past. Please choose a current or future date and time.');
       return;
     }
 
@@ -226,39 +534,43 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
       setSaving(true);
       setFormError(null);
 
-      const startIso = new Date(`${scheduledDate}T${scheduledTime}:00`).toISOString();
+      const startIso = new Date(scheduledStartMs).toISOString();
       const endTimestamp = new Date(
-        new Date(startIso).getTime() + expectedDurationMinutes * 60 * 1000
+        scheduledStartMs + expectedDurationMinutes * 60 * 1000
       ).toISOString();
 
       const newRoomId = `room-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-      const effectiveClass = lockedAssignment?.classLevel || classLevel;
-      const effectiveStream = lockedAssignment?.stream || (isSenior ? stream : null);
-      const effectiveBatch = lockedAssignment?.batchId || batchId || 'Batch 2026 - Academic Scholars';
-      const effectiveSubjectId = lockedAssignment?.subjectId || currentSubjectObj.id;
+      const effectiveClass = activeTeacherAssignment?.classLevel || selectedClassLevel;
+      const effectiveStream = activeTeacherAssignment?.stream || (isSenior ? stream : null);
+      const effectiveBatch = activeTeacherAssignment?.batchId || batchId || 'Batch 2026 - Academic Scholars';
+      const effectiveSubjectId =
+        activeTeacherAssignment?.subjectId || subjectVerification.matchedSubjectId || currentSubjectObj.id;
       const effectiveSubjectName =
-        lockedAssignment?.subjectName || selectedSubjectFolder?.name || currentSubjectObj.name;
+        activeTeacherAssignment?.subjectName ||
+        subjectVerification.matchedSubjectName ||
+        selectedSubjectFolder?.name ||
+        currentSubjectObj.name;
       const matchedChapter = chapterFolders.find((c) => c.id === chapterFolderId);
 
       await onSubmit({
         title: title.trim(),
         description:
           description.trim() || 'Comprehensive interactive academic masterclass on EduNova.',
-        teacherId: currentUser?.uid || userProfile?.id || 'faculty-educator',
-        teacherName: lockedAssignment?.teacherName || userProfile?.displayName || 'Faculty Educator',
+        teacherId: activeTeacherAssignment?.teacherId || currentUser?.uid || userProfile?.id || 'faculty-educator',
+        teacherName: activeTeacherAssignment?.teacherName || userProfile?.displayName || 'Faculty Educator',
         teacherAvatar: userProfile?.photoURL || null,
         classLevel: effectiveClass,
         stream: effectiveStream as any,
         batchId: effectiveBatch,
         subjectId: effectiveSubjectId,
         subjectName: effectiveSubjectName,
-        ...(subjectFolderId ? { subjectFolderId } : {}),
+        ...(effectiveSubjectFolderId ? { subjectFolderId: effectiveSubjectFolderId } : {}),
         ...(chapterFolderId ? { chapterFolderId } : {}),
         chapterTitle:
           chapterTitle.trim() ||
           matchedChapter?.name ||
-          currentSubjectObj.chapters[0] ||
+          (Array.isArray((currentSubjectObj as any)?.chapters) ? (currentSubjectObj as any).chapters[0] : null) ||
           'General Curriculum',
         scheduledDate,
         scheduledStartAt: startIso,
@@ -269,7 +581,7 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
         studentAccess: studentAccess || 'batch',
         status: isDraft ? 'SCHEDULED' : 'SCHEDULED',
         mediaRoomId: newRoomId,
-        ...(lockedAssignment ? { assignmentId: lockedAssignment.id } : {}),
+        ...(activeTeacherAssignment ? { assignmentId: activeTeacherAssignment.id } : {}),
         ...(preClassResources.length > 0 ? { preClassResources } : {}),
       });
 
@@ -282,189 +594,269 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
   };
 
   const inputClass =
-    'w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white font-medium focus:bg-white dark:focus:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 transition';
+    'w-full h-11 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 text-sm text-slate-900 dark:text-white font-medium focus:bg-white dark:focus:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 transition';
   const labelClass =
-    'block font-bold uppercase tracking-wider text-[10px] text-slate-600 dark:text-slate-400';
+    'block font-bold text-[11px] text-slate-600 dark:text-slate-300';
+
+  const canSubmit = !saving && Boolean(title.trim()) && subjectVerification.status === 'accepted' && !isScheduledInPast;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/70 backdrop-blur-sm overflow-y-auto">
-      <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl p-6 sm:p-8 space-y-6 my-auto max-h-[92vh] overflow-y-auto">
-        {/* Modal Header */}
-        <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center border border-blue-100 dark:border-blue-900/60">
-              <Radio className="w-5 h-5" />
-            </div>
-            <div>
-              <h3 className="font-black text-slate-900 dark:text-white text-base sm:text-lg">
-                Schedule Live Class
-              </h3>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-                Create an interactive classroom session linked to your Study Library
-              </p>
-            </div>
-          </div>
+    <div className="fixed inset-0 z-[130] flex flex-col bg-slate-50 dark:bg-[#060b16] text-slate-900 dark:text-slate-100 h-dvh overflow-hidden">
+      {/* Full-Screen Dedicated Page Header (No App Navigation) */}
+      <header className="shrink-0 h-14 px-3 sm:px-6 bg-white/95 dark:bg-[#0b1222]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 pt-safe">
+        <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
+            disabled={saving}
             onClick={onClose}
-            className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition cursor-pointer"
+            className="min-h-[40px] px-2.5 sm:px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0 active:scale-95 transition"
           >
-            <X className="w-5 h-5" />
+            <ArrowLeft className="w-4 h-4" />
+            <span>Back</span>
           </button>
+          <div className="min-w-0">
+            <h1 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+              Schedule Live Class
+            </h1>
+            <p className="hidden sm:block text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              Select class, verify subject, link chapter folder, and set a future time slot
+            </p>
+          </div>
         </div>
+        <div className="hidden md:flex items-center gap-2 text-[11px] font-semibold text-slate-500 dark:text-slate-400 shrink-0">
+          <CalendarClock className="w-4 h-4 text-blue-500" />
+          <span>{effectiveClassForFolders}</span>
+        </div>
+      </header>
 
-        {/* Error Notice */}
-        {formError && (
-          <div className="p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-300 rounded-2xl text-xs flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{formError}</span>
-          </div>
-        )}
-
-        <div className="space-y-4 text-xs text-slate-900 dark:text-slate-100">
-          {/* 1. Title & Description */}
-          <div className="space-y-1.5">
-            <label className="block font-bold uppercase tracking-wider text-[11px] text-slate-700 dark:text-slate-300">
-              Class Title <span className="text-rose-500">*</span>
-            </label>
-            <input
-              type="text"
-              required
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g. Electromagnetic Induction & Lenz's Law Masterclass"
-              className={inputClass}
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label className="block font-bold uppercase tracking-wider text-[11px] text-slate-700 dark:text-slate-300">
-              Description / Learning Objectives
-            </label>
-            <textarea
-              rows={2}
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="Describe what students will learn, problem solving goals, and materials needed..."
-              className={inputClass}
-            />
-          </div>
-
-          {/* 2. Grade, Stream & Subject */}
-          {lockedAssignment && (
-            <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-emerald-900 dark:text-emerald-200 flex items-center gap-2 font-bold">
-              <Lock className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
-              <span>
-                Locked to assignment: {lockedAssignment.subjectName} · {lockedAssignment.classLevel}{' '}
-                ({lockedAssignment.stream}) · {lockedAssignment.batchId}
-              </span>
+      {/* Scrollable Full-Page Body */}
+      <main className="flex-1 overflow-y-auto overscroll-contain">
+        <div className="max-w-4xl mx-auto w-full px-3 sm:px-6 lg:px-8 py-5 sm:py-7 pb-28 space-y-5">
+          {formError && (
+            <div className="p-3.5 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-200 rounded-2xl text-xs font-medium flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{formError}</span>
             </div>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="space-y-1">
-              <label className={labelClass}>
-                Class / Grade <span className="text-rose-500">*</span>
-              </label>
-              <select
-                value={lockedAssignment?.classLevel || classLevel}
-                disabled={Boolean(lockedAssignment)}
-                onChange={(e) => setClassLevel(e.target.value)}
-                className={`${inputClass} disabled:opacity-75 disabled:cursor-not-allowed`}
-              >
-                <option value="Class 9">Class 9</option>
-                <option value="Class 10">Class 10</option>
-                <option value="Class 11">Class 11</option>
-                <option value="Class 12">Class 12</option>
-              </select>
+          {/* Section 1: Class, Subject & Library Folder Cascade */}
+          <section className="glass-panel rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <FolderOpen className="w-4 h-4 text-blue-600 dark:text-sky-400" />
+                <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                  1. Class, Subject &amp; Chapter
+                </h2>
+              </div>
+              {activeTeacherAssignment && (
+                <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 inline-flex items-center gap-1">
+                  <Lock className="w-3 h-3" />
+                  <span>
+                    {activeTeacherAssignment.subjectName} · {activeTeacherAssignment.classLevel}
+                  </span>
+                </span>
+              )}
             </div>
 
-            {isSenior || lockedAssignment ? (
-              <div className="space-y-1">
-                <label className={labelClass}>
-                  Stream <span className="text-rose-500">*</span>
-                </label>
-                <select
-                  value={(lockedAssignment?.stream as any) || stream}
-                  disabled={Boolean(lockedAssignment)}
-                  onChange={(e) => setStream(e.target.value as any)}
-                  className={`${inputClass} disabled:opacity-75 disabled:cursor-not-allowed`}
-                >
-                  <option value="PCM">PCM (Math)</option>
-                  <option value="PCB">PCB (Biology)</option>
-                  <option value="PCMB">PCMB (Both)</option>
-                </select>
+            {/* Interactive Class Picker (Only assigned classes for multi-class teachers) */}
+            <div className="space-y-1.5">
+              <label className={labelClass}>
+                Select Class <span className="text-rose-500">*</span>
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {(isTeacherScoped
+                  ? availableTeacherClasses
+                  : ['Class 9', 'Class 10', 'Class 11', 'Class 12']
+                ).map((cls) => {
+                  const active =
+                    normalizeSubjectToken(effectiveClassForFolders) === normalizeSubjectToken(cls);
+                  return (
+                    <button
+                      key={cls}
+                      type="button"
+                      disabled={isTeacherScoped && availableTeacherClasses.length === 1}
+                      onClick={() => handleClassSwitch(cls)}
+                      className={`h-9 px-3.5 rounded-xl text-xs font-bold transition cursor-pointer disabled:cursor-default whitespace-nowrap ${
+                        active
+                          ? 'bg-gradient-to-r from-sky-500 via-blue-600 to-indigo-600 text-white shadow-sm'
+                          : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-blue-400'
+                      }`}
+                    >
+                      {cls}
+                    </button>
+                  );
+                })}
               </div>
-            ) : (
-              <div className="space-y-1">
-                <label className={labelClass}>Batch Code</label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              {/* If teacher has >1 subject assigned inside the same class */}
+              {isTeacherScoped && assignmentsForSelectedClass.length > 1 ? (
+                <div className="space-y-1">
+                  <label className={labelClass}>Assigned Subject</label>
+                  <select
+                    value={activeTeacherAssignment?.id || ''}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setSelectedAssignmentId(nextId);
+                      const found = assignmentsForSelectedClass.find((a) => a.id === nextId);
+                      if (found) setSubjectInput(found.subjectName || '');
+                      setSubjectFolderId('');
+                      setChapterFolderId('');
+                    }}
+                    className={inputClass}
+                  >
+                    {assignmentsForSelectedClass.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.subjectName} ({a.stream || a.classLevel})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : isSenior || activeTeacherAssignment ? (
+                <div className="space-y-1">
+                  <label className={labelClass}>Stream</label>
+                  <select
+                    value={(activeTeacherAssignment?.stream as any) || stream}
+                    disabled={Boolean(activeTeacherAssignment)}
+                    onChange={(e) => setStream(e.target.value as any)}
+                    className={`${inputClass} disabled:opacity-75 disabled:cursor-not-allowed`}
+                  >
+                    <option value="PCM">PCM (Math)</option>
+                    <option value="PCB">PCB (Biology)</option>
+                    <option value="PCMB">PCMB (Both)</option>
+                  </select>
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <label className={labelClass}>Batch</label>
+                  <input
+                    type="text"
+                    value={batchId}
+                    onChange={(e) => setBatchId(e.target.value)}
+                    className={inputClass}
+                  />
+                </div>
+              )}
+
+              {/* Subject Verification Input */}
+              <div className="space-y-1 sm:col-span-1 lg:col-span-2">
+                <label className={labelClass}>
+                  Subject Name (Type to Verify) <span className="text-rose-500">*</span>
+                </label>
                 <input
                   type="text"
-                  value={batchId}
-                  onChange={(e) => setBatchId(e.target.value)}
-                  className={inputClass}
+                  value={subjectInput}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSubjectInput(val);
+                    if (!activeTeacherAssignment) {
+                      const matched = catalogSubjects.find(
+                        (s) => subjectLabelsMatch(val, s.name) || subjectLabelsMatch(val, s.id)
+                      );
+                      if (matched) setSubjectId(matched.id);
+                    }
+                  }}
+                  placeholder={
+                    activeTeacherAssignment
+                      ? `Type ${activeTeacherAssignment.subjectName} to confirm`
+                      : 'e.g. Mathematics, Physics, Chemistry'
+                  }
+                  className={`${inputClass} ${
+                    subjectVerification.status === 'accepted'
+                      ? 'border-emerald-400 dark:border-emerald-600 focus:ring-emerald-500'
+                      : subjectVerification.status === 'rejected'
+                        ? 'border-rose-400 dark:border-rose-600 focus:ring-rose-500'
+                        : ''
+                  }`}
                 />
               </div>
-            )}
-
-            <div className="space-y-1">
-              <label className={labelClass}>
-                Subject <span className="text-rose-500">*</span>
-              </label>
-              <select
-                value={lockedAssignment?.subjectId || subjectId}
-                disabled={Boolean(lockedAssignment)}
-                onChange={(e) => {
-                  setSubjectId(e.target.value);
-                  const sub = SUBJECTS.find((s) => s.id === e.target.value);
-                  if (sub?.chapters[0] && !chapterTitle) setChapterTitle(sub.chapters[0]);
-                }}
-                className={`${inputClass} disabled:opacity-75 disabled:cursor-not-allowed`}
-              >
-                {managedSubjects.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
             </div>
-          </div>
 
-          {/* Optional Study Library Folder Linking so recordings auto-appear under Chapter Lectures */}
-          {subjectFolders.length > 0 && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80">
+            {/* Instant Accepted / Rejected Verification Line */}
+            <div className="flex flex-wrap items-center gap-2 -mt-1">
+              {subjectVerification.status === 'accepted' && (
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 font-bold text-xs">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Accepted</span>
+                  <span className="font-medium opacity-90">· {subjectVerification.reason}</span>
+                </div>
+              )}
+              {subjectVerification.status === 'rejected' && (
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-bold text-xs">
+                  <XCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>Rejected</span>
+                  <span className="font-medium opacity-90">· {subjectVerification.reason}</span>
+                </div>
+              )}
+              {subjectVerification.status === 'idle' && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Type the subject name above to unlock scheduling.
+                </p>
+              )}
+            </div>
+
+            {/* Auto-Cascaded Subject Folder & Chapter Folder for Selected Class */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
               <div className="space-y-1">
-                <label className={labelClass}>Library Subject Folder</label>
-                <select
-                  value={subjectFolderId}
-                  onChange={(e) => {
-                    setSubjectFolderId(e.target.value);
-                    setChapterFolderId('');
-                  }}
-                  className={inputClass}
-                >
-                  <option value="">Auto-match by subject name</option>
-                  {subjectFolders.map((f) => (
-                    <option key={f.id} value={f.id}>
-                      {f.name}
-                    </option>
-                  ))}
-                </select>
+                <label className={labelClass}>
+                  Library Subject Folder ({effectiveClassForFolders})
+                </label>
+                {activeTeacherAssignment ? (
+                  visibleSubjectFolders.length > 0 ? (
+                    <select
+                      value={effectiveSubjectFolderId}
+                      disabled
+                      className={`${inputClass} opacity-85 cursor-not-allowed`}
+                    >
+                      {visibleSubjectFolders.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="w-full h-11 bg-slate-100 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 flex items-center text-xs text-slate-500 dark:text-slate-400 truncate">
+                      No {activeTeacherAssignment.subjectName} folder created for {effectiveClassForFolders}
+                    </div>
+                  )
+                ) : (
+                  <select
+                    value={subjectFolderId}
+                    onChange={(e) => {
+                      setSubjectFolderId(e.target.value);
+                      setChapterFolderId('');
+                    }}
+                    className={inputClass}
+                  >
+                    <option value="">Auto-match by subject name</option>
+                    {visibleSubjectFolders.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
+
               <div className="space-y-1">
                 <label className={labelClass}>Library Chapter Folder</label>
                 <select
                   value={chapterFolderId}
-                  disabled={!subjectFolderId}
+                  disabled={!effectiveSubjectFolderId || availableChapters.length === 0}
                   onChange={(e) => {
                     const nextId = e.target.value;
                     setChapterFolderId(nextId);
-                    const ch = chapterFolders.find((c) => c.id === nextId);
+                    const ch = availableChapters.find((c) => c.id === nextId);
                     if (ch) setChapterTitle(ch.name);
                   }}
-                  className={`${inputClass} disabled:opacity-60`}
+                  className={`${inputClass} disabled:opacity-60 disabled:cursor-not-allowed`}
                 >
-                  <option value="">Select chapter (optional)</option>
+                  <option value="">
+                    {availableChapters.length === 0 && effectiveSubjectFolderId
+                      ? 'No chapters created yet'
+                      : 'Select chapter (optional)'}
+                  </option>
                   {availableChapters.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name}
@@ -473,114 +865,142 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
                 </select>
               </div>
             </div>
-          )}
+          </section>
 
-          {lockedAssignment && (
+          {/* Section 2: Lecture Details */}
+          <section className="glass-panel rounded-2xl p-4 sm:p-5 space-y-4">
+            <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
+              2. Lecture Details
+            </h2>
+
             <div className="space-y-1">
-              <label className={labelClass}>Batch (Locked)</label>
+              <label className={labelClass}>
+                Class Title <span className="text-rose-500">*</span>
+              </label>
               <input
                 type="text"
-                value={lockedAssignment.batchId}
-                disabled
-                className="w-full bg-slate-100 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-not-allowed"
-              />
-            </div>
-          )}
-
-          {/* Chapter title free text */}
-          <div className="space-y-1">
-            <label className={labelClass}>Chapter / Syllabus Topic</label>
-            <input
-              type="text"
-              value={chapterTitle}
-              onChange={(e) => setChapterTitle(e.target.value)}
-              placeholder="e.g. Laws of Motion & Friction"
-              className={inputClass}
-            />
-          </div>
-
-          {/* 3. Schedule Date, Start Time & Duration */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-            <div className="space-y-1">
-              <label className={labelClass}>
-                Date <span className="text-rose-500">*</span>
-              </label>
-              <input
-                type="date"
                 required
-                value={scheduledDate}
-                onChange={(e) => setScheduledDate(e.target.value)}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="e.g. Electromagnetic Induction & Lenz's Law"
                 className={inputClass}
               />
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="space-y-1">
+                <label className={labelClass}>Chapter / Topic Name</label>
+                <input
+                  type="text"
+                  value={chapterTitle}
+                  onChange={(e) => setChapterTitle(e.target.value)}
+                  placeholder="e.g. Laws of Motion"
+                  className={inputClass}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className={labelClass}>Class Type</label>
+                <select
+                  value={classType}
+                  onChange={(e) => setClassType(e.target.value as LiveClassType)}
+                  className={inputClass}
+                >
+                  <option value="Regular Lecture">Regular Lecture</option>
+                  <option value="Doubt Session">Doubt Session</option>
+                  <option value="Revision Class">Revision Class</option>
+                  <option value="Test Discussion">Test Discussion</option>
+                  <option value="Special Lecture">Special Lecture</option>
+                </select>
+              </div>
+            </div>
+
             <div className="space-y-1">
-              <label className={labelClass}>
-                Start Time <span className="text-rose-500">*</span>
-              </label>
-              <input
-                type="time"
-                required
-                value={scheduledTime}
-                onChange={(e) => setScheduledTime(e.target.value)}
-                className={inputClass}
+              <label className={labelClass}>Description / Learning Goals</label>
+              <textarea
+                rows={3}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Share key topics and problem-solving objectives for students..."
+                className="w-full bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 dark:text-white font-medium focus:bg-white dark:focus:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 transition resize-none"
               />
             </div>
+          </section>
 
-            <div className="space-y-1">
-              <label className={labelClass}>Expected Duration</label>
-              <select
-                value={expectedDurationMinutes}
-                onChange={(e) => setExpectedDurationMinutes(Number(e.target.value))}
-                className={inputClass}
-              >
-                <option value={30}>30 Minutes</option>
-                <option value={45}>45 Minutes</option>
-                <option value={60}>60 Minutes (1 Hour)</option>
-                <option value={90}>90 Minutes (1.5 Hours)</option>
-                <option value={120}>120 Minutes (2 Hours)</option>
-              </select>
-            </div>
-          </div>
+          {/* Section 3: Schedule Time & Recording */}
+          <section className="glass-panel rounded-2xl p-4 sm:p-5 space-y-4">
+            <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
+              3. Date, Time &amp; Recording
+            </h2>
 
-          {/* 4. Class Type & Recording Preference */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-            <div className="space-y-1">
-              <label className={labelClass}>Class Type</label>
-              <select
-                value={classType}
-                onChange={(e) => setClassType(e.target.value as any)}
-                className={inputClass}
-              >
-                <option value="Regular Lecture">Regular Lecture</option>
-                <option value="Doubt Session">Doubt Session</option>
-                <option value="Revision Class">Revision Class</option>
-                <option value="Test Discussion">Test Discussion</option>
-                <option value="Special Lecture">Special Lecture</option>
-              </select>
-            </div>
-
-            <div className="space-y-1">
-              <label className={labelClass}>Recording Preference</label>
-              <select
-                value={recordingPreference}
-                onChange={(e) => setRecordingPreference(e.target.value as any)}
-                className={inputClass}
-              >
-                <option value="record">Record Session for Replay</option>
-                <option value="no_record">Live Only (No Recording)</option>
-              </select>
-            </div>
-          </div>
-
-          {/* 5. Pre-Class Notes, PDFs & Slides */}
-          <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <Paperclip className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                <label className="block font-bold uppercase tracking-wider text-[10px] text-slate-700 dark:text-slate-300">
-                  Pre-Class Notes & Slides (Optional)
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+              <div className="space-y-1">
+                <label className={labelClass}>
+                  Date <span className="text-rose-500">*</span>
                 </label>
+                <input
+                  type="date"
+                  required
+                  min={todayLocalStr}
+                  value={scheduledDate}
+                  onChange={(e) => setScheduledDate(e.target.value)}
+                  className={`${inputClass} ${isScheduledInPast ? 'border-rose-400 dark:border-rose-600' : ''}`}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className={labelClass}>
+                  Start Time <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="time"
+                  required
+                  value={scheduledTime}
+                  onChange={(e) => setScheduledTime(e.target.value)}
+                  className={`${inputClass} ${isScheduledInPast ? 'border-rose-400 dark:border-rose-600' : ''}`}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className={labelClass}>Duration</label>
+                <select
+                  value={expectedDurationMinutes}
+                  onChange={(e) => setExpectedDurationMinutes(Number(e.target.value))}
+                  className={inputClass}
+                >
+                  <option value={30}>30 min</option>
+                  <option value={45}>45 min</option>
+                  <option value={60}>60 min</option>
+                  <option value={90}>90 min</option>
+                  <option value={120}>120 min</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className={labelClass}>Recording</label>
+                <select
+                  value={recordingPreference}
+                  onChange={(e) => setRecordingPreference(e.target.value as 'record' | 'no_record')}
+                  className={inputClass}
+                >
+                  <option value="record">Save Replay</option>
+                  <option value="no_record">Live Only</option>
+                </select>
+              </div>
+            </div>
+
+            {isScheduledInPast && (
+              <div className="flex items-center gap-2 text-xs font-bold text-rose-600 dark:text-rose-400">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>Selected date &amp; time is in the past. Please choose a current or future slot.</span>
+              </div>
+            )}
+          </section>
+
+          {/* Section 4: Pre-Class Notes, PDFs & Links */}
+          <section className="glass-panel rounded-2xl p-4 sm:p-5 space-y-3.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <Paperclip className="w-4 h-4 text-blue-600 dark:text-sky-400" />
+                <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                  4. Pre-Class Notes &amp; Slides (Optional)
+                </h2>
               </div>
               <input
                 ref={fileInputRef}
@@ -594,7 +1014,7 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
                 type="button"
                 disabled={uploadingFile}
                 onClick={() => fileInputRef.current?.click()}
-                className="px-2.5 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                className="h-9 px-3.5 rounded-xl bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-sky-300 border border-blue-200 dark:border-blue-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
               >
                 {uploadingFile ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -604,50 +1024,46 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
                 <span>{uploadingFile ? 'Uploading...' : 'Attach Files'}</span>
               </button>
             </div>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Upload PDFs, images, or notes before class starts. They will be ready inside the Live
-              Classroom and Digital Whiteboard.
-            </p>
 
-            <div className="flex flex-col sm:flex-row gap-1.5">
+            <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2">
               <input
                 type="text"
                 value={linkName}
                 onChange={(e) => setLinkName(e.target.value)}
-                placeholder="Note title (optional link)"
-                className={`flex-1 ${inputClass}`}
+                placeholder="Resource title"
+                className={inputClass}
               />
               <input
                 type="url"
                 value={linkUrl}
                 onChange={(e) => setLinkUrl(e.target.value)}
-                placeholder="https://drive.google.com/..."
-                className={`flex-1 ${inputClass}`}
+                placeholder="https://..."
+                className={inputClass}
               />
               <button
                 type="button"
                 onClick={handleAddPreClassLink}
-                className="px-3 py-1.5 rounded-xl bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer shrink-0"
+                className="h-11 px-4 rounded-xl bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 dark:hover:bg-slate-600 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
               >
-                <Link2 className="w-3 h-3" />
+                <Link2 className="w-3.5 h-3.5" />
                 <span>Add Link</span>
               </button>
             </div>
 
             {preClassResources.length > 0 && (
-              <div className="space-y-1.5 max-h-32 overflow-y-auto pr-1">
+              <div className="space-y-2">
                 {preClassResources.map((item) => (
                   <div
                     key={item.id}
-                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
+                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
                   >
                     <div className="flex items-center gap-2 min-w-0">
-                      <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                      <FileText className="w-4 h-4 text-blue-600 dark:text-sky-400 shrink-0" />
                       <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
                         {item.name}
                       </span>
                       {item.fileSize ? (
-                        <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
+                        <span className="text-[11px] text-slate-400 shrink-0 tabular-nums">
                           {(item.fileSize / 1024 / 1024).toFixed(1)} MB
                         </span>
                       ) : null}
@@ -657,57 +1073,61 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
                       onClick={() =>
                         setPreClassResources((prev) => prev.filter((r) => r.id !== item.id))
                       }
-                      className="p-1 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 rounded-lg cursor-pointer shrink-0"
-                      title="Remove attachment"
+                      className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 rounded-lg cursor-pointer shrink-0"
+                      aria-label="Remove attachment"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-4 h-4" />
                     </button>
                   </div>
                 ))}
               </div>
             )}
-          </div>
+          </section>
         </div>
+      </main>
 
-        {/* Modal Footer */}
-        <div className="flex flex-col-reverse sm:flex-row items-center justify-end gap-2 pt-4 border-t border-slate-100 dark:border-slate-800">
+      {/* Sticky Bottom Action Bar (Mobile Thumb Zone & Desktop Clear CTA) */}
+      <footer className="shrink-0 bg-white/95 dark:bg-[#0b1222]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-3 sm:px-6 py-3 pb-safe">
+        <div className="max-w-4xl mx-auto flex items-center justify-between gap-2.5">
           <button
             type="button"
+            disabled={saving}
             onClick={onClose}
-            className="w-full sm:w-auto px-4 py-2.5 text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition cursor-pointer"
+            className="h-11 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer shrink-0"
           >
             Cancel
           </button>
 
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => handleSubmit(true)}
-            className="w-full sm:w-auto px-4 py-2.5 text-xs font-bold text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl transition cursor-pointer"
-          >
-            Save Draft
-          </button>
-
-          <button
-            type="button"
-            disabled={saving || !title.trim()}
-            onClick={() => handleSubmit(false)}
-            className="w-full sm:w-auto px-5 py-2.5 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-xl shadow-md shadow-blue-600/20 transition flex items-center justify-center gap-1.5 cursor-pointer"
-          >
-            {saving ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Scheduling...</span>
-              </>
-            ) : (
-              <>
-                <Radio className="w-4 h-4" />
-                <span>Schedule Class</span>
-              </>
-            )}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={saving || subjectVerification.status !== 'accepted' || isScheduledInPast}
+              onClick={() => handleSubmit(true)}
+              className="hidden sm:inline-flex h-11 px-4 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100 transition cursor-pointer items-center"
+            >
+              Save Draft
+            </button>
+            <button
+              type="button"
+              disabled={!canSubmit}
+              onClick={() => handleSubmit(false)}
+              className="btn-edunova h-11 px-5 sm:px-6 rounded-xl text-xs sm:text-sm font-bold disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+            >
+              {saving ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Scheduling...</span>
+                </>
+              ) : (
+                <>
+                  <Radio className="w-4 h-4" />
+                  <span>Schedule Class</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
-      </div>
+      </footer>
     </div>
   );
 };
