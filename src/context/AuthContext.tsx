@@ -264,6 +264,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         8000
       );
       const { okJson, data } = await safeReadJson(res);
+      if (res.status === 401) {
+        safeStorageRemove(SESSION_TOKEN_KEY);
+        safeStorageRemove(SESSION_ROLE_KEY);
+        safeSessionRemove(SESSION_CLASS_PICKED_KEY);
+        setSessionToken(null);
+        setTeacherAssignments([]);
+        setActiveAssignment(null);
+        setHasSelectedClass(false);
+        setPermissionStatus('unassigned');
+        if (!currentUser && !auth.currentUser) {
+          setUserProfile(null);
+          setRole(null);
+        }
+        return;
+      }
       if (res.ok && okJson && data && data.role === 'teacher') {
         const nextList: TeacherAssignment[] = Array.isArray(data.assignments) ? data.assignments : [];
         const nextStatus: TeacherPermissionStatus = data.permissionStatus || (nextList.length > 0 ? 'active' : 'unassigned');
@@ -824,12 +839,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setPermissionStatus('active');
       }
 
-      // Background Firestore sync only when a Firebase Auth user is active (never triggers PERMISSION_DENIED)
-      if (auth.currentUser) {
+      // Background Firestore sync only when a Firebase Auth user is active and owns the profile doc
+      if (auth.currentUser && auth.currentUser.uid === data.userProfile.id) {
         setDoc(doc(db, 'users', data.userProfile.id), data.userProfile, { merge: true }).catch(() => {});
-        if (verifiedRole === 'admin') {
-          setDoc(doc(db, 'admins', data.userProfile.id), { role: 'admin', active: true }, { merge: true }).catch(() => {});
-        }
       }
 
       return { success: true, role: verifiedRole };
@@ -924,12 +936,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setPermissionStatus('active');
       }
 
-      // Synchronize teacher/admin profile document to Firestore in the background
-      setDoc(doc(db, 'users', data.userProfile.id), data.userProfile, { merge: true }).catch((e) => {
-        console.warn('Notice syncing role document to Firestore:', e);
-      });
-      if (data.role === 'admin') {
-        setDoc(doc(db, 'admins', data.userProfile.id), { role: 'admin', active: true }, { merge: true }).catch(() => {});
+      // Background Firestore sync only when a matching Firebase Auth user is active
+      if (auth.currentUser && auth.currentUser.uid === data.userProfile.id) {
+        setDoc(doc(db, 'users', data.userProfile.id), data.userProfile, { merge: true }).catch((e) => {
+          console.warn('Notice syncing role document to Firestore:', e);
+        });
       }
 
       return { success: true };

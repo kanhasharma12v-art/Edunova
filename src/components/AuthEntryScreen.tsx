@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import {
-  GraduationCap,
   ArrowRight,
   AlertCircle,
   Loader2,
@@ -10,12 +9,13 @@ import {
   Moon,
   Sparkles,
   Radio,
-  HelpCircle,
+  MessageSquareText,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { UserRole } from '../types';
+import { EduNovaLogo } from './EduNovaLogo';
 import auth3dImg from '../assets/images/edunova_auth_3d_1797853636087.jpg';
 
 interface AuthEntryScreenProps {
@@ -60,64 +60,67 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
 
   return (
     <div className="min-h-screen edunova-canvas text-slate-900 dark:text-slate-100 grid lg:grid-cols-12 transition-colors overflow-x-hidden">
-      {/* LEFT: Luminous 3D Glass Visual Showcase */}
+      {/* LEFT: Electric Royal Indigo-Violet Showcase */}
       <aside className="hidden lg:flex lg:col-span-6 xl:col-span-7 relative overflow-hidden p-8 xl:p-12 items-stretch">
-        <div className="relative w-full rounded-[34px] overflow-hidden shadow-[0_30px_70px_-20px_rgba(78,107,245,0.48)] border border-white/40 flex flex-col justify-between">
+        <div className="relative w-full rounded-[34px] overflow-hidden shadow-[0_32px_72px_-20px_rgba(45,20,184,0.58)] border border-white/35 flex flex-col justify-between hero-edunova">
           <img
             src={auth3dImg}
             alt="EduNova learning workspace"
             referrerPolicy="no-referrer"
-            className="absolute inset-0 w-full h-full object-cover object-center"
+            className="absolute inset-0 w-full h-full object-cover object-center opacity-55 mix-blend-luminosity"
           />
           <div
             aria-hidden="true"
-            className="absolute inset-0 bg-gradient-to-t from-[#1a2266]/88 via-[#26378c]/20 to-[#1e3a8a]/18"
+            className="absolute inset-0 bg-gradient-to-t from-[#190a7a]/94 via-[#2f16be]/52 to-[#4c1ee8]/36"
           />
 
           <div className="relative z-10 p-8 xl:p-10 flex items-center justify-between">
-            <div className="inline-flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-[#131d52]/65 backdrop-blur-md border border-white/30 shadow-lg">
-              <div className="w-9 h-9 rounded-xl bg-white text-blue-600 flex items-center justify-center shadow-sm">
-                <GraduationCap className="w-5 h-5" />
+            <div className="inline-flex items-center gap-3 px-4 py-2.5 rounded-2xl bg-white/14 backdrop-blur-md border border-white/28 shadow-lg">
+              <div className="w-10 h-10 rounded-xl bg-white flex items-center justify-center shadow-sm">
+                <EduNovaLogo className="w-8 h-8" />
               </div>
               <div>
-                <p className="font-extrabold text-base tracking-tight text-white leading-none">EduNova</p>
-                <p className="text-[11px] font-medium text-sky-100 mt-1 leading-none">Learn · Solve · Grow</p>
+                <p className="font-extrabold text-lg tracking-tight text-white leading-none">EduNova</p>
+                <p className="text-[10.5px] font-semibold text-violet-100 mt-1 leading-none">
+                  Learn • Practice • Excel
+                </p>
               </div>
             </div>
 
-            <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#131d52]/65 backdrop-blur-md border border-white/30 text-[11px] font-semibold text-white">
-              <Sparkles className="w-3.5 h-3.5 text-sky-200" />
+            <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-white/14 backdrop-blur-md border border-white/28 text-[11px] font-bold text-white">
+              <Sparkles className="w-3.5 h-3.5 text-[#ffd426]" />
               <span>Next-Gen Study Hub</span>
             </div>
           </div>
 
           <div className="relative z-10 p-8 xl:p-10 space-y-6 text-white">
-            <div className="max-w-lg space-y-2.5">
-              <h1 className="text-3xl xl:text-[40px] font-extrabold tracking-tight leading-[1.12] drop-shadow-sm">
-                Your smart classroom, AI tutor &amp; doubt hub in one place.
+            <div className="max-w-lg space-y-3">
+              <h1 className="text-3xl xl:text-[42px] font-extrabold tracking-tight leading-[1.12]">
+                Let’s learn something{' '}
+                <span className="text-[#ffd426]">amazing</span> every single day.
               </h1>
-              <p className="text-sm xl:text-[15px] text-sky-100/90 leading-relaxed max-w-md">
-                Join interactive live classes, revise with recordings, and master chapters with flashcards, quizzes &amp; instant explanations.
+              <p className="text-sm xl:text-[15px] text-indigo-100/92 leading-relaxed max-w-md">
+                Join interactive live classes, revise with structured tables &amp; memory tricks, and solve doubts fast with faculty and AI.
               </p>
             </div>
 
             <div className="grid grid-cols-3 gap-3.5">
               {[
                 { icon: Radio, title: 'Live Classes', desc: 'HD video & whiteboard' },
-                { icon: HelpCircle, title: 'Instant Doubts', desc: 'Quick academic help' },
-                { icon: Sparkles, title: 'AI Companion', desc: 'Quizzes & flashcards' },
+                { icon: MessageSquareText, title: 'Instant Doubts', desc: 'Step-by-step faculty help' },
+                { icon: Sparkles, title: 'AI Tutor', desc: 'Tables, tricks & quizzes' },
               ].map((feat) => {
                 const Icon = feat.icon;
                 return (
                   <div
                     key={feat.title}
-                    className="rounded-2xl bg-[#111b4d]/60 backdrop-blur-md border border-white/25 p-3.5 space-y-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]"
+                    className="rounded-2xl bg-white/12 backdrop-blur-md border border-white/22 p-4 space-y-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]"
                   >
-                    <div className="w-8 h-8 rounded-xl bg-white/22 flex items-center justify-center">
-                      <Icon className="w-4 h-4 text-white" />
+                    <div className="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center">
+                      <Icon className="w-4 h-4 text-[#ffd426]" />
                     </div>
-                    <p className="text-xs font-bold text-white leading-tight">{feat.title}</p>
-                    <p className="text-[11px] text-sky-100/85 leading-snug">{feat.desc}</p>
+                    <p className="text-xs font-extrabold text-white leading-tight">{feat.title}</p>
+                    <p className="text-[11px] text-indigo-100/85 leading-snug">{feat.desc}</p>
                   </div>
                 );
               })}
@@ -126,20 +129,18 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
         </div>
       </aside>
 
-      {/* RIGHT: Login Column */}
+      {/* RIGHT: Crisp Access Code Card */}
       <div className="lg:col-span-6 xl:col-span-5 flex flex-col justify-between min-h-screen p-5 sm:p-8 lg:p-10">
         {/* Top Mobile Brand + Theme Toggle */}
         <div className="flex items-center justify-between">
           <div className="flex lg:hidden items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl hero-edunova text-white flex items-center justify-center shrink-0">
-              <GraduationCap className="w-5 h-5" />
-            </div>
+            <EduNovaLogo className="w-9 h-9 shrink-0" />
             <div>
-              <span className="font-extrabold text-base tracking-tight bg-gradient-to-r from-blue-700 to-violet-600 dark:from-sky-300 dark:to-violet-300 bg-clip-text text-transparent block leading-none">
+              <span className="font-extrabold text-lg tracking-tight edunova-gradient-text block leading-none">
                 EduNova
               </span>
-              <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
-                Learn · Solve · Grow
+              <span className="text-[10px] font-semibold text-slate-500 dark:text-violet-200/70">
+                Learn • Practice • Excel
               </span>
             </div>
           </div>
@@ -148,30 +149,27 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
           <button
             type="button"
             onClick={toggleTheme}
-            className="w-10 h-10 flex items-center justify-center rounded-2xl glass-panel text-slate-600 dark:text-slate-200 hover:text-blue-600 dark:hover:text-sky-300 transition-all cursor-pointer active:scale-95"
+            className="w-10 h-10 flex items-center justify-center rounded-full glass-panel text-slate-700 dark:text-violet-100 hover:text-violet-600 transition-all cursor-pointer active:scale-95"
             title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
             aria-label="Toggle theme"
           >
-            {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
+            {isDark ? <Sun className="w-4 h-4 text-[#ffd426]" /> : <Moon className="w-4 h-4" />}
           </button>
         </div>
 
-        {/* Center Glass Card */}
-        <div className="w-full max-w-[410px] mx-auto my-auto py-6">
-          <div className="glass-panel rounded-[30px] p-6 sm:p-8 animate-slide-up space-y-6">
-            <div className="text-center space-y-3">
-              <div className="relative w-16 h-16 mx-auto">
-                <div
-                  aria-hidden="true"
-                  className="absolute -inset-2 rounded-3xl bg-gradient-to-tr from-sky-400/35 to-violet-500/35 blur-xl"
-                />
-                <div className="relative w-16 h-16 rounded-2xl hero-edunova text-white flex items-center justify-center">
-                  <GraduationCap className="w-8 h-8" />
-                </div>
+        {/* Center Card */}
+        <div className="w-full max-w-[420px] mx-auto my-auto py-6">
+          <div className="glass-panel rounded-[32px] p-6 sm:p-8 animate-slide-up space-y-6">
+            <div className="text-center space-y-2.5">
+              <div className="relative w-20 h-20 mx-auto rounded-[24px] bg-[#f4f1ff] dark:bg-violet-950/60 border border-violet-200/70 dark:border-violet-700/40 flex items-center justify-center shadow-[0_14px_30px_-10px_rgba(99,22,245,0.28)]">
+                <EduNovaLogo className="w-14 h-14" />
               </div>
-              <h2 className="text-2xl sm:text-[26px] font-extrabold tracking-tight edunova-gradient-text">
+              <h2 className="text-3xl font-extrabold tracking-tight edunova-gradient-text">
                 EduNova
               </h2>
+              <p className="text-xs font-semibold text-slate-500 dark:text-violet-200/70">
+                Enter your personal access code to begin
+              </p>
             </div>
 
             {activeError && (
@@ -197,13 +195,14 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
                   autoComplete="off"
                   autoCapitalize="none"
                   spellCheck={false}
+                  placeholder="Enter access code"
                   aria-label="Access code"
-                  className="w-full h-14 bg-white/95 dark:bg-slate-900/95 border-2 border-slate-200/90 dark:border-slate-700 rounded-2xl pl-4 pr-12 text-center text-base font-mono font-bold tracking-[0.14em] text-slate-900 dark:text-white focus:outline-none focus:ring-4 focus:ring-blue-500/15 focus:border-blue-500 transition shadow-sm"
+                  className="w-full h-14 bg-[#f8f7ff] dark:bg-[#151133] border-2 border-violet-200/90 dark:border-violet-700/60 rounded-2xl pl-4 pr-12 text-center text-base font-mono font-bold tracking-[0.14em] placeholder:tracking-normal placeholder:font-sans placeholder:font-medium placeholder:text-slate-400 text-slate-900 dark:text-white focus:outline-none focus:ring-4 focus:ring-violet-500/18 focus:border-[#6d1cf5] transition shadow-xs"
                 />
                 <button
                   type="button"
                   onClick={() => setShowCode((v) => !v)}
-                  className="absolute right-3.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-blue-600 dark:hover:text-sky-300 transition cursor-pointer"
+                  className="absolute right-3.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-violet-600 dark:hover:text-violet-300 transition cursor-pointer"
                   aria-label={showCode ? 'Hide' : 'Show'}
                 >
                   {showCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -213,7 +212,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
               <button
                 type="submit"
                 disabled={submitting || !code.trim()}
-                className="w-full h-13 rounded-2xl btn-edunova disabled:opacity-50 font-bold text-sm flex items-center justify-center gap-2 cursor-pointer active:scale-[0.985] transition"
+                className="w-full h-13 rounded-2xl btn-edunova disabled:opacity-50 font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer active:scale-[0.985] transition"
               >
                 {submitting ? (
                   <>
@@ -222,7 +221,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
                   </>
                 ) : (
                   <>
-                    <span>Continue</span>
+                    <span>Continue Learning</span>
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}
@@ -232,7 +231,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
         </div>
 
         {/* Footer */}
-        <footer className="flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 pt-2">
+        <footer className="flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 dark:text-violet-200/60 pt-2">
           <span>© {new Date().getFullYear()} EduNova</span>
           <div className="flex items-center gap-3">
             <button
@@ -243,11 +242,11 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
                   body: 'EduNova is an academic learning platform. Users agree to maintain respectful classroom conduct and keep their personal access code confidential.',
                 })
               }
-              className="hover:text-blue-600 dark:hover:text-sky-300 transition cursor-pointer"
+              className="hover:text-violet-600 dark:hover:text-violet-300 transition cursor-pointer"
             >
               Terms
             </button>
-            <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+            <span aria-hidden="true" className="text-violet-200 dark:text-violet-800">•</span>
             <button
               type="button"
               onClick={() =>
@@ -256,7 +255,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
                   body: 'Access codes are securely verified on the server and never shared publicly. Your classroom activity remains private to your assigned portal.',
                 })
               }
-              className="hover:text-blue-600 dark:hover:text-sky-300 transition cursor-pointer"
+              className="hover:text-violet-600 dark:hover:text-violet-300 transition cursor-pointer"
             >
               Privacy
             </button>
@@ -277,7 +276,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
               <button
                 type="button"
                 onClick={() => setInfoNotice(null)}
-                className="w-8 h-8 rounded-xl flex items-center justify-center text-slate-400 hover:text-slate-800 dark:hover:text-white hover:bg-slate-100/80 dark:hover:bg-slate-800 cursor-pointer transition"
+                className="w-8 h-8 rounded-xl flex items-center justify-center text-slate-400 hover:text-slate-800 dark:hover:text-white hover:bg-violet-50 dark:hover:bg-violet-950/50 cursor-pointer transition"
                 aria-label="Close"
               >
                 <X className="w-4 h-4" />

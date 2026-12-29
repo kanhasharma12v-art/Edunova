@@ -66,6 +66,7 @@ export interface Doubt {
   batchId?: string;
   chapterTitle: string;
   topicTitle?: string;
+  title?: string;
   questionText: string;
   questionImageUrl?: string | null;
   status: DoubtStatus;

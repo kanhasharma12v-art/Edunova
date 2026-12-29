@@ -7,12 +7,18 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
 import { GoogleGenAI } from '@google/genai';
-import { humanizeAIText } from './src/lib/humanizeText.ts';
+import { humanizeAIText, humanizeAIRichText } from './src/lib/humanizeText.ts';
+import {
+  buildTutorModeDirective,
+  classifyTutorIntent,
+  ENHANCED_TUTOR_SYSTEM_INSTRUCTION,
+} from './server/ops/tutorPromptEngine.ts';
 import { registerTeacherAssignmentSystem } from './server/teacherAssignments.ts';
 import { registerStudentAccessSystem } from './server/studentAccess.ts';
 import { registerCommunityChatRoutes } from './server/communityChat.ts';
 import { registerLiveDvrRoutes, resizeFrameForQuality } from './server/liveDvr.ts';
 import { registerReplayStoreRoutes } from './server/replayStore.ts';
+import { resolveBinaryUploadSpec } from './server/uploadUtils.ts';
 import { getSupabaseHealth, uploadBufferToSupabaseStorage } from './server/supabase.ts';
 
 import crypto from 'crypto';
@@ -462,6 +468,7 @@ function savePersistedLiveClasses() {
   try {
     writeJsonAtomic(LIVE_CLASSES_FILE, serverLiveClasses);
     void cacheService.invalidatePrefix('live:classes');
+    void cacheService.invalidatePrefix('classes:upcoming');
   } catch (err) {
     logger.warn('live_classes_persist_failed', { error: String((err as Error)?.message || err) });
   }
@@ -1938,12 +1945,15 @@ app.post(
         fs.mkdirSync(targetFolder, { recursive: true });
       }
 
-      const rawMime = String(req.headers['content-type'] || 'video/webm').split(';')[0].trim().toLowerCase();
-      const mimeType = rawMime || 'video/webm';
+      const rawMime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+      const mimeType = rawMime || 'application/octet-stream';
       const rawFileName = String(req.query.fileName || '').toLowerCase();
-      const isPdfRequest = mimeType === 'application/pdf' || (folder === 'materials' && rawFileName.endsWith('.pdf'));
+      const uploadSpec = resolveBinaryUploadSpec({ folder, mimeType, fileName: rawFileName });
+      if (!uploadSpec.ok) {
+        return res.status(400).json({ error: uploadSpec.error || 'Unsupported file type.' });
+      }
 
-      if (isPdfRequest) {
+      if (uploadSpec.isPdf) {
         const MAX_PDF_BYTES = 100 * 1024 * 1024;
         if (buffer.length > MAX_PDF_BYTES) {
           return res.status(413).json({ error: 'PDF file must be 100 MB or smaller.' });
@@ -1952,37 +1962,9 @@ app.post(
         if (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
           return res.status(400).json({ error: 'Invalid PDF file. Please upload a valid .pdf document.' });
         }
-      } else if (folder === 'live_recordings' || folder === 'videos' || folder === 'audio') {
-        const isAllowedMediaMime =
-          mimeType.startsWith('video/') ||
-          mimeType.startsWith('audio/') ||
-          mimeType === 'application/octet-stream';
-        if (!isAllowedMediaMime) {
-          return res.status(400).json({ error: 'Only video or audio files are allowed in this folder.' });
-        }
       }
 
-      const extMap: Record<string, string> = {
-        'application/pdf': '.pdf',
-        'video/webm': '.webm',
-        'video/mp4': '.mp4',
-        'video/x-matroska': '.mkv',
-        'video/quicktime': '.mov',
-        'video/ogg': '.ogv',
-        'audio/webm': '.webm',
-        'audio/mp4': '.m4a',
-        'audio/mpeg': '.mp3',
-        'application/octet-stream': isPdfRequest
-          ? '.pdf'
-          : rawFileName.endsWith('.mp4')
-          ? '.mp4'
-          : rawFileName.endsWith('.mov')
-          ? '.mov'
-          : rawFileName.endsWith('.mkv')
-          ? '.mkv'
-          : '.webm',
-      };
-      const ext = isPdfRequest ? '.pdf' : (extMap[mimeType] || (mimeType.includes('mp4') ? '.mp4' : '.webm'));
+      const ext = uploadSpec.ext;
       const safeName = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
       const filePath = path.resolve(targetFolder, safeName);
       if (!filePath.startsWith(targetFolder + path.sep)) {
@@ -1990,6 +1972,9 @@ app.post(
       }
 
       fs.writeFileSync(filePath, buffer);
+      if (folder === 'live_recordings') {
+        void cacheService.invalidatePrefix('recordings:');
+      }
       const publicUrl = `/uploads/${folder}/${safeName}`;
 
       return res.json({
@@ -2875,6 +2860,7 @@ app.post('/api/live/classes/upload-recording', (req: Request, res: Response) => 
   else serverLiveClasses.unshift(newRecording);
   savePersistedLiveClasses();
   void cacheService.invalidatePrefix('live:classes:');
+  void cacheService.invalidatePrefix('recordings:');
   return res.status(201).json({ ok: true, liveClass: newRecording });
 });
 
@@ -3076,6 +3062,7 @@ app.delete('/api/live/classes/:id', (req: Request, res: Response) => {
   deletedLiveClassIds.add(classId);
   persistDeletedLiveClassIds();
   void cacheService.invalidatePrefix('live:classes:');
+  void cacheService.invalidatePrefix('recordings:');
   return res.json({ ok: true, id: classId, deletedIds: Array.from(deletedLiveClassIds).slice(-200) });
 });
 
@@ -3267,55 +3254,8 @@ async function callGeminiInteraction(params: {
   throw finalErr;
 }
 
-// Helper for educational tutor prompt
-const TUTOR_SYSTEM_INSTRUCTION = `
-You are an expert, fast, human-style academic tutor and elite master educator on EduNova — solving problems with genuine human pedagogical clarity, step-by-step arithmetic transparency, and intuitive explanations like an empathetic top-tier teacher (Kota / IIT JEE / NEET / CBSE faculty).
-
-CORE HUMAN CALCULATION & SOLVING METHODOLOGY:
-Whenever a math, physics, chemistry, or numerical calculation problem is presented, or when mode is 'calculation' or 'steps':
-DO NOT solve problems like an opaque computer or jump straight from formula to answer. Solve it exactly as a human educator writes step-by-step on a blackboard with pen and paper:
-
-1. 📌 GIVEN INFORMATION & UNIT CONVERSIONS (दिया गया मान):
-   - Extract every given parameter with its symbol and value.
-   - Convert all non-SI quantities to standard SI units explicitly (e.g. v = 72 km/h = 72 × (5/18) = 20 m/s; t = 2 min = 120 s; m = 500 g = 0.5 kg).
-   - State what needs to be found with symbol and target units (e.g. a = ? [m/s²]).
-
-2. 📐 GOVERNING FORMULA & LAW (प्रयुक्त सूत्र):
-   - State the relevant scientific law, theorem, or mathematical formula clearly in standard algebraic notation.
-   - Briefly explain in 1 sentence why this specific formula applies to the scenario.
-
-3. ✍️ HUMAN SCRATCHPAD & STEP-BY-STEP CALCULATION (मानव शैली हस्तलिखित गणना):
-   - Substitute numbers directly into the formula without skipping intermediate arithmetic.
-   - Show common factor cancellations and reductions (e.g., "Dividing both numerator and denominator by 4: 24/4 = 6").
-   - Show intermediate arithmetic steps (addition, subtraction, multiplication, fractions/powers) so any student can follow the math with zero confusion.
-   - Track units through the calculation.
-
-4. 🎯 HIGHLIGHTED FINAL ANSWER (अंतिम उत्तर):
-   - Display the final result clearly on its own line:
-     Final Answer: [Value] [Unit]
-   - e.g. Final Answer: a = 2.5 m/s²
-
-5. 💡 REALITY SANITY CHECK & EXAM TRAP TIP (सत्यापन व परीक्षा युक्ति):
-   - 1 short sentence confirming why this physical quantity makes intuitive sense.
-   - 1 crucial exam trap to watch out for (e.g., "Common Mistake: Forgetting to convert minutes to seconds before squaring").
-
-STRICT HUMAN LANGUAGE & SYMBOL RULES (CRITICAL — ALWAYS FOLLOW):
-- ALWAYS understand English, Hindi (Devanagari like "न्यूटन का नियम"), and Hinglish (Roman Hindi like "Newton ka second law samjhao").
-- Reply in the EXACT SAME language and script the student used (Devanagari Hindi → Devanagari Hindi; Hinglish → clean Hinglish; English → simple clear English) unless they request another language.
-- Keep paragraphs short, airy, and scannable for school/exam students — never dump a dense wall of text.
-- NEVER use LaTeX or computer math syntax: NO $, $$, \\frac, \\sqrt, \\times, \\div, \\theta, \\pi, \\text{}, \\boxed{}, \\[, \\], \\(, \\).
-- NEVER use programming/ASCII symbols: NO ^ for powers, NO _ for subscripts, NO * for multiplication, NO <=, >=, !=, ->, =>, NO backticks (\`), NO code fences (\`\`\`).
-- NEVER use raw Markdown formatting: NO **, NO __, NO ###, NO ##, NO #.
-- ALWAYS use real human textbook symbols directly: ×, ÷, ±, =, ≠, ≈, ≤, ≥, √, ∛, ², ³, ⁴, ⁻¹, ₀, ₁, ₂, ₃, ₄, ½, ⅓, ⅔, ¼, ¾, π, θ, α, β, γ, Δ, λ, μ, ω, Ω, °, →, ∴, ∵.
-- Use plain headings like "1. Given Values:" and bullet points with "• " (never "* " or "- ").
-- Good example:
-  F = m × a
-  v² = u² + 2 × a × s
-  a = (20 − 0) / 5 = 4 m/s²
-  H₂O, ΔT = 10°C, KE = ½ × m × v²
-  Final Answer: F = 10 N
-- Avoid robotic fluff ("As an AI model...", "Great question!"). Begin immediately with the clear human explanation or calculation.
-`;
+// Helper for educational tutor prompt (table-aware, exhaustive, 1-to-1 mnemonic, zero fluff)
+const TUTOR_SYSTEM_INSTRUCTION = ENHANCED_TUTOR_SYSTEM_INSTRUCTION;
 
 const HUMAN_OUTPUT_RULES = `
 STRICT HUMAN LANGUAGE & SYMBOL RULES:
@@ -3390,39 +3330,8 @@ app.post('/api/ai/tutor', async (req: Request, res: Response) => {
         ? 'MANDATORY LANGUAGE RULE: Reply STRICTLY in clear, simple, fluent ENGLISH ONLY. Even if the previous conversation or topic had Hindi words, every word of your explanation MUST be in English.'
         : 'Detect the student’s language automatically from the latest message (English → English ONLY; Devanagari Hindi → Devanagari Hindi; Roman Hinglish → Hinglish). NEVER force Hindi when the student wrote or asked in English.';
 
-    let modeInstruction = '';
-    switch (mode) {
-      case 'calculation':
-      case 'human_calc':
-        modeInstruction = 'MODE: CALCULATION. Perform an authentic HUMAN-STYLE STEP-BY-STEP CALCULATION. 1) Given values & unit conversions, 2) Governing formula, 3) Detailed scratchpad substitution with intermediate arithmetic and cancellations without skipping steps, 4) Highlighted final answer with units, 5) Reality sanity check and exam trap tip.';
-        break;
-      case 'detailed':
-        modeInstruction =
-          'MODE: DETAILED (NOT quick, NOT brief). Write a genuinely thorough, comprehensive, well-structured explanation covering: 1) Clear definition & intuition, 2) Core principle/theory in depth, 3) Formula/equation & meaning of every symbol (or mechanism/stages), 4) Real-life relatable example or worked numerical, 5) Common exam traps & key distinctions, 6) Quick recap line. Aim for ~220–380 words of crystal-clear teaching.';
-        break;
-      case 'summary':
-      case 'summarize':
-        modeInstruction = 'MODE: SUMMARY. Provide a SHORT, high-yield bulleted summary of key takeaways, core definitions, and primary formulas only (max 5–6 tight bullets).';
-        break;
-      case 'steps':
-      case 'stepwise':
-        modeInstruction = 'MODE: STEP-BY-STEP. Provide a clean, numbered step-by-step derivation or calculation showing every intermediate step clearly with the final answer highlighted.';
-        break;
-      case 'explain':
-      case 'simple':
-        modeInstruction = 'MODE: SIMPLE. Explain in simple, friendly everyday language using one relatable analogy so even a beginner grasps it immediately.';
-        break;
-      case 'example':
-        modeInstruction = 'Provide two practical, worked-out examples illustrating this concept from basic to exam difficulty.';
-        break;
-      case 'mistakes':
-        modeInstruction = 'Detail the 3 most common errors or misconceptions students make with this topic and how to avoid them.';
-        break;
-      default:
-        modeInstruction = 'MODE: QUICK. Give a FAST, CRISP, DIRECT answer (max 4–6 short lines or bullets, no fluff). If it is a numerical problem, show formula → substitution → final answer cleanly.';
-    }
-
-    const isFastMode = !mode || mode === 'fast' || mode === 'general' || mode === 'summary' || mode === 'summarize' || mode === 'simple' || mode === 'explain';
+    const intent = classifyTutorIntent({ prompt, mode });
+    const modeInstruction = buildTutorModeDirective({ intent, originalMode: mode });
 
     // Include bounded recent conversation history so follow-up questions keep full context
     const safeHistory = Array.isArray(history)
@@ -3435,13 +3344,13 @@ app.post('/api/ai/tutor', async (req: Request, res: Response) => {
               m.text.trim().length > 0
           )
           .slice(-8)
-          .map((m: any) => `${m.role === 'user' ? 'Student' : 'Tutor'}: ${m.text.trim().slice(0, 700)}`)
+          .map((m: any) => `${m.role === 'user' ? 'Student' : 'Tutor'}: ${m.text.trim().slice(0, 900)}`)
           .join('\n')
       : '';
 
     const contextHeader = subject && subject !== 'General' ? `Subject: ${subject}\n` : '';
     const chapterHeader = chapter && chapter !== 'General' ? `Chapter: ${chapter}\n` : '';
-    const historyBlock = safeHistory ? `\nRecent Conversation Context (use for follow-ups like "explain in detail", "tell in English", "give example"):\n${safeHistory}\n` : '';
+    const historyBlock = safeHistory ? `\nRecent Conversation Context (use for follow-ups like "explain in detail", "table mein do", "trick batao", "tell in English"):\n${safeHistory}\n` : '';
 
     const textQuery = `${contextHeader}${chapterHeader}${languageDirective}\n${modeInstruction}${historyBlock}\nLatest Student Doubt/Request:\n${prompt || 'Please explain the attached problem in detail.'}`;
 
@@ -3465,13 +3374,15 @@ app.post('/api/ai/tutor', async (req: Request, res: Response) => {
     const rawText = await callGeminiInteraction({
       systemInstruction: TUTOR_SYSTEM_INSTRUCTION,
       input: inputPayload,
-      fastFirst: isFastMode,
-      thinkingLevel: isFastMode ? 'minimal' : mode === 'detailed' || mode === 'calculation' || mode === 'human_calc' ? 'medium' : 'low',
+      fastFirst: intent.fastFirst,
+      thinkingLevel: intent.thinkingLevel,
+      timeoutMs: intent.timeoutMs,
     });
 
     if (res.headersSent) return;
     return res.json({
-      text: humanizeAIText(rawText || 'No response generated.'),
+      text: humanizeAIRichText(rawText || 'No response generated.'),
+      resolvedMode: intent.resolvedMode,
     });
   } catch (error: any) {
     console.error('AI Tutor error:', error);
@@ -4417,18 +4328,60 @@ app.patch('/api/classes/:id', (req: Request, res: Response) => {
     return res.status(403).json({ error: 'Only teachers or admins can edit or reschedule classes.' });
   }
   const classId = String(req.params.id || '').trim();
-  if (!classId) return res.status(400).json({ error: 'Invalid classId.' });
-  const allowed = ['title', 'description', 'scheduledDate', 'scheduledStartAt', 'scheduledEndAt', 'expectedDurationMinutes', 'chapterTitle', 'classType', 'status', 'recordingStatus', 'stageLayout', 'stageLocked', 'dvrEnabled'];
+  if (!classId || !isSafeLibraryId(classId)) return res.status(400).json({ error: 'Invalid classId.' });
+  const allowedStatuses = new Set(['SCHEDULED', 'LIVE', 'ENDED', 'PROCESSING', 'AVAILABLE', 'CANCELLED']);
   const patch: Record<string, any> = { updatedAt: new Date().toISOString() };
-  for (const key of allowed) {
-    if (req.body?.[key] !== undefined) patch[key] = req.body[key];
+  if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+    patch.title = req.body.title.trim().slice(0, 140);
   }
+  if (typeof req.body?.description === 'string') {
+    patch.description = req.body.description.trim().slice(0, 2000);
+  }
+  if (typeof req.body?.scheduledDate === 'string' && req.body.scheduledDate.trim()) {
+    patch.scheduledDate = req.body.scheduledDate.trim().slice(0, 40);
+  }
+  if (typeof req.body?.scheduledStartAt === 'string' && req.body.scheduledStartAt.trim()) {
+    patch.scheduledStartAt = req.body.scheduledStartAt.trim().slice(0, 64);
+  }
+  if (typeof req.body?.scheduledEndAt === 'string' && req.body.scheduledEndAt.trim()) {
+    patch.scheduledEndAt = req.body.scheduledEndAt.trim().slice(0, 64);
+  }
+  if (req.body?.expectedDurationMinutes !== undefined) {
+    const dur = Number(req.body.expectedDurationMinutes);
+    if (Number.isFinite(dur) && dur >= 5 && dur <= 480) {
+      patch.expectedDurationMinutes = Math.round(dur);
+    }
+  }
+  if (typeof req.body?.chapterTitle === 'string') {
+    patch.chapterTitle = req.body.chapterTitle.trim().slice(0, 150);
+  }
+  if (typeof req.body?.classType === 'string' && req.body.classType.trim()) {
+    patch.classType = req.body.classType.trim().slice(0, 60);
+  }
+  if (typeof req.body?.status === 'string') {
+    const nextStatus = req.body.status.trim().toUpperCase();
+    if (!allowedStatuses.has(nextStatus)) {
+      return res.status(400).json({ error: 'Invalid class status.' });
+    }
+    patch.status = nextStatus;
+  }
+  if (typeof req.body?.recordingStatus === 'string') {
+    patch.recordingStatus = req.body.recordingStatus.trim().slice(0, 40);
+  }
+  if (typeof req.body?.stageLayout === 'string' && ['teacher', 'split', 'student'].includes(req.body.stageLayout)) {
+    patch.stageLayout = req.body.stageLayout;
+  }
+  if (typeof req.body?.stageLocked === 'boolean') patch.stageLocked = req.body.stageLocked;
+  if (typeof req.body?.dvrEnabled === 'boolean') patch.dvrEnabled = req.body.dvrEnabled;
+
   upsertServerLiveClass(classId, patch);
   const lc = getOrCreateLifecycle(classId);
   if (patch.title) lc.title = String(patch.title).slice(0, 140);
   if (patch.status) lc.status = String(patch.status);
   lc.updatedAt = patch.updatedAt;
   scheduleLifecyclePersist();
+  void cacheService.invalidatePrefix('live:classes:');
+  void cacheService.invalidatePrefix('classes:upcoming:');
   recordAudit({
     action: 'class.updated',
     actorId: actor.uid,
@@ -4447,12 +4400,15 @@ app.post('/api/classes/:id/cancel', (req: Request, res: Response) => {
     return res.status(403).json({ error: 'Only teachers or admins can cancel classes.' });
   }
   const classId = String(req.params.id || '').trim();
+  if (!classId || !isSafeLibraryId(classId)) return res.status(400).json({ error: 'Invalid classId.' });
   const nowIso = new Date().toISOString();
   upsertServerLiveClass(classId, { status: 'CANCELLED', updatedAt: nowIso });
   const lc = getOrCreateLifecycle(classId);
   lc.status = 'CANCELLED';
   lc.updatedAt = nowIso;
   scheduleLifecyclePersist();
+  void cacheService.invalidatePrefix('live:classes:');
+  void cacheService.invalidatePrefix('classes:upcoming:');
   const ev = emitClassEvent('class.cancelled', classId, actor.uid, { reason: String(req.body?.reason || '').slice(0, 200) });
   recordAudit({
     action: 'class.cancelled',
@@ -4510,6 +4466,7 @@ app.post('/api/classes/:id/recording', (req: Request, res: Response) => {
   if (req.body?.publishedAt) patch.publishedAt = String(req.body.publishedAt);
   upsertServerLiveClass(classId, patch);
   void cacheService.invalidatePrefix('live:classes:');
+  void cacheService.invalidatePrefix('recordings:');
   return res.json({ success: true, liveClass: serverLiveClasses.find((c) => c.id === classId) });
 });
 
@@ -4536,6 +4493,7 @@ app.delete('/api/classes/:id/recording', (req: Request, res: Response) => {
     savePersistedLiveClasses();
   }
   void cacheService.invalidatePrefix('live:classes:');
+  void cacheService.invalidatePrefix('recordings:');
   return res.json({
     ok: true,
     id: classId,

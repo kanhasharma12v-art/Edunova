@@ -1193,14 +1193,14 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
                       >
                         <div className="space-y-3">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-bold text-blue-600 dark:text-sky-400 uppercase tracking-wider truncate">
+                            <span className="text-xs font-extrabold text-[#5b18e8] dark:text-violet-300 uppercase tracking-wider truncate">
                               {cls.subjectName}
                             </span>
                             <span
                               className={`text-xs font-bold px-2.5 py-0.5 rounded-full uppercase shrink-0 ${
                                 isLive
                                   ? 'bg-rose-500 text-white'
-                                  : 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-sky-300 border border-blue-200/80 dark:border-blue-800'
+                                  : 'bg-[#efeaff] dark:bg-violet-950/70 text-[#5b18e8] dark:text-violet-200 border border-violet-200/80 dark:border-violet-700/60'
                               }`}
                             >
                               {isLive ? 'LIVE' : cls.status}

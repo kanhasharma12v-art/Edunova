@@ -20,6 +20,7 @@ import {
 import confetti from 'canvas-confetti';
 import { Quiz, QuizQuestion } from '../types';
 import { humanizeAIText } from '../lib/humanizeText';
+import { RichStudyRenderer } from './RichStudyRenderer';
 import { PdfViewerPage } from './PdfViewerPage';
 
 export interface TestMistakePayload {
@@ -448,20 +449,20 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
                     </div>
 
                     {q.explanation && (
-                      <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 text-xs text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-wrap">
-                        <strong className="text-indigo-600 dark:text-indigo-400">Explanation: </strong>
-                        {humanizeAIText(q.explanation)}
+                      <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                        <strong className="text-indigo-600 dark:text-indigo-400 block mb-1">Explanation:</strong>
+                        <RichStudyRenderer text={q.explanation} className="text-xs" />
                       </div>
                     )}
 
                     {!isCorrect && (onDiagnoseMistake || onConvertToFlashcard) && (
                       <div className="space-y-2 pt-1">
                         {diagnoses[idx] && (
-                          <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 whitespace-pre-wrap">
+                          <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
                             <strong className="inline-flex items-center gap-1 mb-1">
                               <Lightbulb className="w-3.5 h-3.5" /> Concept Diagnosis:
                             </strong>
-                            <div>{humanizeAIText(diagnoses[idx])}</div>
+                            <RichStudyRenderer text={diagnoses[idx]} className="text-xs" />
                           </div>
                         )}
                         <div className="flex flex-wrap gap-2">

@@ -41,6 +41,8 @@ import {
   Globe,
   Clock,
   Upload,
+  Table2,
+  Wand2,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { askAITutor, speakText, stopSpeaking, generateAIFlashcards, generateAIQuiz } from '../lib/ai';
@@ -50,6 +52,14 @@ import {
   type SpeechLocale,
 } from '../lib/speechToText';
 import { humanizeAIText } from '../lib/humanizeText';
+import { RichStudyRenderer } from './RichStudyRenderer';
+import {
+  deleteRevisionSheet,
+  getRevisionSheets,
+  saveRevisionSheet,
+  STUDY_STORAGE_UPDATED_EVENT,
+  type RevisionSheet,
+} from '../lib/studentStudyStore';
 import { SUBJECTS } from '../lib/constants';
 import { Flashcard, Quiz, QuizAttempt, QuizQuestion, MistakeItem } from '../types';
 import { useAuth } from '../context/AuthContext';
@@ -82,6 +92,10 @@ const MODE_LABELS: Record<string, string> = {
   human_calc: 'Calculation',
   explain: 'Simple',
   simple: 'Simple',
+  table: 'Table',
+  compare: 'Table',
+  trick: 'Memory Trick',
+  mnemonic: 'Memory Trick',
 };
 
 function detectClientLangOverride(text: string): 'auto' | 'en' | 'hi' | 'hinglish' {
@@ -243,9 +257,16 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lastFailedRequest, setLastFailedRequest] = useState<{ mode: any; prompt: string; language?: 'auto' | 'hinglish' | 'hi' | 'en' } | null>(null);
   const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
-  const [answerMode, setAnswerMode] = useState<'fast' | 'detailed' | 'steps' | 'summary' | 'calculation'>('fast');
+  const [answerMode, setAnswerMode] = useState<
+    'fast' | 'table' | 'trick' | 'detailed' | 'steps' | 'summary' | 'calculation'
+  >('fast');
   const [thinkingStage, setThinkingStage] = useState<number>(0);
   const [activeRequestMode, setActiveRequestMode] = useState<string>('fast');
+  const [revisionSheets, setRevisionSheets] = useState<RevisionSheet[]>(() =>
+    getRevisionSheets(currentUserId || 'student-user')
+  );
+  const [showSavedSheets, setShowSavedSheets] = useState<boolean>(false);
+  const [savedSheetMsgIds, setSavedSheetMsgIds] = useState<Record<string, boolean>>({});
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const voiceControllerRef = useRef<VoiceSessionController | null>(null);
@@ -265,6 +286,15 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
       persistMessages(chatStorageKey, messages);
     }
   }, [messages, chatStorageKey]);
+
+  useEffect(() => {
+    const syncSheets = () => {
+      setRevisionSheets(getRevisionSheets(currentUserId || 'student-user'));
+    };
+    syncSheets();
+    window.addEventListener(STUDY_STORAGE_UPDATED_EVENT, syncSheets);
+    return () => window.removeEventListener(STUDY_STORAGE_UPDATED_EVENT, syncSheets);
+  }, [currentUserId]);
 
   useEffect(() => {
     try {
@@ -323,6 +353,11 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   useEffect(() => {
     if (initialQuery) {
       setInputPrompt(initialQuery);
+      if (/\b(table|tabular|comparison\s+table|compare)\b/i.test(initialQuery)) {
+        setAnswerMode('table');
+      } else if (/\b(trick|mnemonic|yaad)\b/i.test(initialQuery)) {
+        setAnswerMode('trick');
+      }
     }
   }, [initialQuery]);
 
@@ -424,7 +459,24 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
 
   // Submit Doubt Prompt (preserves conversation history & honors explicit language requests)
   const handleSendPrompt = async (
-    mode: 'general' | 'fast' | 'detailed' | 'summary' | 'summarize' | 'steps' | 'stepwise' | 'calculation' | 'human_calc' | 'explain' | 'simple' | 'example' | 'mistakes' = 'fast',
+    mode:
+      | 'general'
+      | 'fast'
+      | 'table'
+      | 'compare'
+      | 'trick'
+      | 'mnemonic'
+      | 'detailed'
+      | 'summary'
+      | 'summarize'
+      | 'steps'
+      | 'stepwise'
+      | 'calculation'
+      | 'human_calc'
+      | 'explain'
+      | 'simple'
+      | 'example'
+      | 'mistakes' = 'fast',
     overridePrompt?: string,
     languageOverride: 'auto' | 'hinglish' | 'hi' | 'en' = 'auto',
     options?: { displayText?: string; isTransform?: boolean }
@@ -554,14 +606,20 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     return messages[msgIdx - 1]?.text || targetAiMsg.text.slice(0, 180);
   };
 
-  // On-demand transformations: detailed, summary, step-wise, explain, calculation (syncs mode pill too!)
+  // On-demand transformations: table, trick, detailed, summary, step-wise, explain, calculation
   const handleTransformDoubt = (
-    mode: 'detailed' | 'summary' | 'steps' | 'explain' | 'calculation',
+    mode: 'table' | 'trick' | 'detailed' | 'summary' | 'steps' | 'explain' | 'calculation',
     targetAiMsg: Message
   ) => {
     const baseTopic = findSourceUserQuestion(targetAiMsg);
-    // Sync the mode selector pill above the input so it matches what the user just clicked
-    if (mode === 'detailed' || mode === 'summary' || mode === 'steps' || mode === 'calculation') {
+    if (
+      mode === 'table' ||
+      mode === 'trick' ||
+      mode === 'detailed' ||
+      mode === 'summary' ||
+      mode === 'steps' ||
+      mode === 'calculation'
+    ) {
       setAnswerMode(mode);
     }
 
@@ -571,12 +629,20 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     let promptQuery = '';
     let displayLabel = '';
     switch (mode) {
+      case 'table':
+        promptQuery = `Organize ALL key items, differences, formulas, and examples into a complete, non-congested, verified Markdown Comparison/Revision Table (zero omitted items, 1 item per row, zero filler) for: "${baseTopic}"`;
+        displayLabel = `Comparison Table: ${deriveShortTopic(baseTopic)}`;
+        break;
+      case 'trick':
+        promptQuery = `Create a genuinely catchy, rhythmic, 1-to-1 mapped Memory Trick (Mnemonic) with a complete item-by-item Decoder Table covering EVERY single item without skipping any, plus a 10-second recall check for: "${baseTopic}"`;
+        displayLabel = `Memory Trick: ${deriveShortTopic(baseTopic)}`;
+        break;
       case 'calculation':
         promptQuery = `Perform an authentic HUMAN-STYLE STEP-BY-STEP CALCULATION. 1) Given values & SI unit conversions, 2) Governing formula, 3) Detailed substitution with intermediate arithmetic and cancellations without skipping steps, 4) Highlighted final answer with units, 5) Quick sanity check & exam trap tip for: "${baseTopic}"`;
         displayLabel = `Step-by-step calculation: ${deriveShortTopic(baseTopic)}`;
         break;
       case 'detailed':
-        promptQuery = `Give a genuinely DETAILED, comprehensive, in-depth explanation (NOT a quick summary!) covering definition, full theory, formula/mechanism, real-life example, exam traps, and key recap for: "${baseTopic}"`;
+        promptQuery = `Give a genuinely DETAILED, comprehensive, complete explanation covering ALL items/cases with structured tables/headings, worked examples, and exam traps (zero omitted items, zero filler) for: "${baseTopic}"`;
         displayLabel = `Detailed explanation: ${deriveShortTopic(baseTopic)}`;
         break;
       case 'summary':
@@ -596,22 +662,63 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     handleSendPrompt(mode, promptQuery, targetLang, { displayText: displayLabel, isTransform: true });
   };
 
+  const handleSaveMessageToSheet = (msg: Message) => {
+    const sourceQ = findSourceUserQuestion(msg);
+    const title = deriveShortTopic(sourceQ, msg.subject || selectedSubject);
+    const updated = saveRevisionSheet(currentUserId || 'student-user', {
+      title,
+      subject: msg.subject || selectedSubject,
+      mode: msg.mode || 'table',
+      content: msg.text,
+    });
+    setRevisionSheets(updated);
+    setSavedSheetMsgIds((prev) => ({ ...prev, [msg.id]: true }));
+    setTimeout(() => {
+      setSavedSheetMsgIds((prev) => {
+        const next = { ...prev };
+        delete next[msg.id];
+        return next;
+      });
+    }, 2200);
+  };
+
+  const handleDeleteSheet = (sheetId: string) => {
+    setRevisionSheets(deleteRevisionSheet(currentUserId || 'student-user', sheetId));
+  };
+
+  const handleOpenSavedSheet = (sheet: RevisionSheet) => {
+    setShowSavedSheets(false);
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `saved-${sheet.id}-${Date.now()}`,
+        sender: 'ai',
+        text: `### ${sheet.title}\n\n${sheet.content}`,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        subject: sheet.subject,
+        mode: sheet.mode,
+      },
+    ]);
+  };
+
   const handleRewriteInLanguage = (targetAiMsg: Message, lang: 'hi' | 'hinglish' | 'en') => {
     const label =
       lang === 'hi' ? 'सरल हिंदी (देवनागरी)' : lang === 'hinglish' ? 'simple Hinglish (Roman Hindi)' : 'clear, fluent English ONLY';
     const shortDisplay =
       lang === 'hi' ? 'हिंदी में दोबारा लिखो' : lang === 'hinglish' ? 'Hinglish mein likho' : 'Rewrite in English';
     const targetMode = (
+      targetAiMsg.mode === 'table' ||
+      targetAiMsg.mode === 'trick' ||
       targetAiMsg.mode === 'detailed' ||
       targetAiMsg.mode === 'steps' ||
       targetAiMsg.mode === 'calculation' ||
       targetAiMsg.mode === 'summary'
         ? targetAiMsg.mode
         : answerMode
-    ) as 'fast' | 'detailed' | 'steps' | 'calculation' | 'summary';
+    ) as 'fast' | 'table' | 'trick' | 'detailed' | 'steps' | 'calculation' | 'summary';
     handleSendPrompt(
       targetMode,
-      `Rewrite this answer clearly in ${label} while keeping the exact same depth, all formulas, and full accuracy:\n\n${targetAiMsg.text.slice(0, 1600)}`,
+      `Rewrite this answer clearly in ${label} while keeping the exact same tables, depth, all items, formulas, and full accuracy:\n\n${targetAiMsg.text.slice(0, 2000)}`,
       lang,
       { displayText: shortDisplay, isTransform: true }
     );
@@ -1124,26 +1231,82 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                 Type a doubt, speak using the mic, or attach a question photo. Your conversation stays saved until you clear it.
               </p>
 
-              {/* 3 clean starter prompts */}
-              <div className="mt-6 grid sm:grid-cols-3 gap-2.5 w-full max-w-2xl">
+              {/* Saved Revision Sheets Drawer Trigger */}
+              {revisionSheets.length > 0 && (
+                <div className="w-full max-w-2xl mb-4 text-left">
+                  <button
+                    type="button"
+                    onClick={() => setShowSavedSheets((v) => !v)}
+                    className="w-full glass-panel rounded-2xl px-4 py-3 flex items-center justify-between gap-2 text-xs font-bold text-slate-800 dark:text-slate-100 hover:border-blue-300 dark:hover:border-sky-500/40 transition cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <BookmarkCheck className="w-4 h-4 text-blue-600 dark:text-sky-400" />
+                      <span>Saved Revision Tables &amp; Tricks ({revisionSheets.length})</span>
+                    </span>
+                    <span className="text-blue-600 dark:text-sky-400">
+                      {showSavedSheets ? 'Hide' : 'Open'}
+                    </span>
+                  </button>
+                  {showSavedSheets && (
+                    <div className="mt-2 glass-panel rounded-2xl divide-y divide-slate-200/70 dark:divide-slate-800/80 overflow-hidden">
+                      {revisionSheets.slice(0, 8).map((sheet) => (
+                        <div
+                          key={sheet.id}
+                          className="px-4 py-2.5 flex items-center justify-between gap-2 text-xs hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleOpenSavedSheet(sheet)}
+                            className="flex-1 text-left min-w-0 cursor-pointer"
+                          >
+                            <p className="font-bold text-slate-900 dark:text-white truncate">{sheet.title}</p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              {sheet.subject} · {MODE_LABELS[sheet.mode] || 'Revision'}
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSheet(sheet.id)}
+                            className="p-1.5 text-slate-400 hover:text-rose-500 cursor-pointer shrink-0"
+                            title="Delete saved sheet"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 3 clean starter prompts showcasing Table, Memory Trick & Step-by-Step */}
+              <div className="mt-4 grid sm:grid-cols-3 gap-2.5 w-full max-w-2xl">
                 {[
                   {
-                    title: 'Newton का 2nd Law',
-                    prompt: 'Newton ka second law simple Hinglish me example ke sath samjhao',
+                    title: 'IUPAC Special Suffixes (Table)',
+                    mode: 'table' as const,
+                    prompt:
+                      'Give ALL IUPAC special suffixes (complete NCERT + IUPAC list) in a clean comparison table with group formula, normal suffix, special suffix, condition, and example.',
+                  },
+                  {
+                    title: '1-to-1 Memory Trick',
+                    mode: 'trick' as const,
+                    prompt:
+                      'Give a catchy Hinglish memory trick with a 1-to-1 decoder table to remember all IUPAC functional group priority order & special suffixes.',
                   },
                   {
                     title: 'Quadratic Formula Steps',
+                    mode: 'steps' as const,
                     prompt: 'Solve x² − 5x + 6 = 0 step by step like a teacher on blackboard',
-                  },
-                  {
-                    title: 'Photosynthesis Summary',
-                    prompt: 'Photosynthesis ka short revision summary aur chemical equation batao',
                   },
                 ].map((item) => (
                   <button
                     key={item.title}
                     type="button"
-                    onClick={() => handleSendPrompt(answerMode, item.prompt)}
+                    onClick={() => {
+                      setAnswerMode(item.mode);
+                      handleSendPrompt(item.mode, item.prompt);
+                    }}
                     className="glass-panel rounded-2xl p-3.5 text-left hover:border-blue-300 dark:hover:border-sky-500/40 transition cursor-pointer"
                   >
                     <p className="text-xs font-bold text-slate-900 dark:text-white">{item.title}</p>
@@ -1157,10 +1320,22 @@ Please diagnose the student misconception clearly. Explain why this is a common 
           ) : (
             /* Active Conversation Area */
             <div className="space-y-4 pt-2 pb-24">
-              <div className="flex items-center justify-between px-2 text-xs text-slate-500 dark:text-slate-400">
-                <div className="flex items-center gap-1.5 font-semibold">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                  <span>Saved Conversation ({messages.length})</span>
+              <div className="flex items-center justify-between gap-2 px-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
+                <div className="flex items-center gap-3">
+                  <span className="inline-flex items-center gap-1.5 font-semibold">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                    <span>Saved Conversation ({messages.length})</span>
+                  </span>
+                  {revisionSheets.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowSavedSheets((v) => !v)}
+                      className="inline-flex items-center gap-1 font-semibold text-blue-600 dark:text-sky-400 hover:underline cursor-pointer tabular-nums"
+                    >
+                      <BookmarkCheck className="w-3.5 h-3.5" />
+                      <span>Saved Sheets ({revisionSheets.length})</span>
+                    </button>
+                  )}
                 </div>
                 {confirmClearChat ? (
                   <div className="flex items-center gap-1.5">
@@ -1191,6 +1366,45 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                   </button>
                 )}
               </div>
+
+              {showSavedSheets && revisionSheets.length > 0 && (
+                <div className="glass-panel rounded-2xl p-3 space-y-2 border border-blue-200/70 dark:border-sky-800/60">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-900 dark:text-white px-1">
+                    <span>Saved Revision Tables &amp; Tricks</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowSavedSheets(false)}
+                      className="text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="divide-y divide-slate-200/60 dark:divide-slate-800/80 max-h-56 overflow-y-auto">
+                    {revisionSheets.map((sheet) => (
+                      <div key={sheet.id} className="py-2 px-1 flex items-center justify-between gap-2 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenSavedSheet(sheet)}
+                          className="flex-1 text-left min-w-0 cursor-pointer hover:text-blue-600 dark:hover:text-sky-400"
+                        >
+                          <p className="font-bold truncate">{sheet.title}</p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {sheet.subject} · {MODE_LABELS[sheet.mode] || 'Revision'}
+                          </p>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteSheet(sheet.id)}
+                          className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer shrink-0"
+                          title="Delete saved sheet"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {messages.map((msg) => {
                 const isAi = msg.sender === 'ai';
@@ -1227,12 +1441,34 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                           />
                         </div>
                       )}
-                      <div className="whitespace-pre-wrap font-sans">{isAi ? humanizeAIText(msg.text) : msg.text}</div>
+                      {isAi ? (
+                        <RichStudyRenderer text={msg.text} className="text-sm sm:text-[15px]" />
+                      ) : (
+                        <div className="whitespace-pre-wrap font-sans">{msg.text}</div>
+                      )}
 
                       {/* Clean Response Actions + Post-Answer Language Options */}
                       {isAi && (
                         <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
                           <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleTransformDoubt('table', msg)}
+                              disabled={isLoading}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-sky-50/90 dark:bg-sky-950/40 hover:bg-sky-100 dark:hover:bg-sky-900/50 text-sky-800 dark:text-sky-200 font-semibold text-xs inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                            >
+                              <Table2 className="w-3.5 h-3.5" />
+                              <span>Table</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleTransformDoubt('trick', msg)}
+                              disabled={isLoading}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-fuchsia-50/90 dark:bg-fuchsia-950/40 hover:bg-fuchsia-100 dark:hover:bg-fuchsia-900/50 text-fuchsia-800 dark:text-fuchsia-200 font-semibold text-xs inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                            >
+                              <Wand2 className="w-3.5 h-3.5" />
+                              <span>Trick</span>
+                            </button>
                             <button
                               type="button"
                               onClick={() => handleTransformDoubt('detailed', msg)}
@@ -1305,6 +1541,24 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                                 <>
                                   <Copy className="w-3.5 h-3.5" />
                                   <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSaveMessageToSheet(msg)}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-blue-50/80 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-950/70 text-blue-700 dark:text-sky-300 font-semibold text-xs inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                              title="Save to Revision Sheets"
+                            >
+                              {savedSheetMsgIds[msg.id] ? (
+                                <>
+                                  <BookmarkCheck className="w-3.5 h-3.5 text-emerald-600" />
+                                  <span className="text-emerald-600">Saved</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Bookmark className="w-3.5 h-3.5" />
+                                  <span>Save Sheet</span>
                                 </>
                               )}
                             </button>
@@ -1406,6 +1660,8 @@ Please diagnose the student misconception clearly. Explain why this is a common 
               {(
                 [
                   { id: 'fast', label: 'Quick' },
+                  { id: 'table', label: 'Table / Compare' },
+                  { id: 'trick', label: 'Memory Trick' },
                   { id: 'steps', label: 'Step-by-step' },
                   { id: 'calculation', label: 'Calculation' },
                   { id: 'detailed', label: 'Detailed' },
@@ -2129,9 +2385,9 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                       </div>
                     </div>
 
-                    <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl text-slate-600 dark:text-slate-300 text-xs leading-relaxed border border-slate-200/60 dark:border-slate-800 whitespace-pre-wrap">
-                      <strong className="text-indigo-600 dark:text-indigo-400">Principle: </strong>{' '}
-                      {humanizeAIText(m.explanation)}
+                    <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl text-slate-600 dark:text-slate-300 text-xs leading-relaxed border border-slate-200/60 dark:border-slate-800">
+                      <strong className="text-indigo-600 dark:text-indigo-400 block mb-1">Principle:</strong>
+                      <RichStudyRenderer text={m.explanation || ''} className="text-xs" />
                     </div>
 
                     {m.diagnosis && (
@@ -2140,9 +2396,7 @@ Please diagnose the student misconception clearly. Explain why this is a common 
                           <Lightbulb className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                           <span>AI Tutor Misconception Diagnosis:</span>
                         </div>
-                        <p className="leading-relaxed text-[11px] whitespace-pre-wrap">
-                          {humanizeAIText(m.diagnosis)}
-                        </p>
+                        <RichStudyRenderer text={m.diagnosis} className="text-[11px]" />
                       </div>
                     )}
 

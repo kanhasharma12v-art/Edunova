@@ -194,8 +194,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       <section className="glass-panel rounded-3xl overflow-hidden">
         <div className="p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1 min-w-0">
-            <p className="text-xs font-semibold text-blue-600 dark:text-sky-400">
-              {classLevel} · {stream} · {batchId}
+            <p className="text-xs font-bold text-[#5b18e8] dark:text-violet-300">
+              {classLevel} • {stream} • {batchId}
             </p>
             <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
               {subjectName} Workspace
@@ -220,7 +220,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigateTab('live')}
-                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-xl glass-subtle text-slate-700 dark:text-slate-200 hover:border-blue-300 dark:hover:border-sky-500/40 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap press-spring"
+                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-xl glass-subtle text-slate-700 dark:text-violet-100 hover:border-violet-400/70 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap press-spring"
               >
                 <Calendar className="w-3.5 h-3.5" />
                 <span>Schedule</span>
@@ -229,7 +229,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             <button
               type="button"
               onClick={() => (onOpenNotifications ? onOpenNotifications() : setSection('notifications'))}
-              className="relative w-9 h-9 flex items-center justify-center rounded-xl glass-subtle text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-sky-300 transition-colors cursor-pointer press-spring"
+              className="relative w-9 h-9 flex items-center justify-center rounded-xl glass-subtle text-slate-600 dark:text-violet-100 hover:text-[#5b18e8] dark:hover:text-violet-300 transition-colors cursor-pointer press-spring"
               title="Alerts"
               aria-label="Open faculty alerts"
             >

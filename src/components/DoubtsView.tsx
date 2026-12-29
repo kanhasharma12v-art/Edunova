@@ -37,7 +37,7 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
   onSolveDoubt,
   onDeleteDoubt,
 }) => {
-  const { role, userProfile, activeAssignment } = useAuth();
+  const { role, userProfile, currentUser, activeAssignment } = useAuth();
   const isTeacher = role === 'teacher' || role === 'admin';
   const lockedSubjectId = role === 'teacher' ? activeAssignment?.subjectId || null : null;
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'solving' | 'solved'>('all');
@@ -50,11 +50,14 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const effectiveSubjectFilter = lockedSubjectId || subjectFilter;
+  const activeStudentId = currentUser?.uid || userProfile?.id || '';
 
-  const isMyDoubt = (d: Doubt) =>
-    d.studentId === userProfile?.id ||
-    d.studentId === 'student-user' ||
-    d.studentId === 'student-demo-101';
+  const isMyDoubt = (d: Doubt) => {
+    if (!activeStudentId) {
+      return d.studentId === 'student-user' || d.studentId === 'student-demo-101';
+    }
+    return d.studentId === activeStudentId || (Boolean(userProfile?.id) && d.studentId === userProfile?.id);
+  };
 
   const relevantDoubts = doubts.filter((d) => {
     if (d.adminDeleted || d.fullyDeletedAt) return false;
@@ -117,7 +120,7 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
       <section className="glass-panel rounded-3xl p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <p className="text-xs font-bold uppercase tracking-widest text-blue-600 dark:text-sky-400 mb-1">
+            <p className="text-xs font-bold uppercase tracking-widest text-[#5b18e8] dark:text-violet-300 mb-1">
               {lockedSubjectId ? `${activeAssignment?.subjectName} · ${activeAssignment?.classLevel}` : 'Doubt Desk'}
             </p>
             <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight">
@@ -168,7 +171,7 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
             placeholder="Search doubts by question, chapter, or topic..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full h-11 bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl pl-10 pr-4 text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-400 transition"
+            className="w-full h-11 bg-white dark:bg-[#151133] border border-violet-200/80 dark:border-violet-700/50 rounded-2xl pl-10 pr-4 text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-violet-500/35 focus:border-[#6d1cf5] transition"
           />
         </div>
 
@@ -182,8 +185,8 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
                 onClick={() => setStatusFilter(status)}
                 className={`h-8 px-3 rounded-xl font-bold capitalize whitespace-nowrap transition cursor-pointer tabular-nums ${
                   statusFilter === status
-                    ? 'bg-gradient-to-r from-sky-500 via-blue-600 to-violet-600 text-white shadow-sm'
-                    : 'bg-white/80 dark:bg-slate-900/80 text-slate-600 dark:text-slate-400 border border-slate-200/70 dark:border-slate-800 hover:text-blue-600 dark:hover:text-sky-300'
+                    ? 'btn-edunova text-white shadow-sm'
+                    : 'bg-white/90 dark:bg-[#151133] text-slate-600 dark:text-slate-300 border border-violet-200/70 dark:border-violet-700/40 hover:text-[#5b18e8] dark:hover:text-violet-300'
                 }`}
               >
                 {status} (
@@ -211,8 +214,8 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
                   onClick={() => setSubjectFilter('all')}
                   className={`h-8 px-3 rounded-xl text-xs font-bold whitespace-nowrap transition cursor-pointer ${
                     subjectFilter === 'all'
-                      ? 'bg-gradient-to-r from-blue-600 to-violet-600 text-white shadow-sm'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border border-slate-200/80 dark:border-slate-800 hover:border-blue-300 dark:hover:border-sky-500/40'
+                      ? 'btn-edunova text-white shadow-sm'
+                      : 'bg-white dark:bg-[#151133] text-slate-600 dark:text-slate-300 border border-violet-200/70 dark:border-violet-700/40 hover:border-violet-400'
                   }`}
                 >
                   All Subjects
@@ -223,8 +226,8 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
                     onClick={() => setSubjectFilter(sub.id)}
                     className={`h-8 px-3 rounded-xl text-xs font-bold whitespace-nowrap transition cursor-pointer ${
                       subjectFilter === sub.id
-                        ? 'bg-gradient-to-r from-blue-600 to-violet-600 text-white shadow-sm'
-                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border border-slate-200/80 dark:border-slate-800 hover:border-blue-300 dark:hover:border-sky-500/40'
+                        ? 'btn-edunova text-white shadow-sm'
+                        : 'bg-white dark:bg-[#151133] text-slate-600 dark:text-slate-300 border border-violet-200/70 dark:border-violet-700/40 hover:border-violet-400'
                     }`}
                   >
                     {sub.name}

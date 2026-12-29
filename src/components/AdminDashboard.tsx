@@ -350,7 +350,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       <section className="glass-panel rounded-3xl overflow-hidden">
         <div className="p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1">
-            <p className="text-xs font-semibold text-blue-600 dark:text-sky-400">
+            <p className="text-xs font-bold text-[#5b18e8] dark:text-violet-300">
               Platform Administration
             </p>
             <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white">
@@ -493,16 +493,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </span>
                     </div>
 
-                    <div className="w-full bg-slate-200/80 dark:bg-slate-800 rounded-full h-1.5 mb-2 overflow-hidden">
+                    <div className="w-full bg-violet-100 dark:bg-violet-950 rounded-full h-1.5 mb-2 overflow-hidden">
                       <div
-                        className="bg-gradient-to-r from-sky-500 to-indigo-600 h-1.5 rounded-full transition-all duration-500"
+                        className="bg-gradient-to-r from-[#4b1fe0] to-[#8420ff] h-1.5 rounded-full transition-all duration-500"
                         style={{ width: `${pct}%` }}
                       />
                     </div>
 
                     <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                       <span>{subMaterials.length} materials published</span>
-                      <span className="font-semibold text-blue-600 dark:text-sky-400">{pct}% clearance</span>
+                      <span className="font-bold text-[#5b18e8] dark:text-violet-300">{pct}% clearance</span>
                     </div>
                   </div>
                 );

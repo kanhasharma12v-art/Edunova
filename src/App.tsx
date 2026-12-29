@@ -8,6 +8,7 @@ import {
   doc,
   getDocs,
   query,
+  where,
   limit,
 } from 'firebase/firestore';
 import { db } from './lib/firebase';
@@ -21,6 +22,8 @@ import { AuthEntryScreen } from './components/AuthEntryScreen';
 import { StudentOnboardingModal } from './components/StudentOnboardingModal';
 import { OfflineBanner } from './components/OfflineBanner';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { AnimatedSplashScreen } from './components/AnimatedSplashScreen';
+import { FloatingAITutorOrb } from './components/FloatingAITutorOrb';
 import { GraduationCap } from 'lucide-react';
 import {
   Doubt,
@@ -136,8 +139,23 @@ function MainApp() {
     selectAssignment,
   } = useAuth();
 
-  // Navigation
+  // Navigation & Cinematic Intro Splash (plays once per session)
   const [currentTab, setCurrentTab] = useState<TabType>('home');
+  const [showSplashIntro, setShowSplashIntro] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem('edunova_intro_seen_v3') !== '1';
+    } catch {
+      return true;
+    }
+  });
+  const handleSplashComplete = () => {
+    try {
+      sessionStorage.setItem('edunova_intro_seen_v3', '1');
+    } catch {
+      // ignore storage errors
+    }
+    setShowSplashIntro(false);
+  };
 
   // Persistent Collections (Clean initial state for new users, persisted in Firestore)
   const [doubts, setDoubts] = useState<Doubt[]>([]);
@@ -157,15 +175,7 @@ function MainApp() {
   });
   const [quizAttempts, setQuizAttempts] = useState<QuizAttempt[]>([]);
   const [quizDrafts, setQuizDrafts] = useState<Record<string, QuizDraftRecord>>({});
-  const [mistakes, setMistakes] = useState<MistakeItem[]>(() => {
-    try {
-      const raw = localStorage.getItem('edunova_mistakes_v1');
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
+  const [mistakes, setMistakes] = useState<MistakeItem[]>([]);
   const [materials, setMaterials] = useState<StudyMaterial[]>(() => {
     try {
       const raw = localStorage.getItem('edunova_materials_v1');
@@ -692,9 +702,13 @@ function MainApp() {
       () => {}
     );
 
-    // 3. Flashcards listener
+    // 3. Flashcards listener (owner-scoped for non-admins to satisfy Firestore rules)
+    const fcQuery =
+      role === 'admin'
+        ? query(collection(db, 'flashcards'), limit(500))
+        : query(collection(db, 'flashcards'), where('userId', '==', currentUser.uid), limit(500));
     const fcUnsub = onSnapshot(
-      collection(db, 'flashcards'),
+      fcQuery,
       (snapshot) => {
         const loaded: Flashcard[] = [];
         snapshot.forEach((docSnap) => {
@@ -748,9 +762,13 @@ function MainApp() {
       () => {}
     );
 
-    // 6. Notifications listener
+    // 6. Notifications listener (owner-scoped for non-admins to satisfy Firestore rules)
+    const notifQuery =
+      role === 'admin'
+        ? query(collection(db, 'notifications'), limit(200))
+        : query(collection(db, 'notifications'), where('userId', '==', currentUser.uid), limit(200));
     const notifUnsub = onSnapshot(
-      collection(db, 'notifications'),
+      notifQuery,
       (snapshot) => {
         const loaded: NotificationItem[] = [];
         snapshot.forEach((docSnap) => {
@@ -795,6 +813,39 @@ function MainApp() {
       () => {}
     );
 
+    // 8. Per-user Mistakes listener
+    const mistakesQuery =
+      role === 'admin'
+        ? query(collection(db, 'mistakes'), limit(500))
+        : query(collection(db, 'mistakes'), where('userId', '==', currentUser.uid), limit(500));
+    const mistakesUnsub = onSnapshot(
+      mistakesQuery,
+      (snapshot) => {
+        const loaded: MistakeItem[] = [];
+        snapshot.forEach((docSnap) => {
+          loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
+        });
+        loaded.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        setMistakes((prev) => {
+          const map = new Map<string, MistakeItem>();
+          for (const item of loaded) map.set(item.id, item);
+          for (const item of prev) {
+            if (!map.has(item.id) && (!item.userId || item.userId === currentUser.uid)) {
+              map.set(item.id, item);
+            }
+          }
+          const merged = Array.from(map.values()).sort(
+            (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+          );
+          try {
+            localStorage.setItem(`edunova_mistakes_v1_${currentUser.uid}`, JSON.stringify(merged.slice(0, 300)));
+          } catch {}
+          return merged;
+        });
+      },
+      () => {}
+    );
+
     return () => {
       doubtsUnsub();
       solUnsub();
@@ -805,8 +856,9 @@ function MainApp() {
       notifUnsub();
       subjFoldersUnsub();
       chapFoldersUnsub();
+      mistakesUnsub();
     };
-  }, [currentUser?.uid]);
+  }, [currentUser?.uid, role]);
 
   // Keep active subject synced with teacher's active verified assignment
   useEffect(() => {
@@ -872,6 +924,7 @@ function MainApp() {
       batchId: data.batchId || 'All',
       chapterTitle: data.chapterTitle,
       topicTitle: data.topicTitle,
+      title: (data.topicTitle || data.chapterTitle || data.questionText || 'Academic Doubt').trim().slice(0, 200),
       questionText: data.questionText,
       questionImageUrl: data.questionImageUrl,
       status: 'pending',
@@ -1083,12 +1136,11 @@ function MainApp() {
     const nowIso = new Date().toISOString();
 
     if (role === 'student') {
-      const effectiveStudentId = currentUser?.uid || userProfile?.id || 'student-demo-101';
-      const isOwner =
-        targetDoubt.studentId === effectiveStudentId ||
-        targetDoubt.studentId === userProfile?.id ||
-        targetDoubt.studentId === 'student-demo-101' ||
-        targetDoubt.studentId === 'student-user';
+      const effectiveStudentId = currentUser?.uid || userProfile?.id || '';
+      const isOwner = effectiveStudentId
+        ? targetDoubt.studentId === effectiveStudentId ||
+          (Boolean(userProfile?.id) && targetDoubt.studentId === userProfile?.id)
+        : targetDoubt.studentId === 'student-demo-101' || targetDoubt.studentId === 'student-user';
       if (!isOwner) return;
 
       writeDoubtStatusCache(doubtId, { studentDeleted: true, studentDeletedAt: nowIso });
@@ -1474,7 +1526,7 @@ function MainApp() {
     if (!currentUser?.uid || currentUser.uid !== activeBookmarkOwnerId) return;
     const bmCol = collection(db, 'users', currentUser.uid, 'bookmarks');
     const unsub = onSnapshot(
-      query(bmCol, limit(200)),
+      query(bmCol, where('userId', '==', currentUser.uid), limit(200)),
       (snapshot) => {
         const loaded: BookmarkItem[] = [];
         snapshot.forEach((docSnap) => {
@@ -1573,6 +1625,7 @@ function MainApp() {
     const newQuiz: Quiz = {
       id: `quiz-${Date.now()}`,
       ...cleanQuiz,
+      createdBy: cleanQuiz.createdBy || currentUser?.uid || userProfile?.id || '',
       createdAt: new Date().toISOString(),
     };
     const prevSnapshot = quizzes;
@@ -1793,55 +1846,78 @@ function MainApp() {
     );
   };
 
-  const persistMistakesLocal = (next: MistakeItem[]) => {
+  const activeMistakeOwnerId = isAuthenticated ? (currentUser?.uid || userProfile?.id || '') : '';
+
+  const persistMistakesLocal = (next: MistakeItem[], ownerId = activeMistakeOwnerId) => {
+    if (!ownerId) return;
     try {
-      localStorage.setItem('edunova_mistakes_v1', JSON.stringify(next.slice(0, 300)));
+      localStorage.setItem(`edunova_mistakes_v1_${ownerId}`, JSON.stringify(next.slice(0, 300)));
     } catch {}
   };
 
+  useEffect(() => {
+    if (!activeMistakeOwnerId) {
+      setMistakes([]);
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(`edunova_mistakes_v1_${activeMistakeOwnerId}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      setMistakes(
+        Array.isArray(parsed)
+          ? parsed.filter((m: any) => m && (!m.userId || m.userId === activeMistakeOwnerId))
+          : []
+      );
+    } catch {
+      setMistakes([]);
+    }
+  }, [activeMistakeOwnerId]);
+
   const handleRecordMistake = async (mistakeData: Omit<MistakeItem, 'id' | 'createdAt'>) => {
+    const ownerId = currentUser?.uid || userProfile?.id || mistakeData.userId || '';
     const normalizedQ = mistakeData.question.trim().toLowerCase();
-    const newId = `mst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const newItem: MistakeItem = {
-      id: newId,
-      ...mistakeData,
-      resolved: false,
-      createdAt: new Date().toISOString(),
-    };
+    const existing = mistakes.find(
+      (m) => m.question.trim().toLowerCase() === normalizedQ && m.quizId === mistakeData.quizId
+    );
+    const targetId = existing?.id || `mst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const nowIso = new Date().toISOString();
+    const targetItem: MistakeItem = existing
+      ? { ...existing, ...mistakeData, userId: ownerId, resolved: false, id: existing.id }
+      : {
+          id: targetId,
+          ...mistakeData,
+          userId: ownerId,
+          resolved: false,
+          createdAt: nowIso,
+        };
 
     setMistakes((prev) => {
-      const existsIdx = prev.findIndex(
-        (m) =>
-          m.question.trim().toLowerCase() === normalizedQ &&
-          m.quizId === mistakeData.quizId
-      );
-      let next: MistakeItem[];
-      if (existsIdx >= 0) {
-        next = prev.map((m, i) =>
-          i === existsIdx ? { ...m, ...mistakeData, resolved: false, id: m.id } : m
-        );
-      } else {
-        next = [newItem, ...prev];
-      }
-      persistMistakesLocal(next);
+      const existsIdx = prev.findIndex((m) => m.id === targetId);
+      const next =
+        existsIdx >= 0
+          ? prev.map((m, i) => (i === existsIdx ? targetItem : m))
+          : [targetItem, ...prev];
+      persistMistakesLocal(next, ownerId);
       return next;
     });
 
     try {
-      await setDoc(doc(db, 'mistakes', newId), newItem);
+      await setDoc(doc(db, 'mistakes', targetId), targetItem, { merge: true });
     } catch (err) {
       console.warn('Mistake sync notice:', err);
     }
   };
 
   const handleResolveMistake = async (mistakeId: string) => {
+    const currentItem = mistakes.find((m) => m.id === mistakeId);
+    const nextResolved = currentItem ? !currentItem.resolved : true;
     setMistakes((prev) => {
-      const next = prev.map((m) => (m.id === mistakeId ? { ...m, resolved: !m.resolved } : m));
+      const next = prev.map((m) => (m.id === mistakeId ? { ...m, resolved: nextResolved } : m));
       persistMistakesLocal(next);
       return next;
     });
     try {
-      await updateDoc(doc(db, 'mistakes', mistakeId), { resolved: true });
+      await updateDoc(doc(db, 'mistakes', mistakeId), { resolved: nextResolved });
     } catch {
       // localStorage already updated
     }
@@ -1963,12 +2039,12 @@ function MainApp() {
     }
   };
 
-  // Stats calculation (consistent across Home & Profile)
+  const activeStudentStatsId = currentUser?.uid || userProfile?.id || '';
   const isMyStudentDoubt = (d: Doubt) =>
     !d.studentDeleted &&
-    (d.studentId === (userProfile?.id || 'student-demo-101') ||
-      d.studentId === 'student-user' ||
-      d.studentId === 'student-demo-101');
+    (activeStudentStatsId
+      ? d.studentId === activeStudentStatsId || (Boolean(userProfile?.id) && d.studentId === userProfile?.id)
+      : d.studentId === 'student-user' || d.studentId === 'student-demo-101');
   const doubtsAskedCount = doubts.filter(isMyStudentDoubt).length;
   const doubtsSolvedCount = doubts.filter((d) => isMyStudentDoubt(d) && d.status === 'solved').length;
   const flashcardsReviewedCount = flashcards.filter((c) => c.status === 'known').length;
@@ -2339,31 +2415,14 @@ function MainApp() {
     ? solutions.find((s) => s.doubtId === selectedDoubtDetail.id) || null
     : null;
 
-  // 1. Initial Authentication & Session Loading State
-  if (loading) {
+  // 1. Initial Authentication & Cinematic Motion-Graphic Splash Intro
+  if (loading || showSplashIntro) {
     return (
-      <div className="min-h-screen edunova-canvas text-slate-900 dark:text-slate-100 flex flex-col items-center justify-center p-6 space-y-6 transition-colors">
-        <div className="relative">
-          <div
-            aria-hidden="true"
-            className="absolute -inset-4 rounded-3xl bg-gradient-to-tr from-sky-400/35 via-blue-500/30 to-violet-500/35 blur-2xl animate-pulse"
-          />
-          <div className="relative w-16 h-16 rounded-2xl hero-edunova text-white flex items-center justify-center shadow-lg">
-            <GraduationCap className="w-8 h-8" />
-          </div>
-        </div>
-        <div className="text-center space-y-1.5">
-          <h2 className="text-2xl font-extrabold tracking-tight bg-gradient-to-r from-sky-600 via-blue-600 to-violet-600 dark:from-sky-300 dark:via-blue-300 dark:to-violet-300 bg-clip-text text-transparent">
-            EduNova
-          </h2>
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Learn · Solve · Grow
-          </p>
-        </div>
-        <div className="w-44 h-1.5 rounded-full bg-slate-200/80 dark:bg-slate-800/80 overflow-hidden">
-          <div className="h-full w-2/3 rounded-full progress-shimmer" />
-        </div>
-      </div>
+      <AnimatedSplashScreen
+        holdOpen={loading}
+        allowSkip={!loading}
+        onComplete={handleSplashComplete}
+      />
     );
   }
 
@@ -2425,6 +2484,7 @@ function MainApp() {
         <Navbar
           onOpenNotifications={() => setIsNotificationsOpen(true)}
           onOpenQuickJump={() => setIsQuickJumpOpen(true)}
+          onOpenProfile={() => setCurrentTab('profile')}
           unreadNotificationsCount={unreadNotificationsCount}
         />
       )}
@@ -2479,7 +2539,7 @@ function MainApp() {
             <StudentDashboard
               onOpenAskDoubt={handleOpenAskDoubt}
               onOpenAITutor={(q, tab) => {
-                if (q) setAiInitialQuery(q);
+                setAiInitialQuery(q || '');
                 setAiInitialTab(tab || 'doubt');
                 setCurrentTab('ai');
               }}
@@ -2579,7 +2639,10 @@ function MainApp() {
             initialTab={aiInitialTab}
             initialQuery={aiInitialQuery}
             initialSubjectId={activeSubjectId}
-            onBack={() => setCurrentTab('home')}
+            onBack={() => {
+              setAiInitialQuery('');
+              setCurrentTab('home');
+            }}
           />
         )}
 
@@ -2595,9 +2658,11 @@ function MainApp() {
                 setFocusedMaterialId(bm.itemId);
                 setCurrentTab('learn');
               } else if (bm.itemType === 'flashcard') {
+                setAiInitialQuery('');
                 setAiInitialTab('flashcards');
                 setCurrentTab('ai');
               } else if (bm.itemType === 'quiz') {
+                setAiInitialQuery('');
                 setAiInitialTab('quiz');
                 setCurrentTab('ai');
               }
@@ -2616,11 +2681,26 @@ function MainApp() {
           onSelectTab={(tab) => {
             if (tab !== 'live') setIsLiveClassroomOpen(false);
             if (tab !== 'learn') setIsLibraryFullScreen(false);
+            if (tab === 'ai') {
+              setAiInitialQuery('');
+              setAiInitialTab('doubt');
+            }
             setCurrentTab(tab);
           }}
           onPrefetchTab={prefetchTabChunk}
           pendingDoubtsCount={pendingDoubtsCount}
           liveClassesCount={scopedLiveClassesForRole.filter((c) => c.status === 'LIVE' || (c.status as string) === 'live' || Boolean((c as any).isLive)).length}
+        />
+      )}
+
+      {/* 3b. Viewport-fixed, freely draggable AI Tutor floating circle */}
+      {!hideAppChrome && role === 'student' && (
+        <FloatingAITutorOrb
+          onClick={() => {
+            setAiInitialQuery('');
+            setAiInitialTab('doubt');
+            setCurrentTab('ai');
+          }}
         />
       )}
 
@@ -2638,11 +2718,15 @@ function MainApp() {
         onNavigateTab={(tab) => {
           if (tab !== 'live') setIsLiveClassroomOpen(false);
           if (tab !== 'learn') setIsLibraryFullScreen(false);
+          if (tab === 'ai') {
+            setAiInitialQuery('');
+            setAiInitialTab('doubt');
+          }
           setCurrentTab(tab);
         }}
         onOpenAskDoubt={handleOpenAskDoubt}
         onOpenAITutor={(q, tab) => {
-          if (q) setAiInitialQuery(q);
+          setAiInitialQuery(q || '');
           setAiInitialTab(tab || 'doubt');
           setCurrentTab('ai');
         }}

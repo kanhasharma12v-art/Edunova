@@ -6,12 +6,13 @@
   :root {
     font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     color-scheme: light;
-    --edunova-cyan: #06b6d4;
-    --edunova-sky: #38bdf8;
-    --edunova-blue: #3b82f6;
-    --edunova-indigo: #5b6cf9;
-    --edunova-violet: #8b5cf6;
-    --edunova-fuchsia: #c026d3;
+    --edunova-blue: #2563eb;
+    --edunova-royal: #2d14b8;
+    --edunova-indigo: #4b1fe0;
+    --edunova-violet: #6d1cf5;
+    --edunova-purple: #8420ff;
+    --edunova-gold: #ffd426;
+    --edunova-canvas: #f4f2ff;
   }
 
   html.dark {
@@ -26,8 +27,8 @@
   }
 
   body {
-    background-color: #f1f6ff;
-    color: #0f172a;
+    background-color: #f4f2ff;
+    color: #13112b;
     overflow-x: hidden;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -35,8 +36,8 @@
   }
 
   html.dark body {
-    background-color: #060b16;
-    color: #f1f5f9;
+    background-color: #07061a;
+    color: #f4f2ff;
   }
 
   h1, h2, h3 {
@@ -62,143 +63,161 @@
   }
 
   :where(button, a, input, select, textarea, [tabindex]):focus-visible {
-    outline: 2px solid rgba(59, 130, 246, 0.72);
+    outline: 2px solid rgba(109, 28, 245, 0.72);
     outline-offset: 2px;
   }
 }
 
 /* ============================================================================
-   EDUNOVA CRISP LUMINOUS GRADIENT DESIGN SYSTEM (High-DPI Sharp Surfaces)
+   EDUNOVA IMMERSIVE ROYAL VIOLET-INDIGO DESIGN SYSTEM
+   Matches the luminous lavender-white canvas, deep electric indigo/violet hero,
+   golden highlight accents, and crisp pure-white rounded cards.
    ============================================================================ */
 
-/* Vibrant Multi-Stop Aurora Canvas (Crisp depth so frosted glass shines on every device) */
+/* Airy Lavender-White Canvas with Soft Flowing Violet-Blue Aurora Curve */
 .edunova-canvas {
-  background-color: #eef4ff;
+  background-color: #f4f2ff;
   background-image:
-    radial-gradient(ellipse 68% 52% at 0% 0%, rgba(14, 165, 233, 0.24) 0%, transparent 62%),
-    radial-gradient(ellipse 62% 48% at 100% 0%, rgba(124, 58, 237, 0.22) 0%, transparent 60%),
-    radial-gradient(ellipse 64% 50% at 50% 100%, rgba(59, 130, 246, 0.18) 0%, transparent 62%),
-    radial-gradient(ellipse 46% 36% at 88% 58%, rgba(217, 70, 239, 0.11) 0%, transparent 58%);
+    radial-gradient(ellipse 60% 42% at 88% -6%, rgba(124, 58, 237, 0.20) 0%, rgba(99, 102, 241, 0.12) 42%, transparent 72%),
+    radial-gradient(ellipse 52% 38% at 10% 4%, rgba(196, 181, 253, 0.24) 0%, transparent 65%),
+    radial-gradient(ellipse 55% 44% at 100% 60%, rgba(96, 165, 250, 0.11) 0%, transparent 64%),
+    radial-gradient(ellipse 64% 48% at 24% 100%, rgba(139, 92, 246, 0.12) 0%, transparent 66%);
   background-attachment: fixed;
 }
 
 html.dark .edunova-canvas {
-  background-color: #050914;
+  background-color: #07061a;
   background-image:
-    radial-gradient(ellipse 64% 48% at 0% 0%, rgba(14, 165, 233, 0.20) 0%, transparent 60%),
-    radial-gradient(ellipse 58% 46% at 100% 0%, rgba(124, 58, 237, 0.24) 0%, transparent 58%),
-    radial-gradient(ellipse 62% 50% at 50% 100%, rgba(37, 99, 235, 0.18) 0%, transparent 62%),
-    radial-gradient(ellipse 42% 34% at 85% 60%, rgba(192, 38, 211, 0.09) 0%, transparent 56%);
+    radial-gradient(ellipse 62% 46% at 85% -4%, rgba(109, 28, 245, 0.30) 0%, rgba(58, 31, 214, 0.16) 44%, transparent 72%),
+    radial-gradient(ellipse 50% 40% at 8% 12%, rgba(37, 99, 235, 0.18) 0%, transparent 65%),
+    radial-gradient(ellipse 56% 46% at 50% 100%, rgba(109, 28, 245, 0.18) 0%, transparent 68%);
   background-attachment: fixed;
 }
 
-/* Signature Vibrant Hero Gradient (Cyan -> Cobalt -> Indigo -> Royal Violet) */
+/* Signature Deep Electric Royal Indigo -> Blue -> Vibrant Purple Hero */
 .hero-edunova {
-  background: linear-gradient(128deg, #0ea5e9 0%, #2563eb 36%, #5b5bf6 70%, #8b5cf6 100%);
+  background:
+    radial-gradient(ellipse 60% 80% at 82% 20%, rgba(56, 189, 248, 0.32) 0%, transparent 56%),
+    radial-gradient(ellipse 55% 85% at 18% 95%, rgba(168, 85, 247, 0.42) 0%, transparent 62%),
+    linear-gradient(122deg, #210e9a 0%, #371cd4 44%, #6112eb 82%, #7619f5 100%);
   box-shadow:
-    0 22px 48px -16px rgba(59, 91, 219, 0.44),
-    0 1px 0 0 rgba(255, 255, 255, 0.34) inset,
-    0 0 0 1px rgba(255, 255, 255, 0.18) inset;
+    0 22px 48px -18px rgba(58, 31, 214, 0.56),
+    0 1px 0 0 rgba(255, 255, 255, 0.28) inset,
+    0 0 0 1px rgba(255, 255, 255, 0.16) inset;
 }
 
 html.dark .hero-edunova {
-  background: linear-gradient(128deg, #0284c7 0%, #1d4ed8 38%, #4f46e5 72%, #7c3aed 100%);
+  background:
+    radial-gradient(ellipse 60% 80% at 82% 20%, rgba(56, 189, 248, 0.26) 0%, transparent 56%),
+    radial-gradient(ellipse 55% 85% at 18% 95%, rgba(147, 51, 234, 0.38) 0%, transparent 62%),
+    linear-gradient(122deg, #1b0c82 0%, #2f17b8 46%, #5610d4 84%, #6b14e6 100%);
   box-shadow:
-    0 22px 48px -16px rgba(79, 70, 229, 0.52),
-    0 0 0 1px rgba(255, 255, 255, 0.14) inset;
+    0 24px 52px -18px rgba(91, 33, 182, 0.58),
+    0 0 0 1px rgba(196, 181, 253, 0.18) inset;
 }
 
-/* Gradient Brand Display Text */
+/* Progress / Trophy Banner Gradient (matching reference "Your Progress") */
+.progress-banner-edunova {
+  background:
+    radial-gradient(ellipse 46% 90% at 92% 18%, rgba(167, 139, 250, 0.28) 0%, transparent 62%),
+    radial-gradient(ellipse 42% 85% at 10% 80%, rgba(59, 130, 246, 0.24) 0%, transparent 60%),
+    linear-gradient(118deg, #3c17cc 0%, #531be4 48%, #2810a6 100%);
+  box-shadow:
+    0 20px 44px -18px rgba(60, 23, 204, 0.54),
+    0 1px 0 0 rgba(255, 255, 255, 0.22) inset,
+    0 0 0 1px rgba(255, 255, 255, 0.12) inset;
+}
+
+/* Brand Gradient Display Text */
 .edunova-gradient-text {
-  background: linear-gradient(115deg, #0284c7 0%, #2563eb 42%, #7c3aed 100%);
+  background: linear-gradient(112deg, #2712b8 0%, #4e1ee8 48%, #7b1ff5 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
 }
 
 html.dark .edunova-gradient-text {
-  background: linear-gradient(115deg, #38bdf8 0%, #60a5fa 45%, #a78bfa 100%);
+  background: linear-gradient(112deg, #a5b4fc 0%, #c4b5fd 50%, #e879f9 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
 }
 
-/* Razor-Sharp High-Opacity Frosted Surface (glassmorphic clarity without text blur) */
+/* Crisp Pure-White Elevated Card Surface (matching reference cards) */
 .glass-panel {
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.86) 0%, rgba(244, 249, 255, 0.78) 100%);
-  backdrop-filter: blur(18px) saturate(160%);
-  -webkit-backdrop-filter: blur(18px) saturate(160%);
-  border: 1px solid rgba(255, 255, 255, 0.85);
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, 0.96);
   box-shadow:
-    0 12px 32px -14px rgba(37, 99, 235, 0.14),
-    0 1px 2px rgba(15, 23, 42, 0.04),
-    0 0 0 1px rgba(148, 163, 255, 0.22),
-    0 1px 0 0 rgba(255, 255, 255, 0.95) inset;
+    0 14px 36px -18px rgba(58, 31, 214, 0.16),
+    0 2px 6px rgba(19, 17, 43, 0.03),
+    0 0 0 1px rgba(124, 58, 237, 0.10);
 }
 
 html.dark .glass-panel {
-  background: linear-gradient(155deg, rgba(15, 23, 42, 0.80) 0%, rgba(10, 17, 34, 0.76) 100%);
-  border: 1px solid rgba(148, 163, 255, 0.18);
+  background: linear-gradient(155deg, rgba(20, 17, 48, 0.88) 0%, rgba(13, 11, 34, 0.86) 100%);
+  border: 1px solid rgba(167, 139, 250, 0.16);
   box-shadow:
-    0 16px 38px -16px rgba(0, 0, 0, 0.72),
-    0 1px 0 0 rgba(255, 255, 255, 0.08) inset;
+    0 18px 40px -18px rgba(0, 0, 0, 0.78),
+    0 1px 0 0 rgba(255, 255, 255, 0.06) inset;
 }
 
-/* Lighter Nested Glass Strip (for connected toolbars, KPI rows, and segmented bars) */
+/* Lighter Nested Surface */
 .glass-subtle {
-  background: rgba(255, 255, 255, 0.62);
-  backdrop-filter: blur(12px) saturate(140%);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
-  border: 1px solid rgba(148, 163, 255, 0.24);
-  box-shadow: 0 1px 0 0 rgba(255, 255, 255, 0.85) inset;
+  background: rgba(255, 255, 255, 0.76);
+  backdrop-filter: blur(14px) saturate(145%);
+  -webkit-backdrop-filter: blur(14px) saturate(145%);
+  border: 1px solid rgba(139, 92, 246, 0.18);
+  box-shadow: 0 2px 8px -4px rgba(58, 31, 214, 0.10), 0 1px 0 0 rgba(255, 255, 255, 0.92) inset;
 }
 
 html.dark .glass-subtle {
-  background: rgba(15, 23, 42, 0.56);
-  border: 1px solid rgba(129, 140, 248, 0.16);
+  background: rgba(23, 19, 54, 0.72);
+  border: 1px solid rgba(167, 139, 250, 0.18);
   box-shadow: 0 1px 0 0 rgba(255, 255, 255, 0.05) inset;
 }
 
-/* Crisp Secondary Gradient-Tinted Surface */
+/* Soft Lavender-Tinted Secondary Surface */
 .glass-ice {
-  background: linear-gradient(148deg, rgba(239, 246, 255, 0.90) 0%, rgba(238, 242, 255, 0.84) 60%, rgba(245, 243, 255, 0.84) 100%);
+  background: linear-gradient(148deg, rgba(244, 241, 255, 0.95) 0%, rgba(238, 242, 255, 0.90) 100%);
   backdrop-filter: blur(14px) saturate(150%);
   -webkit-backdrop-filter: blur(14px) saturate(150%);
-  border: 1px solid rgba(191, 219, 254, 0.85);
+  border: 1px solid rgba(196, 181, 253, 0.72);
   box-shadow:
-    0 10px 26px -14px rgba(59, 130, 246, 0.18),
+    0 10px 26px -14px rgba(79, 70, 229, 0.18),
     0 1px 0 0 rgba(255, 255, 255, 0.95) inset;
 }
 
 html.dark .glass-ice {
-  background: linear-gradient(148deg, rgba(19, 31, 61, 0.84) 0%, rgba(28, 26, 68, 0.82) 100%);
-  border: 1px solid rgba(129, 140, 248, 0.24);
+  background: linear-gradient(148deg, rgba(30, 24, 72, 0.88) 0%, rgba(24, 18, 60, 0.86) 100%);
+  border: 1px solid rgba(167, 139, 250, 0.24);
   box-shadow:
-    0 14px 30px -14px rgba(0, 0, 0, 0.7),
+    0 14px 30px -14px rgba(0, 0, 0, 0.72),
     0 1px 0 0 rgba(255, 255, 255, 0.06) inset;
 }
 
 /* Frosted Command Palette / Spotlight Overlay Card */
 .glass-spotlight {
-  background: linear-gradient(160deg, rgba(255, 255, 255, 0.95) 0%, rgba(244, 248, 255, 0.92) 100%);
+  background: rgba(255, 255, 255, 0.96);
   backdrop-filter: blur(26px) saturate(180%);
   -webkit-backdrop-filter: blur(26px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.98);
   box-shadow:
-    0 28px 70px -18px rgba(15, 23, 42, 0.28),
-    0 0 0 1px rgba(99, 102, 241, 0.18),
+    0 30px 72px -18px rgba(45, 20, 184, 0.28),
+    0 0 0 1px rgba(109, 28, 245, 0.16),
     0 1px 0 0 rgba(255, 255, 255, 1) inset;
 }
 
 html.dark .glass-spotlight {
-  background: linear-gradient(160deg, rgba(15, 23, 42, 0.93) 0%, rgba(9, 15, 30, 0.92) 100%);
-  border: 1px solid rgba(148, 163, 255, 0.24);
+  background: rgba(16, 13, 40, 0.95);
+  border: 1px solid rgba(167, 139, 250, 0.22);
   box-shadow:
-    0 32px 80px -18px rgba(0, 0, 0, 0.85),
-    0 1px 0 0 rgba(255, 255, 255, 0.09) inset;
+    0 32px 80px -18px rgba(0, 0, 0, 0.86),
+    0 1px 0 0 rgba(255, 255, 255, 0.08) inset;
 }
 
-/* Crisp GPU-Safe Interactive Card Hover (<= 180ms compositor-only) */
+/* Crisp GPU-Safe Interactive Card Hover */
 .card-3d-hover {
   transition:
     transform 0.18s cubic-bezier(0.16, 1, 0.3, 1),
@@ -208,18 +227,18 @@ html.dark .glass-spotlight {
 
 .card-3d-hover:hover {
   transform: translateY(-2px);
-  border-color: rgba(99, 102, 241, 0.42);
+  border-color: rgba(109, 28, 245, 0.28);
   box-shadow:
-    0 18px 36px -14px rgba(59, 91, 219, 0.22),
-    0 4px 10px -2px rgba(59, 130, 246, 0.08),
+    0 20px 38px -16px rgba(75, 31, 224, 0.22),
+    0 4px 12px -4px rgba(109, 28, 245, 0.10),
     0 1px 0 0 rgba(255, 255, 255, 1) inset;
 }
 
 html.dark .card-3d-hover:hover {
-  border-color: rgba(129, 140, 248, 0.48);
+  border-color: rgba(167, 139, 250, 0.44);
   box-shadow:
-    0 20px 40px -14px rgba(99, 102, 241, 0.30),
-    0 1px 0 0 rgba(255, 255, 255, 0.12) inset;
+    0 22px 42px -16px rgba(109, 28, 245, 0.34),
+    0 1px 0 0 rgba(255, 255, 255, 0.10) inset;
 }
 
 .card-3d-hover:active {
@@ -240,71 +259,71 @@ html.dark .card-3d-hover:hover {
   contain-intrinsic-size: auto 72px;
 }
 
-/* Razor-Sharp Floating Bottom Navigation Dock */
+/* Crisp White Floating Bottom Navigation Dock (matching reference screenshot) */
 .glass-dock {
-  background: rgba(255, 255, 255, 0.84);
+  background: rgba(255, 255, 255, 0.94);
   backdrop-filter: blur(22px) saturate(180%);
   -webkit-backdrop-filter: blur(22px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.96);
   box-shadow:
-    0 16px 40px -12px rgba(37, 99, 235, 0.22),
-    0 0 0 1px rgba(148, 163, 255, 0.24),
+    0 18px 42px -12px rgba(45, 20, 184, 0.20),
+    0 0 0 1px rgba(124, 58, 237, 0.12),
     0 1px 0 0 rgba(255, 255, 255, 1) inset;
 }
 
 html.dark .glass-dock {
-  background: rgba(10, 16, 33, 0.84);
-  border: 1px solid rgba(148, 163, 255, 0.22);
+  background: rgba(14, 11, 36, 0.92);
+  border: 1px solid rgba(167, 139, 250, 0.20);
   box-shadow:
-    0 18px 44px -12px rgba(0, 0, 0, 0.85),
-    0 1px 0 0 rgba(255, 255, 255, 0.09) inset;
+    0 20px 46px -12px rgba(0, 0, 0, 0.88),
+    0 1px 0 0 rgba(255, 255, 255, 0.08) inset;
 }
 
-/* Signature Frosted Top Bar */
+/* Luminous Frosted Top Bar */
 .glass-bar {
-  background: rgba(255, 255, 255, 0.78);
+  background: rgba(247, 245, 255, 0.82);
   backdrop-filter: blur(20px) saturate(170%);
   -webkit-backdrop-filter: blur(20px) saturate(170%);
   box-shadow:
-    0 1px 0 rgba(148, 163, 255, 0.24),
-    0 8px 24px -18px rgba(37, 99, 235, 0.16);
+    0 1px 0 rgba(124, 58, 237, 0.10),
+    0 10px 26px -18px rgba(45, 20, 184, 0.16);
 }
 
 html.dark .glass-bar {
-  background: rgba(7, 13, 28, 0.78);
+  background: rgba(9, 7, 26, 0.84);
   box-shadow:
-    0 1px 0 rgba(129, 140, 248, 0.16),
-    0 10px 26px -18px rgba(0, 0, 0, 0.7);
+    0 1px 0 rgba(167, 139, 250, 0.14),
+    0 10px 26px -18px rgba(0, 0, 0, 0.72);
 }
 
-/* Signature Gradient Action Button */
+/* Signature Electric Violet-Indigo Action Button */
 .btn-edunova {
-  background: linear-gradient(122deg, #0ea5e9 0%, #3b82f6 45%, #7c3aed 100%);
+  background: linear-gradient(122deg, #4b1fe0 0%, #6d1cf5 55%, #7e22ce 100%);
   color: #ffffff;
   box-shadow:
-    0 10px 22px -8px rgba(59, 91, 219, 0.55),
-    0 1px 0 0 rgba(255, 255, 255, 0.35) inset;
+    0 10px 24px -8px rgba(109, 28, 245, 0.56),
+    0 1px 0 0 rgba(255, 255, 255, 0.28) inset;
   transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.16s ease, filter 0.16s ease;
 }
 
 .btn-edunova:hover:not(:disabled) {
   transform: translateY(-1px);
-  filter: brightness(1.06);
+  filter: brightness(1.07);
   box-shadow:
-    0 14px 28px -8px rgba(79, 70, 229, 0.62),
-    0 1px 0 0 rgba(255, 255, 255, 0.45) inset;
+    0 14px 28px -8px rgba(109, 28, 245, 0.65),
+    0 1px 0 0 rgba(255, 255, 255, 0.38) inset;
 }
 
 .btn-edunova:active:not(:disabled) {
   transform: translateY(0px);
 }
 
-/* Subtle Luminous Top Hairline Accent */
+/* Luminous Top Hairline Accent */
 .nav-gradient-line {
-  background: linear-gradient(90deg, rgba(14, 165, 233, 0.45) 0%, rgba(99, 102, 241, 0.55) 50%, rgba(168, 85, 247, 0.45) 100%);
+  background: linear-gradient(90deg, rgba(59, 130, 246, 0.35) 0%, rgba(109, 28, 245, 0.55) 50%, rgba(168, 85, 247, 0.38) 100%);
 }
 
-/* Clean Gentle Entry Slide Up (never traps position:fixed descendants after completion) */
+/* Gentle Entry Slide Up */
 @keyframes slideUpSoft {
   from {
     opacity: 0;
@@ -318,6 +337,119 @@ html.dark .glass-bar {
 
 .animate-slide-up {
   animation: slideUpSoft 0.32s cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+/* Cinematic Splash Screen Animations */
+@keyframes splashLogoEnter {
+  0% {
+    opacity: 0;
+    transform: scale(0.56) translateY(22px) rotate(-8deg);
+  }
+  58% {
+    opacity: 1;
+    transform: scale(1.06) translateY(-4px) rotate(1.5deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0) rotate(0deg);
+  }
+}
+
+@keyframes splashWordEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(18px) scale(0.94);
+    letter-spacing: 0.24em;
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    letter-spacing: -0.03em;
+  }
+}
+
+@keyframes splashRingPulse {
+  0% {
+    transform: scale(0.68);
+    opacity: 0.72;
+  }
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+@keyframes splashTagFade {
+  0% {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes floatGentle {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-7px);
+  }
+}
+
+@keyframes sparkleTwinkle {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.18);
+  }
+}
+
+@keyframes splashProgressFill {
+  0% {
+    transform: scaleX(0);
+  }
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+.animate-splash-logo {
+  animation: splashLogoEnter 0.85s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-splash-word {
+  animation: splashWordEnter 0.75s cubic-bezier(0.16, 1, 0.3, 1) 0.26s both;
+}
+
+.animate-splash-tag {
+  animation: splashTagFade 0.65s ease-out 0.56s both;
+}
+
+.animate-splash-ring {
+  animation: splashRingPulse 2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-splash-ring-delayed {
+  animation: splashRingPulse 2s cubic-bezier(0.16, 1, 0.3, 1) 0.65s infinite;
+}
+
+.animate-float-gentle {
+  animation: floatGentle 4.2s ease-in-out infinite;
+}
+
+.animate-sparkle-twinkle {
+  animation: sparkleTwinkle 2.6s ease-in-out infinite;
+}
+
+.animate-splash-progress {
+  transform-origin: left center;
+  animation: splashProgressFill 2.3s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 /* True In-App Fullscreen Mode during Live Classes */
@@ -344,9 +476,9 @@ body.live-fullscreen-active .app-chrome-nav {
 }
 
 .progress-shimmer {
-  background: linear-gradient(90deg, #06b6d4 0%, #3b82f6 35%, #7c3aed 68%, #06b6d4 100%);
+  background: linear-gradient(90deg, #3b82f6 0%, #6d1cf5 38%, #ffd426 68%, #3b82f6 100%);
   background-size: 200% 100%;
-  animation: shimmerFlow 3.6s linear infinite;
+  animation: shimmerFlow 3.2s linear infinite;
 }
 
 /* 3D Flip Card Styles */
@@ -376,17 +508,17 @@ body.live-fullscreen-active .app-chrome-nav {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(99, 102, 241, 0.32);
+  background: rgba(109, 28, 245, 0.28);
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(59, 130, 246, 0.6);
+  background: rgba(109, 28, 245, 0.56);
 }
 html.dark ::-webkit-scrollbar-thumb {
-  background: rgba(129, 140, 248, 0.3);
+  background: rgba(167, 139, 250, 0.30);
 }
 html.dark ::-webkit-scrollbar-thumb:hover {
-  background: rgba(129, 140, 248, 0.55);
+  background: rgba(167, 139, 250, 0.58);
 }
 
 /* Shimmer Animation for Skeletons */
@@ -486,10 +618,10 @@ html.dark ::-webkit-scrollbar-thumb:hover {
 
 @keyframes aiOrbGlow {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(79, 125, 248, 0.38);
+    box-shadow: 0 0 0 0 rgba(109, 28, 245, 0.42);
   }
   50% {
-    box-shadow: 0 0 0 8px rgba(79, 125, 248, 0);
+    box-shadow: 0 0 0 10px rgba(109, 28, 245, 0);
   }
 }
 
@@ -518,8 +650,16 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   .animate-page-enter,
   .progress-shimmer,
   .ai-wave-bar,
-  .ai-orb-glow {
-    animation: none;
+  .ai-orb-glow,
+  .animate-splash-logo,
+  .animate-splash-word,
+  .animate-splash-tag,
+  .animate-splash-ring,
+  .animate-splash-ring-delayed,
+  .animate-float-gentle,
+  .animate-sparkle-twinkle,
+  .animate-splash-progress {
+    animation: none !important;
   }
   .card-3d-hover:hover,
   .btn-edunova:hover:not(:disabled) {

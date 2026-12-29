@@ -1,27 +1,38 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Play,
+  ArrowRight,
   ChevronRight,
   Radio,
   Lightbulb,
-  Plus,
+  FileText,
+  ClipboardCheck,
+  MessageSquareText,
+  Sparkles,
   Calendar,
+  BarChart3,
+  Trophy,
+  BookOpen,
   CheckCircle2,
   Clock,
+  Plus,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { Doubt, MistakeItem, LiveClass } from '../types';
 import heroAtom3d from '../assets/images/edunova_hero_3d_1797853635538.jpg';
-import iconAiTutor from '../assets/images/icon_ai_tutor_1798131024417.jpg';
-import iconDoubts from '../assets/images/icon_doubts_chat_1798131027090.jpg';
-import iconTests from '../assets/images/icon_tests_quiz_1798131027283.jpg';
-import iconNotes from '../assets/images/icon_notes_book_1798131027575.jpg';
-import defaultAvatar3d from '../assets/images/student_avatar_3d_1798131028699.jpg';
+import focusBanner from '../assets/images/student_focus_banner_1797853143489.jpg';
+import {
+  getStudyFocusStats,
+  getStudyGoals,
+  STUDY_STORAGE_UPDATED_EVENT,
+  type StudyFocusStats,
+  type StudyGoalItem,
+} from '../lib/studentStudyStore';
 
 interface StudentDashboardProps {
   onOpenAskDoubt: (mode?: 'type' | 'upload') => void;
   onOpenAITutor: (initialQuery?: string, initialTab?: 'doubt' | 'flashcards' | 'quiz' | 'mistakes') => void;
-  onNavigateTab: (tab: 'home' | 'learn' | 'live' | 'doubts' | 'ai' | 'profile') => void;
+  onNavigateTab: (tab: 'home' | 'learn' | 'live' | 'doubts' | 'ai' | 'profile' | 'community') => void;
   onOpenDoubt: (doubt: Doubt) => void;
   onOpenNotifications?: () => void;
   onOpenLiveClass?: (liveClass: LiveClass) => void;
@@ -38,23 +49,21 @@ interface StudentDashboardProps {
   };
 }
 
-function getTimeGreeting(): string {
-  const hour = new Date().getHours();
-  if (hour < 12) return 'Good morning';
-  if (hour < 17) return 'Good afternoon';
-  return 'Good evening';
-}
-
 function formatScheduledTime(value?: string): string {
-  if (!value) return 'Scheduled';
+  if (!value) return 'Upcoming Session';
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return 'Scheduled';
-  return date.toLocaleString('en-IN', {
-    day: 'numeric',
-    month: 'short',
+  if (Number.isNaN(date.getTime())) return 'Upcoming Session';
+  const today = new Date();
+  const isToday =
+    date.getDate() === today.getDate() &&
+    date.getMonth() === today.getMonth() &&
+    date.getFullYear() === today.getFullYear();
+  const timeStr = date.toLocaleTimeString('en-IN', {
     hour: 'numeric',
     minute: '2-digit',
   });
+  if (isToday) return `Today • ${timeStr}`;
+  return `${date.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })} • ${timeStr}`;
 }
 
 function timeAgoLabel(value?: string): string {
@@ -82,18 +91,38 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   materialsCount = 0,
   stats,
 }) => {
-  const { userProfile } = useAuth();
+  const { userProfile, currentUser } = useAuth();
+  const activeStudentId = currentUser?.uid || userProfile?.id || '';
+
+  const [focusStats, setFocusStats] = useState<StudyFocusStats>(() =>
+    getStudyFocusStats(activeStudentId || 'student-user')
+  );
+  const [studyGoals, setStudyGoals] = useState<StudyGoalItem[]>(() =>
+    getStudyGoals(activeStudentId || 'student-user')
+  );
+  const [heroSlide, setHeroSlide] = useState(0);
+
+  useEffect(() => {
+    const uid = activeStudentId || 'student-user';
+    const refresh = () => {
+      setFocusStats(getStudyFocusStats(uid));
+      setStudyGoals(getStudyGoals(uid));
+    };
+    refresh();
+    window.addEventListener(STUDY_STORAGE_UPDATED_EVENT, refresh);
+    return () => window.removeEventListener(STUDY_STORAGE_UPDATED_EVENT, refresh);
+  }, [activeStudentId]);
 
   const studentDoubts = useMemo(
     () =>
-      doubts.filter(
-        (d) =>
-          !d.studentDeleted &&
-          (d.studentId === userProfile?.id ||
-            d.studentId === 'student-user' ||
-            d.studentId === 'student-demo-101')
-      ),
-    [doubts, userProfile?.id]
+      doubts.filter((d) => {
+        if (d.studentDeleted) return false;
+        if (!activeStudentId) {
+          return d.studentId === 'student-user' || d.studentId === 'student-demo-101';
+        }
+        return d.studentId === activeStudentId;
+      }),
+    [doubts, activeStudentId]
   );
 
   const recentDoubt = studentDoubts[0];
@@ -108,510 +137,596 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
   const activeLiveClass = useMemo(() => liveClasses.find(isClassStreaming) || null, [liveClasses]);
   const upcomingLiveClasses = useMemo(() => liveClasses.filter(isClassScheduled), [liveClasses]);
-  const scheduleList = useMemo(
-    () => [...liveClasses.filter(isClassStreaming), ...upcomingLiveClasses].slice(0, 3),
-    [liveClasses, upcomingLiveClasses]
-  );
-
+  const featuredClass = activeLiveClass || upcomingLiveClasses[0] || null;
   const unresolvedMistakes = useMemo(() => mistakes.filter((m) => !m.resolved), [mistakes]);
 
-  // Real computed metrics (zero fake numbers)
+  // Real computed metrics (zero fake numbers!)
   const resolutionPercent =
     stats.doubtsAsked > 0 ? Math.min(100, Math.round((stats.doubtsSolved / stats.doubtsAsked) * 100)) : 0;
+  const completedGoalsCount = studyGoals.filter((g) => g.completed).length;
+  const goalsPercent =
+    studyGoals.length > 0 ? Math.round((completedGoalsCount / studyGoals.length) * 100) : 0;
 
-  const avatarSrc = userProfile?.photoURL || defaultAvatar3d;
-  const heroProgress = activeLiveClass ? 100 : resolutionPercent;
+  const overallCompletion = useMemo(() => {
+    const signals: number[] = [];
+    if (stats.doubtsAsked > 0) signals.push(resolutionPercent);
+    if (studyGoals.length > 0) signals.push(goalsPercent);
+    if (stats.quizzesAttempted > 0 || stats.flashcardsReviewed > 0) {
+      signals.push(Math.min(100, stats.quizzesAttempted * 20 + stats.flashcardsReviewed * 5));
+    }
+    if (signals.length === 0) return 0;
+    return Math.round(signals.reduce((acc, v) => acc + v, 0) / signals.length);
+  }, [stats.doubtsAsked, stats.quizzesAttempted, stats.flashcardsReviewed, resolutionPercent, studyGoals.length, goalsPercent]);
+
+  // Interactive Hero Slides grounded in real student data
+  const heroSlides = useMemo(
+    () => [
+      {
+        greeting: `Hello, ${firstName}!`,
+        titleStart: 'Let’s learn something',
+        highlight: 'amazing',
+        titleEnd: 'today!',
+        subtitle: userProfile?.grade
+          ? `Your ${userProfile.grade}${userProfile.stream ? ` ${userProfile.stream}` : ''} learning journey starts here...`
+          : 'Live classes, revision tables & instant doubt solving in one place.',
+        ctaLabel: recentDoubt ? 'Continue Learning' : 'Start Learning',
+        onCta: () => (recentDoubt ? onOpenDoubt(recentDoubt) : onNavigateTab('learn')),
+        image: heroAtom3d,
+        alt: 'EduNova learning studio illustration',
+      },
+      featuredClass
+        ? {
+            greeting: isClassStreaming(featuredClass) ? 'Live Now' : 'Next Live Class',
+            titleStart: 'Join',
+            highlight: featuredClass.subjectName || 'Live',
+            titleEnd: 'session now',
+            subtitle: `${featuredClass.title} • ${featuredClass.teacherName}`,
+            ctaLabel: isClassStreaming(featuredClass) ? 'Join Live Class' : 'View Details',
+            onCta: () => (onOpenLiveClass ? onOpenLiveClass(featuredClass) : onNavigateTab('live')),
+            image: focusBanner,
+            alt: featuredClass.title,
+          }
+        : {
+            greeting: 'AI Study Studio',
+            titleStart: 'Master topics with',
+            highlight: 'tables',
+            titleEnd: '& tricks',
+            subtitle: 'Complete comparison tables, IUPAC special suffixes & Hinglish memory tricks.',
+            ctaLabel: 'Open AI Tutor',
+            onCta: () => onOpenAITutor('', 'doubt'),
+            image: focusBanner,
+            alt: 'AI Study Studio',
+          },
+      {
+        greeting: 'Practice & Revise',
+        titleStart: 'Track your real',
+        highlight: 'progress',
+        titleEnd: 'daily',
+        subtitle: `${stats.doubtsSolved} doubts solved • ${stats.quizzesAttempted} quizzes • ${stats.flashcardsReviewed} cards reviewed`,
+        ctaLabel: unresolvedMistakes.length > 0 ? 'Review Mistakes' : 'Open Quizzes',
+        onCta: () => onOpenAITutor(undefined, unresolvedMistakes.length > 0 ? 'mistakes' : 'quiz'),
+        image: heroAtom3d,
+        alt: 'Study progress and quizzes',
+      },
+    ],
+    [
+      firstName,
+      userProfile?.grade,
+      userProfile?.stream,
+      recentDoubt,
+      featuredClass,
+      stats.doubtsSolved,
+      stats.quizzesAttempted,
+      stats.flashcardsReviewed,
+      unresolvedMistakes.length,
+      onOpenDoubt,
+      onNavigateTab,
+      onOpenLiveClass,
+      onOpenAITutor,
+    ]
+  );
+
+  // Subtle auto-rotate for hero carousel (respects prefers-reduced-motion)
+  useEffect(() => {
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReduced) return;
+    const id = window.setInterval(() => {
+      setHeroSlide((prev) => (prev + 1) % heroSlides.length);
+    }, 6500);
+    return () => window.clearInterval(id);
+  }, [heroSlides.length]);
+
+  const activeSlide = heroSlides[heroSlide % heroSlides.length];
+
+  const quickActions = [
+    {
+      label: 'Live Classes',
+      shortLabel: 'Live\nClasses',
+      icon: Play,
+      tileBg: 'bg-[#efeaff] dark:bg-violet-950/70',
+      iconColor: 'text-[#6d1cf5] dark:text-violet-300',
+      fillIcon: true,
+      onClick: () => onNavigateTab('live'),
+    },
+    {
+      label: 'Notes & PDFs',
+      shortLabel: 'Notes &\nPDFs',
+      icon: FileText,
+      tileBg: 'bg-[#e6f1ff] dark:bg-blue-950/70',
+      iconColor: 'text-[#2563eb] dark:text-sky-300',
+      fillIcon: false,
+      onClick: () => onNavigateTab('learn'),
+    },
+    {
+      label: 'Quizzes & Tests',
+      shortLabel: 'Quizzes &\nTests',
+      icon: ClipboardCheck,
+      tileBg: 'bg-[#e5f8ee] dark:bg-emerald-950/70',
+      iconColor: 'text-[#059669] dark:text-emerald-300',
+      fillIcon: false,
+      onClick: () => onOpenAITutor(undefined, 'quiz'),
+    },
+    {
+      label: 'Doubts',
+      shortLabel: 'Doubts',
+      icon: MessageSquareText,
+      tileBg: 'bg-[#fff0e1] dark:bg-amber-950/60',
+      iconColor: 'text-[#ea580c] dark:text-amber-300',
+      fillIcon: false,
+      onClick: () => onNavigateTab('doubts'),
+    },
+    {
+      label: 'AI Learning',
+      shortLabel: 'AI\nLearning',
+      icon: Sparkles,
+      tileBg: 'bg-[#f1e9ff] dark:bg-fuchsia-950/60',
+      iconColor: 'text-[#7c3aed] dark:text-fuchsia-300',
+      fillIcon: true,
+      onClick: () => onNavigateTab('ai'),
+    },
+  ];
+
+  // Right-hand achievement summary strictly derived from real data
+  const highlightStat =
+    focusStats.streakDays > 0
+      ? { top: `${focusStats.streakDays}d`, accent: 'Streak', sub: 'Daily focus streak' }
+      : stats.doubtsSolved > 0
+      ? { top: `${stats.doubtsSolved}`, accent: 'Solved', sub: 'Doubts resolved' }
+      : { top: `${materialsCount}`, accent: 'Notes', sub: `${subjectFoldersCount} subjects open` };
 
   return (
-    <div className="space-y-5 sm:space-y-6 pb-24 animate-slide-up">
-      {/* 1. CLEAN STUDY HEADER */}
-      <header className="flex items-center justify-between gap-3 pt-1">
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={() => onNavigateTab('profile')}
-            className="w-11 h-11 sm:w-12 sm:h-12 rounded-full p-[2px] bg-gradient-to-tr from-cyan-400 via-blue-500 to-violet-600 shrink-0 cursor-pointer transition-shadow hover:shadow-[0_0_0_4px_rgba(59,130,246,0.18)]"
-            title="View Profile"
-          >
-            <div className="w-full h-full rounded-full overflow-hidden bg-white dark:bg-slate-900">
-              <img
-                src={avatarSrc}
-                alt={firstName}
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover object-top"
-              />
-            </div>
-          </button>
+    <div className="space-y-4 sm:space-y-6 pb-28 animate-slide-up">
+      {/* 1. ELECTRIC ROYAL PURPLE-INDIGO HERO CAROUSEL */}
+      <section className="space-y-2.5">
+        <div className="relative overflow-hidden rounded-[28px] hero-edunova text-white p-5 sm:p-7 lg:p-8 min-h-[212px] sm:min-h-[236px] flex items-center">
+          {/* Decorative soft aurora glow blobs */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute -top-20 right-16 w-64 h-64 rounded-full bg-sky-400/25 blur-2xl"
+          />
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute -bottom-24 -left-12 w-60 h-60 rounded-full bg-fuchsia-400/25 blur-2xl"
+          />
 
-          <div className="min-w-0">
-            <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight truncate leading-tight">
-              Hello, <span className="edunova-gradient-text">{firstName}</span>
-            </h1>
-            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 font-medium truncate">
-              {getTimeGreeting()}
-              {userProfile?.grade ? ` · ${userProfile.grade}` : ''}
-              {userProfile?.stream ? ` ${userProfile.stream}` : ''}
-            </p>
+          {/* Decorative 4-point sparkles */}
+          <Sparkles
+            aria-hidden="true"
+            className="animate-sparkle-twinkle pointer-events-none hidden sm:block absolute top-6 right-[38%] w-5 h-5 text-[#ffd426]/80"
+          />
+
+          <div className="relative z-10 w-full grid grid-cols-12 items-center gap-4 sm:gap-6">
+            <div className="col-span-12 sm:col-span-7 lg:col-span-7 space-y-2.5 sm:space-y-3">
+              <p className="text-sm sm:text-base font-bold text-white/95 tracking-tight">
+                {activeSlide.greeting}
+              </p>
+
+              <h1 className="text-[26px] sm:text-4xl lg:text-[42px] font-extrabold leading-[1.12] tracking-tight text-white">
+                {activeSlide.titleStart}{' '}
+                <span className="text-[#ffd426]">{activeSlide.highlight}</span>{' '}
+                {activeSlide.titleEnd}
+              </h1>
+
+              <p className="text-xs sm:text-sm font-medium text-indigo-100/92 line-clamp-2 max-w-md leading-relaxed">
+                {activeSlide.subtitle}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2.5 pt-1.5">
+                <button
+                  type="button"
+                  onClick={activeSlide.onCta}
+                  className="h-11 px-5 sm:px-6 rounded-full bg-white text-[#28139e] hover:bg-violet-50 font-extrabold text-xs sm:text-sm shadow-[0_12px_28px_-8px_rgba(12,7,51,0.48)] inline-flex items-center gap-2 cursor-pointer transition active:scale-95"
+                >
+                  <Play className="w-4 h-4 fill-[#5b18e8] text-[#5b18e8]" />
+                  <span>{activeSlide.ctaLabel}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onOpenAskDoubt('type')}
+                  className="h-11 px-4 rounded-full bg-white/14 hover:bg-white/24 border border-white/28 backdrop-blur-xs text-white font-bold text-xs sm:text-sm inline-flex items-center gap-1.5 cursor-pointer transition active:scale-95"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Ask Doubt</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Right-side hero focal illustration (sharp & blended seamlessly) */}
+            <div className="hidden sm:flex sm:col-span-5 lg:col-span-5 justify-end">
+              <div className="animate-float-gentle relative w-48 md:w-56 lg:w-72 aspect-[4/3] rounded-[24px] p-1.5 bg-gradient-to-br from-white/35 via-sky-300/25 to-violet-400/35 shadow-[0_24px_48px_-14px_rgba(10,5,44,0.65)]">
+                <div className="w-full h-full rounded-[19px] overflow-hidden bg-[#1e1268]">
+                  <img
+                    src={activeSlide.image}
+                    alt={activeSlide.alt}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onOpenAskDoubt('type')}
-          className="h-10 px-4 rounded-xl btn-edunova text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-4 h-4 stroke-[2.25]" />
-          <span>Ask Doubt</span>
-        </button>
-      </header>
-
-      {/* 2. FOCUSED GRADIENT HERO CARD */}
-      <section className="relative overflow-hidden rounded-3xl hero-edunova text-white p-5 sm:p-7">
-        {/* Crisp decorative diagonal light sheen */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -top-24 -right-16 w-72 h-72 rounded-full bg-cyan-300/20"
-        />
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -bottom-28 -left-16 w-64 h-64 rounded-full bg-fuchsia-400/20"
-        />
-        <div className="relative z-10 grid md:grid-cols-12 items-center gap-5">
-          <div className="md:col-span-8 space-y-2.5">
-            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-white/90">
-              {activeLiveClass ? (
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="relative flex h-2 w-2">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-300 opacity-90" />
-                    <span className="relative inline-flex rounded-full h-2 w-2 bg-rose-500" />
-                  </span>
-                  Live Now
-                </span>
-              ) : (
-                <span>
-                  {upcomingLiveClasses[0]
-                    ? 'Next Live Class'
-                    : recentDoubt
-                    ? 'Continue Learning'
-                    : 'Ready To Learn'}
-                </span>
-              )}
-              {activeLiveClass?.subjectName && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>{activeLiveClass.subjectName}</span>
-                </>
-              )}
-            </div>
-
-            <h2 className="text-xl sm:text-3xl font-bold text-white leading-snug line-clamp-2">
-              {activeLiveClass
-                ? activeLiveClass.title
-                : upcomingLiveClasses[0]
-                ? upcomingLiveClasses[0].title
-                : recentDoubt
-                ? recentDoubt.subjectName
-                : 'Focus on Your Next Chapter'}
-            </h2>
-
-            <p className="text-xs sm:text-sm text-white/90 line-clamp-2 max-w-lg leading-relaxed">
-              {activeLiveClass
-                ? `Faculty: ${activeLiveClass.teacherName} · Tap to join the interactive classroom`
-                : upcomingLiveClasses[0]
-                ? `Faculty: ${upcomingLiveClasses[0].teacherName} · ${formatScheduledTime(upcomingLiveClasses[0].scheduledStartAt)}`
-                : recentDoubt
-                ? recentDoubt.chapterTitle || recentDoubt.questionText
-                : 'Ask doubts, practice active-recall flashcards and quizzes, or review clear step-by-step explanations.'}
-            </p>
-
-            {/* Luminous Progress Track */}
-            <div className="flex items-center gap-3 pt-1 max-w-xs">
-              <div className="flex-1 h-2 bg-white/28 rounded-full overflow-hidden backdrop-blur-xs">
-                <div
-                  className="h-full bg-white rounded-full shadow-[0_0_12px_rgba(255,255,255,0.75)] transition-all duration-700"
-                  style={{ width: `${Math.max(8, heroProgress)}%` }}
-                />
-              </div>
-              <span className="text-xs font-extrabold text-white tabular-nums">
-                {activeLiveClass ? 'LIVE' : `${heroProgress}%`}
-              </span>
-            </div>
-
-            {/* Glossy Action Buttons */}
-            <div className="flex flex-wrap items-center gap-2.5 pt-2">
-              {activeLiveClass ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onOpenLiveClass ? onOpenLiveClass(activeLiveClass) : onNavigateTab('live')
-                  }
-                  className="h-10 px-5 rounded-full bg-white text-blue-700 hover:bg-sky-50 font-bold text-xs shadow-[0_10px_24px_-6px_rgba(15,23,42,0.28)] flex items-center gap-2 transition-all cursor-pointer active:scale-95"
-                >
-                  <Radio className="w-4 h-4 text-rose-500" />
-                  <span>Join Live Class</span>
-                </button>
-              ) : upcomingLiveClasses[0] ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onOpenLiveClass ? onOpenLiveClass(upcomingLiveClasses[0]) : onNavigateTab('live')
-                  }
-                  className="h-10 px-5 rounded-full bg-white/22 hover:bg-white/32 backdrop-blur-md text-white font-bold text-xs border border-white/35 shadow-md flex items-center gap-2 transition-all cursor-pointer active:scale-95"
-                >
-                  <Play className="w-3.5 h-3.5 fill-white" />
-                  <span>Open Session</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => (recentDoubt ? onOpenDoubt(recentDoubt) : onNavigateTab('ai'))}
-                  className="h-10 px-5 rounded-full bg-gradient-to-r from-[#5a6fff] to-[#7f5bff] hover:brightness-110 text-white font-bold text-xs border border-white/35 shadow-[0_10px_24px_-6px_rgba(56,42,168,0.55)] flex items-center gap-2 transition-all cursor-pointer active:scale-95"
-                >
-                  <Play className="w-3.5 h-3.5 fill-white" />
-                  <span>{recentDoubt ? 'Resume Doubt' : 'Resume Learning'}</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => onNavigateTab('learn')}
-                className="h-10 px-4 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-md text-white font-semibold text-xs border border-white/28 transition-all cursor-pointer active:scale-95"
-              >
-                Browse Notes
-              </button>
-            </div>
-          </div>
-
-          {/* Razor-Sharp 3D Atom + Notebook Visual (zero rotation/blur distortion) */}
-          <div className="hidden sm:flex md:col-span-4 justify-end">
-            <div className="relative w-44 md:w-52 lg:w-60 aspect-[4/3] rounded-2xl overflow-hidden shadow-[0_18px_36px_-12px_rgba(15,23,42,0.45)] ring-1 ring-white/35 transition-transform duration-200 hover:-translate-y-1">
-              <img
-                src={heroAtom3d}
-                alt="Study notebook and atom orbit"
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
-              />
-            </div>
-          </div>
+        {/* Carousel Indicator Dots matching reference */}
+        <div className="flex items-center justify-center gap-1.5" role="tablist" aria-label="Featured slides">
+          {heroSlides.map((_, idx) => (
+            <button
+              key={idx}
+              type="button"
+              role="tab"
+              aria-selected={heroSlide === idx}
+              aria-label={`Slide ${idx + 1}`}
+              onClick={() => setHeroSlide(idx)}
+              className={`h-1.5 rounded-full transition-all duration-300 cursor-pointer ${
+                heroSlide === idx
+                  ? 'w-6 bg-[#5b18e8] dark:bg-[#a78bfa]'
+                  : 'w-1.5 bg-violet-200 dark:bg-violet-800 hover:bg-violet-400'
+              }`}
+            />
+          ))}
         </div>
       </section>
 
-      {/* 3. LIVE CLASS OR MISCONCEPTION ALERT STRIP */}
+      {/* 2. FIVE PASTEL QUICK ACTION TILES IN ONE UNIFIED WHITE CARD ROW */}
+      <section className="glass-panel rounded-[26px] p-2.5 sm:p-3.5">
+        <div className="grid grid-cols-5 gap-1.5 sm:gap-3">
+          {quickActions.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.label}
+                type="button"
+                onClick={item.onClick}
+                className={`group rounded-2xl py-3 px-1 sm:py-4 sm:px-2 flex flex-col items-center justify-center gap-1.5 sm:gap-2 text-center cursor-pointer transition-transform duration-150 hover:-translate-y-0.5 active:scale-95 min-h-[78px] sm:min-h-[96px] ${item.tileBg}`}
+              >
+                <Icon
+                  className={`w-6 h-6 sm:w-7 sm:h-7 ${item.iconColor} transition-transform group-hover:scale-110 ${
+                    item.fillIcon ? 'fill-current' : 'stroke-[2.2]'
+                  }`}
+                />
+                <span className="text-[10.5px] sm:text-xs font-extrabold text-slate-900 dark:text-white leading-[1.18] whitespace-pre-line">
+                  {item.shortLabel}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* 3. MISCONCEPTION ALERT (only shown when real unresolved mistakes exist) */}
       {unresolvedMistakes.length > 0 && (
         <section
           onClick={() => onOpenAITutor(undefined, 'mistakes')}
-          className="glass-panel card-3d-hover rounded-2xl p-4 flex items-center justify-between gap-4 cursor-pointer border-amber-300/60 dark:border-amber-700/50"
+          className="glass-panel card-3d-hover rounded-3xl p-4 flex items-center justify-between gap-4 cursor-pointer border-amber-300/70 dark:border-amber-700/50"
         >
           <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-amber-400 to-orange-500 text-white flex items-center justify-center shrink-0 shadow-[0_8px_18px_-6px_rgba(245,158,11,0.55)]">
+            <div className="w-11 h-11 rounded-2xl bg-[#fff0e1] dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
               <Lightbulb className="w-5 h-5" />
             </div>
             <div className="min-w-0 space-y-0.5">
               <p className="text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400 tabular-nums">
-                {unresolvedMistakes.length} Misconception{unresolvedMistakes.length > 1 ? 's' : ''} Detected
+                {unresolvedMistakes.length} Misconception{unresolvedMistakes.length > 1 ? 's' : ''} To Clear
               </p>
               <h4 className="text-sm font-bold text-slate-900 dark:text-white truncate">
                 {unresolvedMistakes[0].question}
               </h4>
             </div>
           </div>
-          <span className="h-9 px-3.5 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 text-white text-xs font-bold inline-flex items-center gap-1 shrink-0 shadow-sm">
+          <span className="h-9 px-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold inline-flex items-center gap-1 shrink-0 shadow-xs">
             Review
             <ChevronRight className="w-3.5 h-3.5" />
           </span>
         </section>
       )}
 
-      {/* 4. QUICK ACTIONS — Crisp 1024px 3D Glassmorphic Tiles (Zero pixelation or zoom crop) */}
-      <section className="space-y-3.5">
-        <div className="flex items-center justify-between px-0.5">
-          <h3 className="text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
-            Quick Actions
-          </h3>
-          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-            Instant study tools
-          </span>
-        </div>
-
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-3.5">
-          {[
-            {
-              title: 'AI Tutor',
-              subtitle: 'Smart companion',
-              img: iconAiTutor,
-              ring: 'ring-violet-200/80 dark:ring-violet-500/30',
-              tint: 'hover:bg-gradient-to-br hover:from-white hover:to-violet-50/80 dark:hover:from-slate-900 dark:hover:to-violet-950/40',
-              glow: 'group-hover:text-violet-600 dark:group-hover:text-violet-300',
-              onClick: () => onNavigateTab('ai'),
-            },
-            {
-              title: 'Doubts',
-              subtitle: 'Ask faculty live',
-              img: iconDoubts,
-              ring: 'ring-sky-200/80 dark:ring-sky-500/30',
-              tint: 'hover:bg-gradient-to-br hover:from-white hover:to-sky-50/80 dark:hover:from-slate-900 dark:hover:to-sky-950/40',
-              glow: 'group-hover:text-blue-600 dark:group-hover:text-sky-300',
-              onClick: () => onNavigateTab('doubts'),
-            },
-            {
-              title: 'Tests',
-              subtitle: 'Practice quizzes',
-              img: iconTests,
-              ring: 'ring-indigo-200/80 dark:ring-indigo-500/30',
-              tint: 'hover:bg-gradient-to-br hover:from-white hover:to-indigo-50/80 dark:hover:from-slate-900 dark:hover:to-indigo-950/40',
-              glow: 'group-hover:text-indigo-600 dark:group-hover:text-indigo-300',
-              onClick: () => onOpenAITutor(undefined, 'quiz'),
-            },
-            {
-              title: 'Notes',
-              subtitle: 'Study library',
-              img: iconNotes,
-              ring: 'ring-amber-200/80 dark:ring-amber-500/30',
-              tint: 'hover:bg-gradient-to-br hover:from-white hover:to-amber-50/70 dark:hover:from-slate-900 dark:hover:to-amber-950/30',
-              glow: 'group-hover:text-amber-600 dark:group-hover:text-amber-300',
-              onClick: () => onNavigateTab('learn'),
-            },
-          ].map((item) => (
-            <button
-              key={item.title}
-              type="button"
-              onClick={item.onClick}
-              className={`group glass-panel card-3d-hover rounded-2xl p-3 sm:p-4 flex items-center gap-3 text-left cursor-pointer ${item.tint}`}
-            >
-              <div className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl overflow-hidden shrink-0 ring-1 shadow-sm ${item.ring}`}>
-                <img
-                  src={item.img}
-                  alt={item.title}
-                  className="w-full h-full object-cover"
-                />
-              </div>
-              <div className="min-w-0 flex-1">
-                <h4 className={`font-extrabold text-sm sm:text-base text-slate-900 dark:text-white transition-colors truncate ${item.glow}`}>
-                  {item.title}
-                </h4>
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                  {item.subtitle}
-                </p>
-              </div>
-              <ChevronRight className="w-4 h-4 text-slate-300 dark:text-slate-600 group-hover:text-blue-500 dark:group-hover:text-sky-400 group-hover:translate-x-0.5 transition-transform shrink-0 hidden sm:block" />
-            </button>
-          ))}
-        </div>
-
-        {/* Connected Study Snapshot — 1 unified glass bar linking every study area */}
-        <div className="glass-panel rounded-2xl grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-200/60 dark:divide-indigo-300/12 overflow-hidden tabular-nums">
-          <button
-            type="button"
-            onClick={() => onNavigateTab('live')}
-            className="p-3.5 sm:p-4 text-left hover:bg-white/60 dark:hover:bg-slate-800/40 transition-colors cursor-pointer group"
-          >
-            <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
-              Live &amp; Upcoming
-            </span>
-            <span className="mt-0.5 flex items-baseline justify-between gap-2">
-              <span className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">
-                {activeLiveClass ? 1 + upcomingLiveClasses.length : upcomingLiveClasses.length}
-              </span>
-              <span className="text-[11px] font-semibold text-blue-600 dark:text-sky-400 group-hover:translate-x-0.5 transition-transform">
-                Open →
-              </span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onNavigateTab('doubts')}
-            className="p-3.5 sm:p-4 text-left hover:bg-white/60 dark:hover:bg-slate-800/40 transition-colors cursor-pointer group"
-          >
-            <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
-              Doubts Solved
-            </span>
-            <span className="mt-0.5 flex items-baseline justify-between gap-2">
-              <span className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">
-                {stats.doubtsSolved}/{stats.doubtsAsked}
-              </span>
-              <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                {resolutionPercent}%
-              </span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onNavigateTab('learn')}
-            className="p-3.5 sm:p-4 text-left hover:bg-white/60 dark:hover:bg-slate-800/40 transition-colors cursor-pointer group"
-          >
-            <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
-              Library Items
-            </span>
-            <span className="mt-0.5 flex items-baseline justify-between gap-2">
-              <span className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">
-                {materialsCount}
-              </span>
-              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                {subjectFoldersCount} subj
-              </span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onOpenAITutor(undefined, 'quiz')}
-            className="p-3.5 sm:p-4 text-left hover:bg-white/60 dark:hover:bg-slate-800/40 transition-colors cursor-pointer group"
-          >
-            <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-400">
-              Quizzes &amp; Cards
-            </span>
-            <span className="mt-0.5 flex items-baseline justify-between gap-2">
-              <span className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white">
-                {stats.quizzesAttempted}
-              </span>
-              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                {stats.flashcardsReviewed} cards
-              </span>
-            </span>
-          </button>
-        </div>
-      </section>
-
-      {/* 5. MAIN 2-COLUMN WORKSPACE: Recent Doubts + Live Schedule */}
-      <div className="grid lg:grid-cols-12 gap-5 items-start">
-        {/* LEFT: Recent Doubts */}
-        <div className="lg:col-span-7 space-y-5">
-          {/* Recent Doubts List */}
-          <section className="glass-panel rounded-[26px] overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200/60 dark:border-indigo-300/10 flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">Recent Doubts</h3>
-                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
-                  {studentDoubts.length} question{studentDoubts.length === 1 ? '' : 's'} asked
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => onNavigateTab('doubts')}
-                className="text-xs font-bold text-blue-600 dark:text-sky-400 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
-              >
-                <span>Open Doubts</span>
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
+      {/* 4. MAIN REFERENCE CARDS GRID (Stacked cleanly on mobile, balanced 2-col on desktop) */}
+      <div className="grid lg:grid-cols-12 gap-4 sm:gap-5 items-stretch">
+        {/* UPCOMING LIVE CLASS CARD */}
+        <section className="lg:col-span-7 glass-panel rounded-[26px] p-4 sm:p-5 flex flex-col justify-between gap-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {activeLiveClass ? (
+                <span className="relative flex h-2.5 w-2.5 shrink-0">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-85" />
+                  <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500" />
+                </span>
+              ) : (
+                <Radio className="w-4 h-4 text-[#6d1cf5] dark:text-violet-400 shrink-0" />
+              )}
+              <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
+                {activeLiveClass ? 'Live Class Happening Now' : 'Upcoming Live Class'}
+              </h2>
             </div>
 
-            {studentDoubts.length === 0 ? (
-              <div className="p-8 text-center space-y-2.5">
-                <p className="text-sm font-bold text-slate-900 dark:text-white">No doubts yet</p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
-                  Upload a photo or type any question to get step-by-step help from your faculty.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => onOpenAskDoubt('type')}
-                  className="mt-1 h-9 px-4 rounded-xl btn-edunova text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Ask First Doubt</span>
-                </button>
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-200/60 dark:divide-indigo-300/10">
-                {studentDoubts.slice(0, 4).map((doubt) => {
-                  const solved = doubt.status === 'solved';
-                  return (
-                    <button
-                      key={doubt.id}
-                      type="button"
-                      onClick={() => onOpenDoubt(doubt)}
-                      className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-blue-50/50 dark:hover:bg-indigo-950/30 transition text-left cursor-pointer"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                          {doubt.questionText || doubt.topicTitle || doubt.chapterTitle}
-                        </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                          {doubt.subjectName}
-                          {doubt.chapterTitle ? ` · ${doubt.chapterTitle}` : ''} · {timeAgoLabel(doubt.createdAt)}
-                        </p>
-                      </div>
-                      <span
-                        className={`inline-flex items-center gap-1 text-xs font-semibold shrink-0 whitespace-nowrap ${
-                          solved
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-amber-700 dark:text-amber-400'
-                        }`}
-                      >
-                        {solved ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Clock className="w-3.5 h-3.5" />}
-                        {solved ? 'Solved' : 'Pending'}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('live')}
+              className="text-xs sm:text-sm font-bold text-[#5b18e8] dark:text-violet-300 hover:underline inline-flex items-center gap-1 cursor-pointer shrink-0"
+            >
+              <span>View Details</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
 
-        {/* RIGHT: Live Schedule */}
-        <div className="lg:col-span-5 space-y-5">
-          {/* Live Schedule Card */}
-          <section className="glass-panel rounded-[26px] overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200/60 dark:border-indigo-300/10 flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">Live Schedule</h3>
-                <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  Upcoming broadcasts &amp; classes
+          {featuredClass ? (
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3.5 sm:gap-4">
+              {/* Thumbnail */}
+              <div className="relative w-full sm:w-44 h-28 rounded-2xl overflow-hidden shrink-0 bg-gradient-to-br from-[#3a1fd6] to-[#6d1cf5] shadow-md">
+                <img
+                  src={focusBanner}
+                  alt={featuredClass.title}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover opacity-85"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-[#1f0e8a]/80 via-transparent to-transparent" />
+                {isClassStreaming(featuredClass) && (
+                  <span className="absolute top-2.5 left-2.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-extrabold tracking-wide shadow-sm">
+                    <Radio className="w-3 h-3" />
+                    LIVE
+                  </span>
+                )}
+              </div>
+
+              {/* Details */}
+              <div className="flex-1 min-w-0 space-y-1.5">
+                <h3 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white leading-snug truncate">
+                  {featuredClass.subjectName || 'Live Classroom'}
+                </h3>
+                <p className="text-xs sm:text-sm font-medium text-slate-600 dark:text-slate-300 line-clamp-1">
+                  {featuredClass.title}
                 </p>
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-violet-200/85 pt-0.5">
+                  <Calendar className="w-4 h-4 text-[#6d1cf5] dark:text-violet-400 shrink-0" />
+                  <span className="truncate">
+                    {isClassStreaming(featuredClass)
+                      ? `Streaming • ${featuredClass.teacherName}`
+                      : formatScheduledTime(featuredClass.scheduledStartAt)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Join Live Button */}
+              <button
+                type="button"
+                onClick={() => (onOpenLiveClass ? onOpenLiveClass(featuredClass) : onNavigateTab('live'))}
+                className="h-11 px-5 rounded-2xl btn-edunova text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer whitespace-nowrap"
+              >
+                <Radio className="w-4 h-4" />
+                <span>{isClassStreaming(featuredClass) ? 'Join Live' : 'Open Class'}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-2xl bg-[#f6f4ff] dark:bg-violet-950/35 border border-violet-100 dark:border-violet-800/40 p-4">
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="w-12 h-12 rounded-2xl bg-[#efeaff] dark:bg-violet-900/60 text-[#6d1cf5] dark:text-violet-300 flex items-center justify-center shrink-0">
+                  <Calendar className="w-6 h-6" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-extrabold text-slate-900 dark:text-white">
+                    No upcoming live class scheduled
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Catch up on past recordings or practice notes in your library.
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => onNavigateTab('live')}
-                className="text-xs font-bold text-blue-600 dark:text-sky-400 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                className="h-10 px-4 rounded-xl btn-edunova text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
               >
-                <span>All</span>
-                <ChevronRight className="w-3.5 h-3.5" />
+                <span>Open Live Hub</span>
               </button>
             </div>
+          )}
+        </section>
 
-            {scheduleList.length === 0 ? (
-              <div className="p-6 text-center space-y-1.5">
-                <Calendar className="w-5 h-5 text-blue-400 mx-auto" />
-                <p className="text-sm font-bold text-slate-900 dark:text-white">No live classes right now</p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Check recordings or join when your faculty goes live.
+        {/* YOUR PROGRESS BANNER (Matching deep royal purple card with Trophy!) */}
+        <section className="lg:col-span-5 relative overflow-hidden rounded-[26px] progress-banner-edunova text-white p-5 sm:p-6 flex flex-col justify-between gap-4">
+          <div className="flex items-center gap-2 text-white/95">
+            <BarChart3 className="w-5 h-5 text-white" />
+            <h2 className="text-base sm:text-lg font-extrabold tracking-tight">Your Progress</h2>
+          </div>
+
+          <div className="flex items-center gap-4 sm:gap-5">
+            {/* Left Percentage & Progress Bar */}
+            <div className="flex-1 min-w-0 space-y-2">
+              <div>
+                <div className="text-4xl sm:text-[42px] font-black leading-none tracking-tight tabular-nums">
+                  {overallCompletion}%
+                </div>
+                <p className="text-xs font-medium text-indigo-100/90 mt-1">
+                  Overall Completion
                 </p>
               </div>
-            ) : (
-              <div className="divide-y divide-slate-200/60 dark:divide-indigo-300/10">
-                {scheduleList.map((cls) => {
-                  const streaming = isClassStreaming(cls);
-                  return (
-                    <button
-                      key={cls.id}
-                      type="button"
-                      onClick={() => (onOpenLiveClass ? onOpenLiveClass(cls) : onNavigateTab('live'))}
-                      className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-blue-50/50 dark:hover:bg-indigo-950/30 transition text-left cursor-pointer"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-sm font-bold text-slate-900 dark:text-white truncate">{cls.title}</p>
-                        <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                          {cls.subjectName || (cls as any).subject} · {cls.teacherName}
-                        </p>
-                      </div>
-                      <span
-                        className={`text-xs font-semibold shrink-0 whitespace-nowrap tabular-nums ${
-                          streaming
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-blue-600 dark:text-sky-400'
-                        }`}
-                      >
-                        {streaming ? 'Live Now' : formatScheduledTime(cls.scheduledStartAt)}
-                      </span>
-                    </button>
-                  );
-                })}
+              <div className="w-full h-2.5 rounded-full bg-white/25 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-[#a78bfa] via-white to-[#ffffff] transition-all duration-700"
+                  style={{ width: `${Math.max(4, overallCompletion)}%` }}
+                />
               </div>
-            )}
-          </section>
-        </div>
+            </div>
+
+            {/* Subtle vertical divider */}
+            <div aria-hidden="true" className="w-px self-stretch bg-white/22 shrink-0" />
+
+            {/* Right Golden Trophy & Real Highlight Stat */}
+            <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+              <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-[#ffd426]/18 border border-[#ffd426]/35 flex items-center justify-center shadow-[0_0_24px_rgba(255,212,38,0.28)]">
+                <Trophy className="w-6 h-6 sm:w-7 sm:h-7 text-[#ffd426] fill-[#ffd426]/25" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-base sm:text-lg font-extrabold leading-tight whitespace-nowrap tabular-nums">
+                  {highlightStat.top}{' '}
+                  <span className="text-[#ffd426]">{highlightStat.accent}</span>
+                </div>
+                <p className="text-[11px] font-medium text-indigo-100/85 leading-snug">
+                  {highlightStat.sub}
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* 5. CONTINUE LEARNING CARD + RECENT DOUBTS */}
+      <div className="grid lg:grid-cols-12 gap-4 sm:gap-5 items-start">
+        {/* CONTINUE LEARNING CARD (Matches reference layout cleanly) */}
+        <section className="lg:col-span-5 glass-panel rounded-[26px] p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <BookOpen className="w-5 h-5 text-[#6d1cf5] dark:text-violet-400" />
+              <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white tracking-tight">
+                Continue Learning
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('learn')}
+              className="text-xs sm:text-sm font-bold text-[#5b18e8] dark:text-violet-300 hover:underline inline-flex items-center gap-1 cursor-pointer"
+            >
+              <span>See All</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => (recentDoubt ? onOpenDoubt(recentDoubt) : onNavigateTab('learn'))}
+            className="w-full flex items-center gap-3.5 text-left group cursor-pointer"
+          >
+            <div className="w-24 sm:w-28 h-20 rounded-2xl overflow-hidden shrink-0 bg-[#1e1268] shadow-sm">
+              <img
+                src={heroAtom3d}
+                alt="Current subject"
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+              />
+            </div>
+
+            <div className="flex-1 min-w-0 space-y-2">
+              <div>
+                <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+                  {recentDoubt ? recentDoubt.subjectName : 'Study Library'}
+                </h3>
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                  {recentDoubt
+                    ? recentDoubt.chapterTitle || recentDoubt.questionText
+                    : `${materialsCount} study files across ${subjectFoldersCount} subjects`}
+                </p>
+              </div>
+              <div className="flex items-center gap-2.5">
+                <div className="flex-1 h-2 rounded-full bg-violet-100 dark:bg-violet-950 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[#4b1fe0] to-[#8420ff] transition-all duration-500"
+                    style={{ width: `${Math.max(8, resolutionPercent || overallCompletion)}%` }}
+                  />
+                </div>
+                <span className="text-[11px] font-bold text-slate-600 dark:text-violet-200 whitespace-nowrap tabular-nums">
+                  {stats.doubtsAsked > 0 ? `${resolutionPercent}%` : `${overallCompletion}%`} Complete
+                </span>
+              </div>
+            </div>
+
+            <div className="w-9 h-9 rounded-full bg-[#efeaff] dark:bg-violet-900/60 text-[#5b18e8] dark:text-violet-200 group-hover:bg-[#5b18e8] group-hover:text-white flex items-center justify-center shrink-0 transition-colors">
+              <ArrowRight className="w-4 h-4" />
+            </div>
+          </button>
+        </section>
+
+        {/* RECENT DOUBTS LIST */}
+        <section className="lg:col-span-7 glass-panel rounded-[26px] overflow-hidden">
+          <div className="px-5 py-4 border-b border-violet-100/80 dark:border-violet-500/15 flex items-center justify-between">
+            <div>
+              <h2 className="text-base font-extrabold text-slate-900 dark:text-white">Recent Doubts</h2>
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                {studentDoubts.length} question{studentDoubts.length === 1 ? '' : 's'} asked
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('doubts')}
+              className="text-xs font-bold text-[#5b18e8] dark:text-violet-300 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+            >
+              <span>Open Doubts</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {studentDoubts.length === 0 ? (
+            <div className="p-6 text-center space-y-2.5">
+              <p className="text-sm font-bold text-slate-900 dark:text-white">No doubts asked yet</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
+                Snap a photo or type any question for clear step-by-step faculty guidance.
+              </p>
+              <button
+                type="button"
+                onClick={() => onOpenAskDoubt('type')}
+                className="mt-1 h-9 px-4 rounded-xl btn-edunova text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Ask First Doubt</span>
+              </button>
+            </div>
+          ) : (
+            <div className="divide-y divide-violet-100/70 dark:divide-violet-500/12">
+              {studentDoubts.slice(0, 3).map((doubt) => {
+                const solved = doubt.status === 'solved';
+                return (
+                  <button
+                    key={doubt.id}
+                    type="button"
+                    onClick={() => onOpenDoubt(doubt)}
+                    className="w-full px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-violet-50/55 dark:hover:bg-violet-950/30 transition text-left cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        {doubt.questionText || doubt.topicTitle || doubt.chapterTitle}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                        {doubt.subjectName}
+                        {doubt.chapterTitle ? ` • ${doubt.chapterTitle}` : ''} • {timeAgoLabel(doubt.createdAt)}
+                      </p>
+                    </div>
+                    <span
+                      className={`inline-flex items-center gap-1 text-xs font-bold shrink-0 whitespace-nowrap ${
+                        solved
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-amber-700 dark:text-amber-400'
+                      }`}
+                    >
+                      {solved ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Clock className="w-3.5 h-3.5" />}
+                      {solved ? 'Solved' : 'Pending'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
       </div>
     </div>
   );

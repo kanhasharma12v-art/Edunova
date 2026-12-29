@@ -471,7 +471,10 @@ function convertLatexFragment(raw: string): string {
   return s;
 }
 
-export function humanizeAIText(input: string | null | undefined): string {
+function normalizeAcademicSymbols(
+  input: string | null | undefined,
+  options: { preserveRichMarkdown: boolean }
+): string {
   if (!input || typeof input !== 'string') return '';
 
   let s = input.replace(/\r\n/g, '\n');
@@ -492,7 +495,6 @@ export function humanizeAIText(input: string | null | undefined): string {
       /[\\^_{}=×÷±<>≈≠≤≥√]/.test(trimmed) ||
       /^[a-zA-Z0-9+\-*/().\s,]+$/.test(trimmed);
     if (!looksLikeMath) return match;
-    // Skip pure numbers with currency context like "$5 to $"
     if (/^\d[\d.,]*\s+(to|and|or|per)\b/i.test(trimmed)) return match;
     return convertLatexFragment(trimmed);
   });
@@ -501,7 +503,6 @@ export function humanizeAIText(input: string | null | undefined): string {
   if (/\\[a-zA-Z]+|\^\{|_\{|\^[0-9-]/.test(s)) {
     s = convertLatexFragment(s);
   } else {
-    // Still convert simple chemical/physics subscripts & superscripts cleanly
     s = s.replace(/\^(-?\d+)(?![a-zA-Z0-9])/g, (_m, exp) => toSuperscript(exp) ?? `^${exp}`);
     s = s.replace(/([A-Z][a-z]?)_(\d+)(?![a-z_])/g, (_m, el, d) => {
       const mapped = toSubscript(d);
@@ -513,50 +514,64 @@ export function humanizeAIText(input: string | null | undefined): string {
     });
   }
 
-  // 5. Convert inline chemical formulas like H2O? Only explicit _ syntax is safe so we don't break room codes/IDs.
-  // Convert remaining common superscript words/powers: x^2, s^2, m/s^2, 10^8
+  // 5. Convert remaining common superscript words/powers: x^2, s^2, m/s^2, 10^8
   s = s.replace(/([a-zA-Z0-9)])\^(-?\d+|[nxy])/g, (_m, base, exp) => {
     const sup = toSuperscript(exp);
     return sup ? `${base}${sup}` : `${base}^${exp}`;
   });
 
-  // 6. Convert Markdown headings (#, ##, ###) to clean plain headings
-  s = s.replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*$/gm, '$1');
+  if (!options.preserveRichMarkdown) {
+    // 6. Convert Markdown headings (#, ##, ###) to clean plain headings
+    s = s.replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*$/gm, '$1');
 
-  // 7. Convert Markdown horizontal rules to clean subtle line
-  s = s.replace(/^[ \t]*[-*_]{3,}[ \t]*$/gm, '');
+    // 7. Convert Markdown horizontal rules to clean subtle line
+    s = s.replace(/^[ \t]*[-*_]{3,}[ \t]*$/gm, '');
 
-  // 8. Convert Markdown bullet prefixes (* item / - item) to human bullets (• item)
-  s = s.replace(/^([ \t]*)[*-][ \t]+/gm, '$1• ');
+    // 8. Convert Markdown bullet prefixes (* item / - item) to human bullets (• item)
+    s = s.replace(/^([ \t]*)[*-][ \t]+/gm, '$1• ');
 
-  // 9. Strip inline backticks (`code`)
-  s = s.replace(/`([^`\n]+)`/g, '$1');
+    // 9. Strip inline backticks (`code`)
+    s = s.replace(/`([^`\n]+)`/g, '$1');
 
-  // 10. Strip bold/italic markdown markers (**bold**, __bold__, *italic*)
-  s = s.replace(/\*\*([^*\n]+)\*\*/g, '$1');
-  s = s.replace(/__([^_\n]+)__/g, '$1');
-  s = s.replace(/(?<!\w)\*([^*\n]+)\*(?!\w)/g, '$1');
+    // 10. Strip bold/italic markdown markers (**bold**, __bold__, *italic*)
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, '$1');
+    s = s.replace(/__([^_\n]+)__/g, '$1');
+    s = s.replace(/(?<!\w)\*([^*\n]+)\*(?!\w)/g, '$1');
+  } else {
+    // Strip inline backticks while preserving Markdown tables, headings (#), bullets, and **bold**
+    s = s.replace(/`([^`\n]+)`/g, '$1');
+    // Convert leading "* " bullets to "- " so * doesn't collide with bold/italic heuristics
+    s = s.replace(/^([ \t]*)\*[ \t]+/gm, '$1- ');
+  }
 
   // 11. Convert ASCII comparison/arrow/math symbols to human textbook symbols
-  s = s.replace(/<->/g, '↔');
-  s = s.replace(/<=>/g, '⇔');
-  s = s.replace(/-->/g, '→');
-  s = s.replace(/->/g, '→');
-  s = s.replace(/=>/g, '⇒');
-  s = s.replace(/<=/g, '≤');
-  s = s.replace(/>=/g, '≥');
-  s = s.replace(/!=/g, '≠');
-  s = s.replace(/\+\/-/g, '±');
-  s = s.replace(/\+-/g, '±');
-
-  // Multiplication asterisk between numbers, closing paren, or math variables
-  s = s.replace(/(\d|\))\s*\*\s*(\d|\(|[a-zA-Z√πθ])/g, '$1 × $2');
-  s = s.replace(/\b([a-zA-Z])\s*\*\s*([a-zA-Z0-9(])/g, '$1 × $2');
-
-  // 12. Normalize common simple fractions in spaced expressions (e.g. " 1/2 " -> " ½ ")
-  s = s.replace(/(^|[\s(=])(1\/2|1\/3|2\/3|1\/4|3\/4)(?=[\s),.]|$)/g, (_m, lead, frac) => {
-    return `${lead}${SIMPLE_FRACTIONS[frac] || frac}`;
+  // Protect Markdown table separator lines (| :--- | :---: | --- |) before replacing "--" / "<->"
+  const lines = s.split('\n').map((line) => {
+    const trimmedLine = line.trim();
+    const isTableSeparator =
+      trimmedLine.startsWith('|') && /^\|[\s:|-]+\|?$/.test(trimmedLine) && trimmedLine.includes('-');
+    if (isTableSeparator) {
+      return line;
+    }
+    let out = line;
+    out = out.replace(/<->/g, '↔');
+    out = out.replace(/<=>/g, '⇔');
+    out = out.replace(/-->/g, '→');
+    out = out.replace(/->/g, '→');
+    out = out.replace(/=>/g, '⇒');
+    out = out.replace(/<=/g, '≤');
+    out = out.replace(/>=/g, '≥');
+    out = out.replace(/!=/g, '≠');
+    out = out.replace(/\+\/-/g, '±');
+    out = out.replace(/\+-/g, '±');
+    out = out.replace(/(\d|\))\s*\*\s*(\d|\(|[a-zA-Z√πθ])/g, '$1 × $2');
+    out = out.replace(/\b([a-zA-Z])\s*\*\s*([a-zA-Z0-9(])/g, '$1 × $2');
+    out = out.replace(/(^|[\s(=|])(1\/2|1\/3|2\/3|1\/4|3\/4)(?=[\s),.|]|$)/g, (_m, lead, frac) => {
+      return `${lead}${SIMPLE_FRACTIONS[frac] || frac}`;
+    });
+    return out;
   });
+  s = lines.join('\n');
 
   // 13. Clean up accidental spaces before punctuation & excessive blank lines
   s = s.replace(/[ \t]+\n/g, '\n');
@@ -564,4 +579,12 @@ export function humanizeAIText(input: string | null | undefined): string {
   s = s.replace(/[ \t]{2,}/g, (match) => (match.length > 4 ? '  ' : match));
 
   return s.trim();
+}
+
+export function humanizeAIText(input: string | null | undefined): string {
+  return normalizeAcademicSymbols(input, { preserveRichMarkdown: false });
+}
+
+export function humanizeAIRichText(input: string | null | undefined): string {
+  return normalizeAcademicSymbols(input, { preserveRichMarkdown: true });
 }

@@ -17,6 +17,16 @@ import type {
   LiveClass,
 } from '../src/types/index.ts';
 
+export function canStudentDeleteDoubt(doubtStudentId: string | undefined | null, requesterStudentId: string | undefined | null): boolean {
+  const ownerId = String(doubtStudentId || '').trim();
+  const requesterId = String(requesterStudentId || '').trim();
+  if (!ownerId || !requesterId) return false;
+  if (ownerId === requesterId) return true;
+  const isDemoRequester = requesterId === 'student-demo-101' || requesterId === 'student-user';
+  const isDemoOwner = ownerId === 'student-demo-101' || ownerId === 'student-user';
+  return isDemoRequester && isDemoOwner;
+}
+
 export interface ServerSessionRef {
   token: string;
   role: 'teacher' | 'admin';
@@ -1858,10 +1868,10 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
 
     // Student soft-delete (strictly owner-scoped)
     const studentId = String(body.studentId || '').trim();
+    if (!studentId) {
+      return res.status(400).json({ error: 'Student ID is required.' });
+    }
     if (!doubt) {
-      if (!studentId) {
-        return res.status(400).json({ error: 'Student ID is required.' });
-      }
       doubt = {
         id: doubtId,
         studentId,
@@ -1880,12 +1890,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
       return res.json({ ok: true, id: doubtId, doubt });
     }
 
-    if (
-      studentId &&
-      doubt.studentId !== studentId &&
-      doubt.studentId !== 'student-demo-101' &&
-      doubt.studentId !== 'student-user'
-    ) {
+    if (!canStudentDeleteDoubt(doubt.studentId, studentId)) {
       return res.status(403).json({ error: 'You can only remove your own doubts.' });
     }
 
@@ -2193,6 +2198,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
         details: `Cancelled live class "${cls.title}".`,
       });
       saveStore();
+      onLiveClassesMutated?.();
       return res.json({ success: true, liveClass: cls });
     }
 

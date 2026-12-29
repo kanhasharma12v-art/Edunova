@@ -105,7 +105,10 @@ service cloud.firestore {
       allow create: if isValidId(doubtId) &&
         isSignedIn() &&
         request.resource.data.studentId == request.auth.uid &&
-        isValidShortString(request.resource.data.title, 300);
+        (
+          ('title' in request.resource.data && isValidShortString(request.resource.data.title, 300)) ||
+          ('questionText' in request.resource.data && isValidShortString(request.resource.data.questionText, 3000))
+        );
       allow update: if isValidId(doubtId) && isSignedIn() && (
         isAdmin() ||
         (resource.data.studentId == request.auth.uid &&
@@ -136,7 +139,21 @@ service cloud.firestore {
     // Quizzes collection
     match /quizzes/{quizId} {
       allow read: if isSignedIn();
-      allow create, update, delete: if isValidId(quizId) && (isTeacher() || isAdmin());
+      allow create: if isValidId(quizId) && (
+        isTeacher() ||
+        isAdmin() ||
+        (isSignedIn() &&
+         request.resource.data.source == 'ai' &&
+         request.resource.data.createdBy == request.auth.uid)
+      );
+      allow update: if isValidId(quizId) && (isTeacher() || isAdmin());
+      allow delete: if isValidId(quizId) && (
+        isTeacher() ||
+        isAdmin() ||
+        (isSignedIn() &&
+         resource.data.source == 'ai' &&
+         resource.data.createdBy == request.auth.uid)
+      );
     }
 
     // Quiz Attempts collection

@@ -1,23 +1,29 @@
-import { humanizeAIText } from './humanizeText';
+import { humanizeAIText, humanizeAIRichText } from './humanizeText';
+
+export type TutorMode =
+  | 'general'
+  | 'fast'
+  | 'detailed'
+  | 'summary'
+  | 'summarize'
+  | 'steps'
+  | 'stepwise'
+  | 'calculation'
+  | 'human_calc'
+  | 'explain'
+  | 'simple'
+  | 'example'
+  | 'mistakes'
+  | 'diagnosis'
+  | 'misconception'
+  | 'table'
+  | 'compare'
+  | 'trick'
+  | 'mnemonic';
 
 export interface TutorRequest {
   prompt: string;
-  mode?:
-    | 'general'
-    | 'fast'
-    | 'detailed'
-    | 'summary'
-    | 'summarize'
-    | 'steps'
-    | 'stepwise'
-    | 'calculation'
-    | 'human_calc'
-    | 'explain'
-    | 'simple'
-    | 'example'
-    | 'mistakes'
-    | 'diagnosis'
-    | 'misconception';
+  mode?: TutorMode;
   subject?: string;
   chapter?: string;
   imageBase64?: string;
@@ -76,7 +82,7 @@ export async function askAITutor(params: TutorRequest, signal?: AbortSignal): Pr
     }
 
     const data = await res.json();
-    return humanizeAIText(data.text || 'No response returned from AI Tutor.');
+    return humanizeAIRichText(data.text || 'No response returned from AI Tutor.');
   } catch (error: any) {
     if (error?.name === 'AbortError') {
       throw error;

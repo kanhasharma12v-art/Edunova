@@ -38,6 +38,7 @@
         "assignedTeacherIds": { "type": "array", "description": "IDs of teachers assigned to this doubt" },
         "chapterTitle": { "type": "string", "description": "Chapter name", "maxLength": 150 },
         "topicTitle": { "type": "string", "description": "Topic or subtopic name", "maxLength": 150 },
+        "title": { "type": "string", "description": "Short doubt title or topic summary", "maxLength": 300 },
         "questionText": { "type": "string", "description": "Question statement or description", "maxLength": 3000 },
         "questionImageUrl": { "type": "string", "description": "Optional uploaded question photo URL" },
         "status": { "type": "string", "enum": ["pending", "accepted", "solving", "solved", "closed"], "description": "Doubt resolution status" },
@@ -91,6 +92,8 @@
         "title": { "type": "string", "description": "Quiz title", "maxLength": 200 },
         "subject": { "type": "string", "description": "Subject name", "maxLength": 100 },
         "chapter": { "type": "string", "description": "Chapter name", "maxLength": 100 },
+        "source": { "type": "string", "enum": ["ai", "teacher"], "description": "Quiz origin (AI practice vs teacher test)" },
+        "createdBy": { "type": "string", "description": "Creator user ID or name", "maxLength": 128 },
         "createdAt": { "type": "string", "description": "Creation timestamp" }
       },
       "required": ["id", "title", "subject", "chapter", "createdAt"]

@@ -34,6 +34,7 @@ import {
 import { askAITutor, speakText, stopSpeaking, generateAIQuiz } from '../lib/ai';
 import { startVoiceToTextSession, type VoiceSessionController } from '../lib/speechToText';
 import { humanizeAIText } from '../lib/humanizeText';
+import { RichStudyRenderer } from './RichStudyRenderer';
 import { SUBJECTS } from '../lib/constants';
 import { Doubt, StudyMaterial, Quiz, TopicItem } from '../types';
 import { useAuth } from '../context/AuthContext';
@@ -54,7 +55,7 @@ interface AIDoubtSolverPageProps {
   onOpenQuiz?: (quiz: Quiz) => void;
 }
 
-type SolverMode = 'steps' | 'simple' | 'mistakes' | 'example' | 'summarize';
+type SolverMode = 'steps' | 'table' | 'trick' | 'simple' | 'mistakes' | 'example' | 'summarize';
 
 interface SolvedSession {
   id: string;
@@ -436,6 +437,8 @@ export const AIDoubtSolverPage: React.FC<AIDoubtSolverPageProps> = ({
           <span className="text-indigo-300 font-semibold mr-1 text-[11px]">Explanation Mode:</span>
           {[
             { id: 'steps' as SolverMode, label: 'Step-by-Step Derivation' },
+            { id: 'table' as SolverMode, label: 'Comparison Table' },
+            { id: 'trick' as SolverMode, label: 'Memory Trick' },
             { id: 'simple' as SolverMode, label: 'Explain Simply (Analogy)' },
             { id: 'mistakes' as SolverMode, label: 'Common Exam Traps' },
             { id: 'example' as SolverMode, label: 'Solved Examples' },
@@ -847,8 +850,8 @@ export const AIDoubtSolverPage: React.FC<AIDoubtSolverPageProps> = ({
               )}
 
               {/* Solution Body */}
-              <div className="prose prose-slate max-w-none text-xs sm:text-sm leading-relaxed whitespace-pre-wrap font-sans text-slate-800 bg-slate-50/70 p-5 rounded-2xl border border-slate-200/80">
-                {humanizeAIText(activeSession.solutionText)}
+              <div className="bg-slate-50/70 p-5 rounded-2xl border border-slate-200/80 text-slate-800">
+                <RichStudyRenderer text={activeSession.solutionText} className="text-xs sm:text-sm" />
               </div>
 
               {/* Action Toolbar: Save to Notes, Practice MCQ, Ask Faculty */}
