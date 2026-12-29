@@ -110,15 +110,20 @@ export async function generateAIFlashcards(params: FlashcardGenerationRequest): 
 
     const data = await res.json();
     const cards: GeneratedFlashcard[] = Array.isArray(data.flashcards) ? data.flashcards : [];
-    return cards.map((card) => ({
-      ...card,
-      question: humanizeAIText(card.question),
-      answer: humanizeAIText(card.answer),
-      concept: humanizeAIText(card.concept),
-      stepByStepCalculation: Array.isArray(card.stepByStepCalculation)
-        ? card.stepByStepCalculation.map((s) => humanizeAIText(s))
-        : undefined,
-    }));
+    return cards.map(({ stepByStepCalculation, ...card }) => {
+      const steps = Array.isArray(stepByStepCalculation)
+        ? stepByStepCalculation
+            .filter((s) => typeof s === 'string' && s.trim().length > 0)
+            .map((s) => humanizeAIText(s))
+        : [];
+      return {
+        ...card,
+        question: humanizeAIText(card.question),
+        answer: humanizeAIText(card.answer),
+        concept: humanizeAIText(card.concept),
+        ...(steps.length > 0 ? { stepByStepCalculation: steps } : {}),
+      };
+    });
   } catch (error: any) {
     if (error?.name === 'AbortError') {
       throw new Error('Flashcard request timed out. Please try again.');

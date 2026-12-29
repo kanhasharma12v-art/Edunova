@@ -65,6 +65,7 @@ import { Flashcard, Quiz, QuizAttempt, QuizQuestion, MistakeItem } from '../type
 import { useAuth } from '../context/AuthContext';
 import { TestRunnerPage, TestCompletionResult } from './TestRunnerPage';
 import { CreateCustomTestModal } from './CreateCustomTestModal';
+import { FlashcardsFullScreen } from './FlashcardsFullScreen';
 import tutorBot3d from '../assets/images/edunova_tutor_bot_3d_1797853635708.jpg';
 
 interface Message {
@@ -168,6 +169,7 @@ interface AITutorViewProps {
   flashcards: Flashcard[];
   onCreateFlashcard: (card: Omit<Flashcard, 'id' | 'createdAt'>) => Promise<void>;
   onUpdateFlashcardStatus: (cardId: string, status: 'known' | 'review' | 'bookmarked') => Promise<void>;
+  onDeleteFlashcard?: (cardId: string) => Promise<void> | void;
   quizzes: Quiz[];
   attempts: QuizAttempt[];
   onSaveQuiz: (quiz: Omit<Quiz, 'id' | 'createdAt'>) => Promise<Quiz>;
@@ -188,6 +190,7 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   flashcards,
   onCreateFlashcard,
   onUpdateFlashcardStatus,
+  onDeleteFlashcard,
   quizzes,
   attempts,
   onSaveQuiz,
@@ -736,26 +739,11 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   };
 
   // ---------------------------------------------------------------------------
-  // TAB 2: FLASHCARD GENERATOR & 3D ACTIVE RECALL WORKSPACE
+  // TAB 2: FULL-SCREEN GAMIFIED FLASHCARDS ARENA
   // ---------------------------------------------------------------------------
-  const [fcSubject, setFcSubject] = useState<string>(SUBJECTS[0].name);
-  const [fcTopic, setFcTopic] = useState<string>('');
-  const [fcNotesText, setFcNotesText] = useState<string>('');
-  const [fcCount, setFcCount] = useState<number>(5);
-  const [fcIsCalculation, setFcIsCalculation] = useState<boolean>(false);
   const [fcLoading, setFcLoading] = useState<boolean>(false);
   const [fcError, setFcError] = useState<string | null>(null);
   const [fcSuccess, setFcSuccess] = useState<string | null>(null);
-  const [fcActiveIndex, setFcActiveIndex] = useState<number>(0);
-  const [fcIsFlipped, setFcIsFlipped] = useState<boolean>(false);
-  const [fcFilterSubject, setFcFilterSubject] = useState<string>('all');
-
-  const filteredFlashcards = flashcards.filter((c) => {
-    if (fcFilterSubject === 'all') return true;
-    return c.subject === fcFilterSubject;
-  });
-  const activeCard = filteredFlashcards[fcActiveIndex] || filteredFlashcards[0];
-
   const [autoFcTopicLabel, setAutoFcTopicLabel] = useState<string>('');
 
   const runFlashcardSynthesis = async (params: {
@@ -798,11 +786,6 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
         });
       }
       setFcSuccess(`Synthesized ${generated.length} flashcards for "${params.topic}"!`);
-      setFcTopic('');
-      setFcNotesText('');
-      setFcFilterSubject('all');
-      setFcActiveIndex(0);
-      setFcIsFlipped(false);
     } catch (err: any) {
       console.error('Flashcard generation error:', err);
       setFcError(err?.message || 'Failed to synthesize flashcards. Please try again.');
@@ -811,52 +794,20 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     }
   };
 
-  const handleGenerateFlashcards = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!fcTopic.trim() && !fcNotesText.trim()) return;
-    await runFlashcardSynthesis({
-      subject: fcSubject,
-      topic: fcTopic.trim() || (fcIsCalculation ? 'Numerical Problem Solving' : 'Key Concepts'),
-      notesText: fcNotesText.trim(),
-      count: fcCount,
-      isCalculation: fcIsCalculation,
-    });
-  };
-
-  // 1-tap auto-synthesize flashcards from an AI Tutor answer and switch straight to Cards view
+  // 1-tap auto-synthesize flashcards from an AI Tutor answer and launch full-screen arena
   const triggerAutoFlashcards = (msg: Message) => {
     const sourceQ = findSourceUserQuestion(msg);
     const derivedTopic = deriveShortTopic(sourceQ, msg.subject || selectedSubject);
     const isCalc = msg.mode === 'calculation' || msg.mode === 'steps';
     const targetSub = msg.subject || selectedSubject;
-    setFcSubject(targetSub);
-    setFcTopic(derivedTopic);
-    setFcNotesText(msg.text);
-    setFcIsCalculation(isCalc);
-    setFcFilterSubject('all');
-    setFcActiveIndex(0);
-    setFcIsFlipped(false);
     setActiveTab('flashcards');
     void runFlashcardSynthesis({
       subject: targetSub,
       topic: derivedTopic,
       notesText: msg.text,
-      count: fcCount,
+      count: 5,
       isCalculation: isCalc,
     });
-  };
-
-  const handleShuffleDeck = () => {
-    setFcIsFlipped(false);
-    if (filteredFlashcards.length > 1) {
-      const nextIdx = Math.floor(Math.random() * filteredFlashcards.length);
-      setFcActiveIndex(nextIdx);
-    }
-  };
-
-  const handleRestartDeck = () => {
-    setFcIsFlipped(false);
-    setFcActiveIndex(0);
   };
 
   // ---------------------------------------------------------------------------
@@ -1797,273 +1748,28 @@ Please diagnose the student misconception clearly. Explain why this is a common 
       )}
 
       {/* ===================================================================== */}
-      {/* VIEW 2: FLASHCARD GENERATOR & 3D ACTIVE RECALL WORKSPACE              */}
+      {/* VIEW 2: FULL-SCREEN GAMIFIED FLASHCARDS ARENA                         */}
       {/* ===================================================================== */}
       {activeTab === 'flashcards' && (
-        <div className="space-y-5 animate-in fade-in duration-300">
-          {/* Auto-Synthesis Status Banner */}
-          {fcLoading && (
-            <div className="rounded-2xl bg-purple-600 text-white px-4 py-3.5 shadow-md flex items-center gap-3 animate-in fade-in">
-              <Loader2 className="w-5 h-5 animate-spin shrink-0" />
-              <div className="min-w-0">
-                <p className="text-sm font-extrabold leading-tight">Synthesizing your flashcards…</p>
-                {autoFcTopicLabel && (
-                  <p className="text-xs text-purple-100 truncate mt-0.5">{autoFcTopicLabel}</p>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* Deck Generator Form */}
-          <div className="bg-white dark:bg-slate-900 rounded-3xl p-5 border border-slate-200/90 dark:border-slate-800 shadow-xs space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-1 border-b border-slate-100 dark:border-slate-800">
-              <h3 className="font-extrabold text-slate-900 dark:text-white text-sm flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-purple-600" />
-                <span>AI Flashcard Synthesizer</span>
-              </h3>
-
-              {/* Mode Switcher: Concept vs Human Calculation */}
-              <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl text-[11px] font-bold">
-                <button
-                  type="button"
-                  onClick={() => setFcIsCalculation(false)}
-                  className={`px-3 py-1 rounded-lg transition cursor-pointer ${
-                    !fcIsCalculation
-                      ? 'bg-white dark:bg-slate-900 text-purple-700 dark:text-purple-300 shadow-xs'
-                      : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  🧠 Concept Deck
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setFcIsCalculation(true)}
-                  className={`px-3 py-1 rounded-lg transition cursor-pointer flex items-center gap-1 ${
-                    fcIsCalculation
-                      ? 'bg-purple-600 text-white shadow-xs'
-                      : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  <Sparkles className="w-3 h-3 text-amber-300" />
-                  <span>🔢 Human Calculation Deck</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Quick Calculation Topic Presets */}
-            {fcIsCalculation && (
-              <div className="flex items-center gap-1.5 overflow-x-auto py-1 scrollbar-none">
-                <span className="text-[10px] uppercase font-bold text-slate-400 shrink-0">Presets:</span>
-                {[
-                  'Kinematics: Velocity & Acceleration',
-                  "Ohm's Law & Circuit Resistance",
-                  'Projectile Motion & Flight Time',
-                  'Work-Energy Theorem & Power',
-                  'Mole Concept & Gas Laws',
-                ].map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => {
-                      setFcTopic(preset);
-                      if (preset.includes('Mole')) setFcSubject('Chemistry');
-                      else setFcSubject('Physics');
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-purple-50 dark:bg-purple-950/40 hover:bg-purple-100 dark:hover:bg-purple-900/40 text-purple-700 dark:text-purple-300 text-[10px] font-bold border border-purple-200/60 dark:border-purple-800/60 shrink-0 cursor-pointer transition"
-                  >
-                    + {preset}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {fcError && (
-              <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-xs border border-rose-200 dark:border-rose-900 flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>{fcError}</span>
-              </div>
-            )}
-
-            {fcSuccess && (
-              <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs border border-emerald-200 dark:border-emerald-900 flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>{fcSuccess}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleGenerateFlashcards} className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Subject</label>
-                <select
-                  value={fcSubject}
-                  onChange={(e) => setFcSubject(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
-                >
-                  {SUBJECTS.map((s) => (
-                    <option key={s.id} value={s.name}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  {fcIsCalculation ? 'Calculation Problem Topic' : 'Topic / Chapter'}
-                </label>
-                <input
-                  type="text"
-                  placeholder={fcIsCalculation ? 'e.g. Kinematics or Power...' : "e.g. Newton's Laws..."}
-                  value={fcTopic}
-                  onChange={(e) => setFcTopic(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">Cards</label>
-                <select
-                  value={fcCount}
-                  onChange={(e) => setFcCount(Number(e.target.value))}
-                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500"
-                >
-                  <option value={3}>3 Cards (Fast)</option>
-                  <option value={5}>5 Cards (Standard)</option>
-                  <option value={8}>8 Cards (Deep)</option>
-                </select>
-              </div>
-
-              <div className="flex items-end">
-                <button
-                  type="submit"
-                  disabled={fcLoading || (!fcTopic.trim() && !fcNotesText.trim())}
-                  className="w-full py-2 px-4 bg-purple-600 hover:bg-purple-700 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  {fcLoading ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Synthesizing...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>Synthesize Cards</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </form>
-          </div>
-
-          {/* Flashcard Study Workspace */}
-          {filteredFlashcards.length === 0 ? (
-            <div className="bg-white dark:bg-slate-900 rounded-3xl p-10 text-center border border-slate-200 dark:border-slate-800 text-slate-500 space-y-3">
-              <Layers className="w-12 h-12 text-purple-400 mx-auto" />
-              <h4 className="font-bold text-slate-900 dark:text-white text-base">No flashcards in this deck yet</h4>
-              <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                Type a topic above or ask your AI Tutor in the AI Doubt tab to convert your conversation into active-recall flashcards.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              <div className="flex items-center justify-between text-xs font-semibold px-1">
-                <span className="text-slate-500">
-                  Card {fcActiveIndex + 1} of {filteredFlashcards.length}
-                </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={handleShuffleDeck}
-                    className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-white rounded-lg transition flex items-center gap-1 text-[11px] cursor-pointer"
-                  >
-                    <Shuffle className="w-3.5 h-3.5" />
-                    <span>Shuffle</span>
-                  </button>
-                  <button
-                    onClick={handleRestartDeck}
-                    className="p-1.5 text-slate-500 hover:text-slate-900 dark:hover:text-white rounded-lg transition flex items-center gap-1 text-[11px] cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Restart</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* 3D Flip Card */}
-              {activeCard && (
-                <div
-                  onClick={() => setFcIsFlipped(!fcIsFlipped)}
-                  className={`w-full min-h-[300px] cursor-pointer rounded-3xl p-6 sm:p-7 flex flex-col justify-between transition-all duration-500 shadow-md border ${
-                    fcIsFlipped
-                      ? 'bg-gradient-to-br from-slate-900 to-indigo-950 text-white border-slate-800'
-                      : 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white border-slate-200 dark:border-slate-800'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-purple-600 dark:text-purple-400 bg-purple-50 dark:bg-purple-950/60 px-2.5 py-0.5 rounded-full">
-                      {activeCard.subject}
-                    </span>
-                    <span className="text-xs text-slate-400 font-mono">
-                      {fcIsFlipped ? 'Answer' : 'Question (Click to Flip)'}
-                    </span>
-                  </div>
-
-                  <div className="my-auto py-4 text-center">
-                    {fcIsFlipped ? (
-                      <div className="space-y-3 text-left">
-                        <div className="text-sm sm:text-base font-bold leading-relaxed whitespace-pre-wrap">
-                          {humanizeAIText(activeCard.answer)}
-                        </div>
-                        {activeCard.stepByStepCalculation && activeCard.stepByStepCalculation.length > 0 && (
-                          <div className="p-3.5 bg-black/40 rounded-2xl border border-white/10 space-y-1.5 text-xs font-sans">
-                            <div className="text-[10px] uppercase font-bold tracking-wider text-purple-300 flex items-center gap-1.5">
-                              <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                              <span>Human Step-by-Step Working:</span>
-                            </div>
-                            {activeCard.stepByStepCalculation.map((step, sIdx) => (
-                              <div key={sIdx} className="flex items-start gap-2 text-slate-200">
-                                <span className="text-purple-400 font-bold">{sIdx + 1}.</span>
-                                <span>{humanizeAIText(step)}</span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    ) : (
-                      <h3 className="text-base sm:text-lg font-bold leading-relaxed">
-                        {humanizeAIText(activeCard.question)}
-                      </h3>
-                    )}
-                  </div>
-
-                  <div className="flex items-center justify-between pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setFcActiveIndex((prev) => Math.max(0, prev - 1));
-                        setFcIsFlipped(false);
-                      }}
-                      disabled={fcActiveIndex === 0}
-                      className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 disabled:opacity-40 transition cursor-pointer"
-                    >
-                      Previous
-                    </button>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setFcActiveIndex((prev) => Math.min(filteredFlashcards.length - 1, prev + 1));
-                        setFcIsFlipped(false);
-                      }}
-                      disabled={fcActiveIndex === filteredFlashcards.length - 1}
-                      className="px-4 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 disabled:opacity-40 text-white font-bold transition cursor-pointer"
-                    >
-                      Next
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+        <FlashcardsFullScreen
+          flashcards={flashcards}
+          currentUserId={currentUserId}
+          onBack={() => {
+            if (initialTab === 'flashcards' && onBack) {
+              onBack();
+            } else {
+              setActiveTab('doubt');
+            }
+          }}
+          onUpdateStatus={onUpdateFlashcardStatus}
+          onDeleteCard={onDeleteFlashcard}
+          onSynthesize={runFlashcardSynthesis}
+          isSynthesizing={fcLoading}
+          synthError={fcError}
+          synthSuccess={fcSuccess}
+          autoTopicLabel={autoFcTopicLabel}
+          humanizeText={humanizeAIText}
+        />
       )}
 
       {/* ===================================================================== */}

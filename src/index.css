@@ -644,6 +644,123 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   animation: pageEnter 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+/* Live Home Screen EduNova Study Buddies & 3D Mini-Book Animations */
+@keyframes buddyBob {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-5px);
+  }
+}
+
+.animate-buddy-bob {
+  animation: buddyBob 3.4s ease-in-out infinite;
+}
+
+@keyframes buddyBlink {
+  0%, 44%, 48%, 92%, 96%, 100% {
+    transform: scaleY(1);
+  }
+  46%, 94% {
+    transform: scaleY(0.12);
+  }
+}
+
+.animate-buddy-blink {
+  animation: buddyBlink 4.6s ease-in-out infinite;
+}
+
+@keyframes buddyWave {
+  0%, 100% {
+    transform: rotate(0deg);
+  }
+  25% {
+    transform: rotate(-16deg);
+  }
+  50% {
+    transform: rotate(6deg);
+  }
+  75% {
+    transform: rotate(-12deg);
+  }
+}
+
+.animate-buddy-wave {
+  animation: buddyWave 3.2s ease-in-out infinite;
+}
+
+@keyframes buddyHeadReadL {
+  0%, 100% {
+    transform: rotate(0deg) translateY(0px);
+  }
+  50% {
+    transform: rotate(4deg) translateY(1.5px);
+  }
+}
+
+.animate-buddy-head-l {
+  transform-origin: -2px 16px;
+  animation: buddyHeadReadL 3.8s ease-in-out infinite;
+}
+
+@keyframes buddyHeadReadR {
+  0%, 100% {
+    transform: rotate(0deg) translateY(0px);
+  }
+  50% {
+    transform: rotate(-4deg) translateY(1.5px);
+  }
+}
+
+.animate-buddy-head-r {
+  transform-origin: 3px 16px;
+  animation: buddyHeadReadR 4.1s ease-in-out infinite;
+}
+
+@keyframes buddyFootSwing {
+  0%, 100% {
+    transform: rotate(-3deg);
+  }
+  50% {
+    transform: rotate(5deg);
+  }
+}
+
+.animate-buddy-foot-l {
+  transform-origin: -8px 56px;
+  animation: buddyFootSwing 2.2s ease-in-out infinite;
+}
+
+.animate-buddy-foot-r {
+  transform-origin: 10px 56px;
+  animation: buddyFootSwing 2.2s ease-in-out infinite reverse;
+}
+
+@keyframes miniBookPageFlip {
+  0% {
+    transform: rotateY(0deg);
+    opacity: 1;
+  }
+  45% {
+    transform: rotateY(-105deg);
+    opacity: 0.96;
+  }
+  78% {
+    transform: rotateY(-178deg);
+    opacity: 0.92;
+  }
+  100% {
+    transform: rotateY(-180deg);
+    opacity: 0;
+  }
+}
+
+.animate-page-flip {
+  animation: miniBookPageFlip 2.4s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  backface-visibility: visible;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-float-reaction,
   .animate-slide-up,
@@ -658,7 +775,15 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   .animate-splash-ring-delayed,
   .animate-float-gentle,
   .animate-sparkle-twinkle,
-  .animate-splash-progress {
+  .animate-splash-progress,
+  .animate-buddy-bob,
+  .animate-buddy-blink,
+  .animate-buddy-wave,
+  .animate-buddy-head-l,
+  .animate-buddy-head-r,
+  .animate-buddy-foot-l,
+  .animate-buddy-foot-r,
+  .animate-page-flip {
     animation: none !important;
   }
   .card-3d-hover:hover,

@@ -24,7 +24,7 @@ import { OfflineBanner } from './components/OfflineBanner';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AnimatedSplashScreen } from './components/AnimatedSplashScreen';
 import { FloatingAITutorOrb } from './components/FloatingAITutorOrb';
-import { GraduationCap } from 'lucide-react';
+import { LiveClassPopup } from './components/LiveClassPopup';
 import {
   Doubt,
   Solution,
@@ -112,13 +112,76 @@ function prefetchTabChunk(tab: TabType) {
 
 const DELETED_LIVE_CLASSES_STORAGE_KEY = 'edunova_deleted_live_classes_v1';
 
+const DISMISSED_LIVE_POPUP_KEY = 'edunova_dismissed_live_v1';
+
+/**
+ * Recursively strips `undefined` properties and array entries so Firestore
+ * setDoc/updateDoc calls never fail with "Unsupported field value: undefined".
+ */
+function sanitizeForFirestore<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => sanitizeForFirestore(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object' && !(value instanceof Date)) {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value as Record<string, any>)) {
+      if (v !== undefined) {
+        out[k] = sanitizeForFirestore(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
 const PageLoader: React.FC = () => (
-  <div className="min-h-[45vh] w-full flex flex-col items-center justify-center p-8 gap-3">
-    <div className="w-11 h-11 rounded-2xl hero-edunova text-white flex items-center justify-center shadow-md animate-pulse">
-      <GraduationCap className="w-5 h-5" />
+  <div className="space-y-4 sm:space-y-6 pb-20 animate-in fade-in duration-200" aria-busy="true" aria-label="Loading EduNova">
+    {/* Hero banner shimmer skeleton */}
+    <div className="rounded-[28px] h-[212px] sm:h-[236px] bg-gradient-to-r from-[#2c15a8]/20 via-[#7619f5]/20 to-[#4517d9]/20 dark:from-violet-950/60 dark:via-indigo-900/50 dark:to-violet-950/60 p-6 sm:p-8 flex flex-col justify-between relative overflow-hidden">
+      <div className="absolute inset-0 shimmer-effect opacity-60 pointer-events-none" />
+      <div className="space-y-3 max-w-md relative z-10">
+        <div className="h-4 w-32 rounded-full bg-white/55 dark:bg-white/10" />
+        <div className="h-9 w-72 max-w-full rounded-2xl bg-white/65 dark:bg-white/12" />
+        <div className="h-4 w-56 max-w-full rounded-full bg-white/45 dark:bg-white/8" />
+      </div>
+      <div className="flex gap-2.5 relative z-10">
+        <div className="h-10 w-36 rounded-full bg-white/70 dark:bg-white/15" />
+        <div className="h-10 w-28 rounded-full bg-white/40 dark:bg-white/10" />
+      </div>
     </div>
-    <div className="w-32 h-1.5 rounded-full bg-slate-200/80 dark:bg-slate-800/80 overflow-hidden">
-      <div className="h-full w-2/3 rounded-full progress-shimmer" />
+
+    {/* 5 quick pastel action tiles skeleton */}
+    <div className="glass-panel rounded-[26px] p-3 grid grid-cols-5 gap-2 sm:gap-3">
+      {[0, 1, 2, 3, 4].map((idx) => (
+        <div
+          key={idx}
+          className="h-[80px] sm:h-[96px] rounded-2xl bg-violet-100/70 dark:bg-violet-950/40 relative overflow-hidden"
+        >
+          <div className="absolute inset-0 shimmer-effect opacity-75 pointer-events-none" />
+        </div>
+      ))}
+    </div>
+
+    {/* Content card skeletons */}
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      {[0, 1].map((idx) => (
+        <div
+          key={idx}
+          className="glass-panel rounded-[24px] p-5 space-y-3 relative overflow-hidden"
+        >
+          <div className="absolute inset-0 shimmer-effect opacity-50 pointer-events-none" />
+          <div className="flex items-center gap-3 relative z-10">
+            <div className="w-12 h-12 rounded-2xl bg-violet-200/60 dark:bg-violet-900/40 shrink-0" />
+            <div className="space-y-2 flex-1">
+              <div className="h-4 w-3/4 rounded-full bg-violet-200/70 dark:bg-violet-900/40" />
+              <div className="h-3 w-1/2 rounded-full bg-violet-100/80 dark:bg-violet-900/30" />
+            </div>
+          </div>
+          <div className="h-2.5 w-full rounded-full bg-violet-100/80 dark:bg-violet-900/30 relative z-10" />
+        </div>
+      ))}
     </div>
   </div>
 );
@@ -143,14 +206,14 @@ function MainApp() {
   const [currentTab, setCurrentTab] = useState<TabType>('home');
   const [showSplashIntro, setShowSplashIntro] = useState<boolean>(() => {
     try {
-      return sessionStorage.getItem('edunova_intro_seen_v3') !== '1';
+      return sessionStorage.getItem('edunova_intro_seen_v4') !== '1';
     } catch {
       return true;
     }
   });
   const handleSplashComplete = () => {
     try {
-      sessionStorage.setItem('edunova_intro_seen_v3', '1');
+      sessionStorage.setItem('edunova_intro_seen_v4', '1');
     } catch {
       // ignore storage errors
     }
@@ -240,6 +303,27 @@ function MainApp() {
   const [reconnectTick, setReconnectTick] = useState(0);
   const [isLibraryFullScreen, setIsLibraryFullScreen] = useState(false);
   const [focusedMaterialId, setFocusedMaterialId] = useState<string | null>(null);
+  const [dismissedLiveIds, setDismissedLiveIds] = useState<Set<string>>(() => {
+    try {
+      const raw = sessionStorage.getItem(DISMISSED_LIVE_POPUP_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed.filter((x) => typeof x === 'string'));
+      }
+    } catch {}
+    return new Set();
+  });
+
+  const dismissLivePopup = (classId: string) => {
+    setDismissedLiveIds((prev) => {
+      const next = new Set(prev);
+      next.add(classId);
+      try {
+        sessionStorage.setItem(DISMISSED_LIVE_POPUP_KEY, JSON.stringify(Array.from(next)));
+      } catch {}
+      return next;
+    });
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -955,13 +1039,15 @@ function MainApp() {
     }
 
     // Persist to Firestore
-    try {
-      await setDoc(doc(db, 'doubts', routedDoubt.id), routedDoubt);
-      for (const n of routedNotifs) {
-        await setDoc(doc(db, 'notifications', n.id), n);
+    if (currentUser?.uid) {
+      try {
+        await setDoc(doc(db, 'doubts', routedDoubt.id), sanitizeForFirestore(routedDoubt));
+        for (const n of routedNotifs) {
+          await setDoc(doc(db, 'notifications', n.id), sanitizeForFirestore(n));
+        }
+      } catch (err) {
+        console.warn('Firestore write notice:', err);
       }
-    } catch (err) {
-      console.warn('Firestore write notice:', err);
     }
   };
 
@@ -1574,7 +1660,7 @@ function MainApp() {
       setBookmarks(next);
       persistBookmarksLocal(activeBookmarkOwnerId, next);
       if (currentUser?.uid && currentUser.uid === activeBookmarkOwnerId) {
-        setDoc(doc(db, 'users', currentUser.uid, 'bookmarks', newBm.id), newBm).catch(() => {});
+        setDoc(doc(db, 'users', currentUser.uid, 'bookmarks', newBm.id), sanitizeForFirestore(newBm)).catch(() => {});
       }
     }
   };
@@ -1591,16 +1677,23 @@ function MainApp() {
 
   // Handler: Create Flashcard
   const handleCreateFlashcard = async (cardData: Omit<Flashcard, 'id' | 'createdAt'>) => {
-    const newCard: Flashcard = {
-      id: `fc-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+    const ownerUid = currentUser?.uid || userProfile?.id || cardData.userId || 'student-user';
+    const cleanCard = sanitizeForFirestore<Flashcard>({
       ...cardData,
+      id: `fc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      userId: ownerUid,
+      question: String(cardData.question || '').trim(),
+      answer: String(cardData.answer || '').trim(),
+      subject: String(cardData.subject || 'General').trim(),
+      status: cardData.status || 'review',
       createdAt: new Date().toISOString(),
-    };
-    setFlashcards((prev) => [newCard, ...prev]);
+    });
+    setFlashcards((prev) => [cleanCard, ...prev]);
+    if (!currentUser?.uid) return;
     try {
-      await setDoc(doc(db, 'flashcards', newCard.id), newCard);
+      await setDoc(doc(db, 'flashcards', cleanCard.id), cleanCard);
     } catch (err) {
-      console.warn('Flashcard write notice:', err);
+      console.warn('Flashcard sync skipped:', err);
     }
   };
 
@@ -1610,6 +1703,7 @@ function MainApp() {
     status: 'known' | 'review' | 'bookmarked'
   ) => {
     setFlashcards((prev) => prev.map((c) => (c.id === cardId ? { ...c, status } : c)));
+    if (!currentUser?.uid) return;
     try {
       await updateDoc(doc(db, 'flashcards', cardId), { status });
     } catch {
@@ -1901,8 +1995,9 @@ function MainApp() {
       return next;
     });
 
+    if (!currentUser?.uid) return;
     try {
-      await setDoc(doc(db, 'mistakes', targetId), targetItem, { merge: true });
+      await setDoc(doc(db, 'mistakes', targetId), sanitizeForFirestore(targetItem), { merge: true });
     } catch (err) {
       console.warn('Mistake sync notice:', err);
     }
@@ -2032,8 +2127,9 @@ function MainApp() {
       userRole: role || 'student',
       sessionToken,
     });
+    if (!currentUser?.uid) return;
     try {
-      await setDoc(doc(db, 'quizAttempts', newAttempt.id), newAttempt);
+      await setDoc(doc(db, 'quizAttempts', newAttempt.id), sanitizeForFirestore(newAttempt));
     } catch (err) {
       console.warn('Quiz attempt write notice:', err);
     }
@@ -2626,6 +2722,7 @@ function MainApp() {
             flashcards={flashcards}
             onCreateFlashcard={handleCreateFlashcard}
             onUpdateFlashcardStatus={handleUpdateFlashcardStatus}
+            onDeleteFlashcard={handleDeleteFlashcard}
             quizzes={scopedQuizzesForRole}
             attempts={quizAttempts}
             onSaveQuiz={handleSaveQuiz}
@@ -2703,6 +2800,29 @@ function MainApp() {
           }}
         />
       )}
+
+      {/* 3c. Real-time floating Live Class pop-up alert for students */}
+      {!hideAppChrome &&
+        role === 'student' &&
+        !isLiveClassroomOpen &&
+        (() => {
+          const activeLive = scopedLiveClassesForRole.find(
+            (c) =>
+              (c.status === 'LIVE' || (c.status as string) === 'live' || Boolean((c as any).isLive)) &&
+              !dismissedLiveIds.has(c.id)
+          );
+          if (!activeLive) return null;
+          return (
+            <LiveClassPopup
+              liveClass={activeLive}
+              onJoin={(cls) => {
+                dismissLivePopup(cls.id);
+                setCurrentTab('live');
+              }}
+              onDismiss={dismissLivePopup}
+            />
+          );
+        })()}
 
       <QuickJumpPalette
         isOpen={isQuickJumpOpen}
