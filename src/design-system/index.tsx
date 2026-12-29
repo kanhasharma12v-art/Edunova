@@ -10,13 +10,13 @@ import { Loader2 } from 'lucide-react';
    - Colors: Indigo brand (#4f46e5), Emerald success (#059669), Amber attention (#d97706), Rose (#e11d48).
    ============================================================================= */
 
-// Typography Components
+// Typography Components (Standardized 400 / 600 / 700 hierarchy + text-balance)
 export const Display: React.FC<{ children: React.ReactNode; className?: string }> = ({
   children,
   className = '',
 }) => (
   <h1
-    className={`font-black tracking-tight text-slate-900 dark:text-white text-2xl sm:text-3xl lg:text-4xl leading-tight font-sans ${className}`}
+    className={`font-bold tracking-tight text-slate-900 dark:text-white text-[clamp(1.625rem,3vw,2.375rem)] leading-[1.15] text-balance font-sans ${className}`}
   >
     {children}
   </h1>
@@ -26,7 +26,9 @@ export const PageTitle: React.FC<{ children: React.ReactNode; className?: string
   children,
   className = '',
 }) => (
-  <h2 className={`font-extrabold tracking-tight text-slate-900 dark:text-white text-xl sm:text-2xl font-sans ${className}`}>
+  <h2
+    className={`font-bold tracking-tight text-slate-900 dark:text-white text-xl sm:text-2xl leading-snug text-balance font-sans ${className}`}
+  >
     {children}
   </h2>
 );
@@ -35,7 +37,9 @@ export const SectionTitle: React.FC<{ children: React.ReactNode; className?: str
   children,
   className = '',
 }) => (
-  <h3 className={`font-bold text-slate-900 dark:text-white text-base sm:text-lg tracking-tight font-sans ${className}`}>
+  <h3
+    className={`font-semibold text-slate-900 dark:text-white text-base sm:text-lg tracking-tight leading-snug font-sans ${className}`}
+  >
     {children}
   </h3>
 );
@@ -44,7 +48,9 @@ export const CardTitle: React.FC<{ children: React.ReactNode; className?: string
   children,
   className = '',
 }) => (
-  <h4 className={`font-bold text-slate-900 dark:text-white text-sm sm:text-base leading-snug font-sans ${className}`}>
+  <h4
+    className={`font-semibold text-slate-900 dark:text-white text-sm sm:text-base leading-snug font-sans ${className}`}
+  >
     {children}
   </h4>
 );
@@ -53,7 +59,7 @@ export const Body: React.FC<{ children: React.ReactNode; className?: string }> =
   children,
   className = '',
 }) => (
-  <p className={`text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed font-sans ${className}`}>
+  <p className={`text-sm sm:text-[15px] text-slate-600 dark:text-slate-300 leading-relaxed font-sans ${className}`}>
     {children}
   </p>
 );
@@ -62,7 +68,7 @@ export const Caption: React.FC<{ children: React.ReactNode; className?: string }
   children,
   className = '',
 }) => (
-  <span className={`text-[11px] text-slate-400 dark:text-slate-500 font-medium font-sans ${className}`}>
+  <span className={`text-xs text-slate-500 dark:text-slate-400 font-medium font-sans ${className}`}>
     {children}
   </span>
 );
@@ -76,7 +82,7 @@ export const MonoData: React.FC<{ children: React.ReactNode; className?: string 
   </span>
 );
 
-// Button Component with strict states
+// Button Component with strict touch targets & unified accent tokens
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'primary' | 'secondary' | 'ghost' | 'danger' | 'success' | 'dark' | 'outline' | 'amber';
   size?: 'sm' | 'md' | 'lg';
@@ -95,31 +101,30 @@ export const Button: React.FC<ButtonProps> = ({
   ...props
 }) => {
   const baseStyles =
-    'inline-flex items-center justify-center font-bold tracking-tight rounded-2xl transition duration-150 focus:outline-none focus:ring-2 focus:ring-offset-1 select-none disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 active:scale-[0.98] cursor-pointer';
+    'inline-flex items-center justify-center font-semibold tracking-tight rounded-xl transition-colors transition-transform duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 select-none disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 active:scale-[0.98] cursor-pointer';
 
   const sizeStyles = {
-    sm: 'text-xs px-3 py-1.5 gap-1.5 min-h-[36px]',
+    sm: 'text-xs px-3.5 py-2 gap-1.5 min-h-[40px]',
     md: 'text-xs sm:text-sm px-4 py-2.5 gap-2 min-h-[44px]',
-    lg: 'text-sm sm:text-base px-6 py-3.5 gap-2.5 min-h-[48px]',
+    lg: 'text-sm sm:text-base px-6 py-3 gap-2.5 min-h-[48px]',
   };
 
   const variantStyles = {
-    primary:
-      'btn-edunova focus:ring-blue-500',
+    primary: 'btn-edunova focus-visible:ring-violet-500',
     secondary:
-      'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-sky-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 border border-blue-200/80 dark:border-blue-800 focus:ring-blue-400',
+      'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 hover:bg-violet-100 dark:hover:bg-violet-900/50 border border-violet-200/80 dark:border-violet-800/70 focus-visible:ring-violet-400',
     dark:
-      'bg-slate-900 dark:bg-white text-white dark:text-slate-950 hover:bg-black dark:hover:bg-slate-100 shadow-md focus:ring-slate-700',
+      'bg-slate-900 dark:bg-white text-white dark:text-slate-950 hover:bg-slate-800 dark:hover:bg-slate-100 shadow-sm focus-visible:ring-slate-600',
     ghost:
-      'bg-transparent text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 focus:ring-slate-300',
+      'bg-transparent text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800/80 focus-visible:ring-slate-400',
     outline:
-      'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 hover:border-slate-300 focus:ring-slate-400 shadow-xs',
+      'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 hover:border-slate-300 dark:hover:border-slate-600 focus-visible:ring-violet-400',
     success:
-      'bg-emerald-600 hover:bg-emerald-700 text-white shadow-md shadow-emerald-600/20 focus:ring-emerald-500',
+      'bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm focus-visible:ring-emerald-500',
     amber:
-      'bg-amber-600 hover:bg-amber-700 text-white shadow-md shadow-amber-600/20 focus:ring-amber-500',
+      'bg-amber-600 hover:bg-amber-700 text-white shadow-sm focus-visible:ring-amber-500',
     danger:
-      'bg-rose-600 hover:bg-rose-700 text-white shadow-md shadow-rose-600/20 focus:ring-rose-500',
+      'bg-rose-600 hover:bg-rose-700 text-white shadow-sm focus-visible:ring-rose-500',
   };
 
   return (
@@ -134,7 +139,7 @@ export const Button: React.FC<ButtonProps> = ({
   );
 };
 
-// Card Component
+// Card Component (Single-elevation hairline depth)
 export const Card: React.FC<{
   children: React.ReactNode;
   className?: string;
@@ -144,9 +149,9 @@ export const Card: React.FC<{
   return (
     <div
       onClick={onClick}
-      className={`bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/90 dark:border-slate-800 shadow-sm p-5 sm:p-6 transition-all duration-200 ${
+      className={`bg-white dark:bg-[#110e2b] rounded-2xl border border-slate-200/85 dark:border-violet-400/15 shadow-xs p-5 sm:p-6 transition-colors transition-shadow duration-150 ${
         interactive
-          ? 'cursor-pointer hover:border-indigo-300 dark:hover:border-indigo-600 hover:shadow-md active:scale-[0.99]'
+          ? 'cursor-pointer hover:border-violet-300 dark:hover:border-violet-500/45 hover:shadow-md active:scale-[0.99]'
           : ''
       } ${className}`}
     >
@@ -161,31 +166,31 @@ export const GlassCard: React.FC<{
   className?: string;
 }> = ({ children, className = '' }) => (
   <div
-    className={`bg-slate-900/90 text-white border border-slate-800 rounded-3xl p-5 sm:p-6 shadow-xl backdrop-blur-md ${className}`}
+    className={`bg-slate-900/92 text-white border border-violet-400/20 rounded-2xl p-5 sm:p-6 shadow-xl backdrop-blur-md ${className}`}
   >
     {children}
   </div>
 );
 
-// Badge Component with zero-pill discipline (crisp rectangular tag with hairline border)
+// Badge Component (clean hairline rectangular tag)
 export const Badge: React.FC<{
   children: React.ReactNode;
   variant?: 'indigo' | 'emerald' | 'amber' | 'rose' | 'slate' | 'violet' | 'cyan';
   className?: string;
 }> = ({ children, variant = 'indigo', className = '' }) => {
   const variantStyles = {
-    indigo: 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-400 border border-indigo-200/80 dark:border-indigo-800',
-    emerald: 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-400 border border-emerald-200/80 dark:border-emerald-800',
-    amber: 'bg-amber-50 dark:bg-amber-950/60 text-amber-900 dark:text-amber-400 border border-amber-200/80 dark:border-amber-800',
-    rose: 'bg-rose-50 dark:bg-rose-950/60 text-rose-800 dark:text-rose-400 border border-rose-200/80 dark:border-rose-800',
+    indigo: 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/70',
+    emerald: 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-800/70',
+    amber: 'bg-amber-50 dark:bg-amber-950/60 text-amber-900 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/70',
+    rose: 'bg-rose-50 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border border-rose-200/80 dark:border-rose-800/70',
     slate: 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700',
-    violet: 'bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-400 border border-purple-200/80 dark:border-purple-800',
-    cyan: 'bg-cyan-50 dark:bg-cyan-950/60 text-cyan-800 dark:text-cyan-400 border border-cyan-200/80 dark:border-cyan-800',
+    violet: 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border border-violet-200/80 dark:border-violet-800/70',
+    cyan: 'bg-cyan-50 dark:bg-cyan-950/60 text-cyan-800 dark:text-cyan-300 border border-cyan-200/80 dark:border-cyan-800/70',
   };
 
   return (
     <span
-      className={`inline-flex items-center text-[10px] sm:text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${variantStyles[variant]} ${className}`}
+      className={`inline-flex items-center text-[11px] font-semibold tracking-wide px-2 py-0.5 rounded-md whitespace-nowrap ${variantStyles[variant]} ${className}`}
     >
       {children}
     </span>

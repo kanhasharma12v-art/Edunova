@@ -148,7 +148,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     scopedDoubts.length > 0 ? Math.round((solvedDoubts.length / scopedDoubts.length) * 100) : 100;
 
   return (
-    <div className="space-y-5 pb-28 animate-slide-up">
+    <div className="space-y-5 sm:space-y-6 pb-6 lg:pb-8 animate-slide-up">
       {/* Top-of-Home Quick Class Switcher Bar (when assigned multiple classes) */}
       {teacherAssignments.length > 1 && (
         <div className="glass-panel rounded-2xl px-3 py-2 flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">

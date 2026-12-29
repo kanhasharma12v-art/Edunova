@@ -692,6 +692,37 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
 
   const handleToggleLike = async (commentId: string) => {
     if (!currentUid) return;
+    // Optimistic UI: toggle immediately before network call completes
+    let snapshot: ReplayCommentItem[] = [];
+    setComments((prev) => {
+      snapshot = prev;
+      return prev.map((c) => {
+        if (c.id === commentId) {
+          const nextLiked = !c.likedByMe;
+          return {
+            ...c,
+            likedByMe: nextLiked,
+            likeCount: Math.max(0, (c.likeCount || 0) + (nextLiked ? 1 : -1)),
+          };
+        }
+        if (c.replies?.length) {
+          return {
+            ...c,
+            replies: c.replies.map((r) => {
+              if (r.id !== commentId) return r;
+              const nextLiked = !r.likedByMe;
+              return {
+                ...r,
+                likedByMe: nextLiked,
+                likeCount: Math.max(0, (r.likeCount || 0) + (nextLiked ? 1 : -1)),
+              };
+            }),
+          };
+        }
+        return c;
+      });
+    });
+
     try {
       const auth = await resolveAuthWithToken();
       const res = await fetch(
@@ -702,7 +733,10 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
           body: JSON.stringify({ userId: currentUid }),
         }
       );
-      if (!res.ok) return;
+      if (!res.ok) {
+        setComments(snapshot);
+        return;
+      }
       const data = await res.json();
       setComments((prev) =>
         prev.map((c) => {
@@ -718,7 +752,9 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
           return c;
         })
       );
-    } catch {}
+    } catch {
+      setComments(snapshot);
+    }
   };
 
   const handleReportComment = async (commentId: string) => {
@@ -972,7 +1008,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
       className={`space-y-2 ${
         compactDark
           ? 'pt-2.5 border-t border-white/10 bg-slate-950/95'
-          : 'pt-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/95 dark:bg-slate-950/95 backdrop-blur-md'
+          : 'lg:pt-3 lg:border-t lg:border-slate-200 lg:dark:border-slate-800 lg:bg-transparent'
       }`}
     >
       {replyingTo && (
@@ -1069,8 +1105,8 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
         </select>
       </div>
 
-      {/* Scrollable comment list ABOVE sticky bottom composer */}
-      <div className={compactDark ? 'flex-1 min-h-0 overflow-y-auto pr-1' : 'space-y-1'}>
+      {/* Scrollable comment list ABOVE bottom composer */}
+      <div className={compactDark ? 'flex-1 min-h-0 overflow-y-auto pr-1' : 'space-y-1 pb-24 lg:pb-0'}>
         {commentsLoading ? (
           <div className="space-y-4 py-4">
             {[1, 2, 3].map((i) => (
@@ -1114,8 +1150,14 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
         )}
       </div>
 
-      {/* STICKY BOTTOM composer (matching Screenshot 4!) */}
-      <div className={compactDark ? 'shrink-0 mt-2' : 'sticky bottom-0 z-20 -mx-4 px-4 sm:-mx-6 sm:px-6 lg:mx-0 lg:px-0 pb-2'}>
+      {/* Bottom-docked composer: flush to bottom edge on mobile (fixed) and sticky bottom on desktop */}
+      <div
+        className={
+          compactDark
+            ? 'shrink-0 mt-2'
+            : 'fixed inset-x-0 bottom-0 z-30 px-4 sm:px-6 pt-2.5 pb-[max(env(safe-area-inset-bottom,0px),0.625rem)] bg-slate-50/95 dark:bg-slate-950/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] lg:sticky lg:inset-x-auto lg:bottom-0 lg:px-0 lg:pt-2.5 lg:pb-3 lg:shadow-none lg:border-t-0'
+        }
+      >
         {renderCommentComposer(compactDark)}
       </div>
     </section>
@@ -1895,7 +1937,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
             </div>
 
             {/* Mobile Active Tab Body */}
-            <div className="lg:hidden px-4 sm:px-6 py-5 pb-20">
+            <div className={`lg:hidden px-4 sm:px-6 ${mobileTab === 'comments' ? 'py-4 pb-2' : 'py-5 pb-8'}`}>
               {mobileTab === 'comments' && renderCommentsSection()}
               {mobileTab === 'materials' && renderMaterialsSection()}
               {mobileTab === 'details' && renderDetails()}

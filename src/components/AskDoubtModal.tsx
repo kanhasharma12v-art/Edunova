@@ -9,7 +9,9 @@ import {
   GraduationCap,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { SUBJECTS, matchesStudentClass } from '../lib/constants';
+import { matchesStudentClass } from '../lib/constants';
+import { filterSubjectsForStudent, useManagedSubjects } from '../lib/subjectsStore';
+import { useDebounce } from '../hooks/useDebounce';
 import { uploadMedia } from '../lib/storage';
 import { convertImageFileToWebP } from '../lib/imageOptimizer';
 import { ChapterFolder, SubjectFolder } from '../types';
@@ -72,7 +74,10 @@ export const AskDoubtModal: React.FC<AskDoubtModalProps> = ({
     }
   }, [isOpen, userProfile?.grade, userProfile?.stream]);
 
-  // Build available subjects strictly for the active class (base syllabus + class-matching admin/teacher folders)
+  const managedSubjects = useManagedSubjects();
+  const debouncedSubjectInput = useDebounce(subjectInput, 400);
+
+  // Build available subjects strictly for the active class (admin-controlled visibility + class-matching folders)
   const availableSubjects = useMemo<AvailableSubjectEntry[]>(() => {
     const map = new Map<string, AvailableSubjectEntry>();
 
@@ -93,18 +98,23 @@ export const AskDoubtModal: React.FC<AskDoubtModalProps> = ({
       });
     }
 
-    // Include core platform subjects so students can ask doubts in standard subjects too
-    for (const s of SUBJECTS) {
+    // Include admin-managed subjects strictly visible for this student's class
+    const allowedManaged = isStudent
+      ? filterSubjectsForStudent(managedSubjects, classLevel)
+      : managedSubjects;
+
+    for (const s of allowedManaged) {
       const key = s.name.trim().toLowerCase();
       if (!map.has(key)) {
-        map.set(key, { id: s.id, name: s.name, chapters: [...s.chapters] });
+        map.set(key, { id: s.id, name: s.name, chapters: [...(s.chapters || [])] });
       }
     }
 
     return Array.from(map.values());
-  }, [subjectFolders, chapterFolders, classLevel]);
+  }, [subjectFolders, chapterFolders, classLevel, managedSubjects, isStudent]);
 
   const normalizedInput = subjectInput.trim().toLowerCase();
+  const debouncedNormalized = debouncedSubjectInput.trim().toLowerCase();
   const matchedSubject = useMemo<AvailableSubjectEntry | null>(() => {
     if (!normalizedInput) return null;
     const exact = availableSubjects.find(
@@ -121,7 +131,11 @@ export const AskDoubtModal: React.FC<AskDoubtModalProps> = ({
     return null;
   }, [availableSubjects, normalizedInput]);
 
-  const isSubjectInvalid = normalizedInput.length > 0 && !matchedSubject;
+  // Only show invalid warning after the user pauses typing (debounce) so partial words never flash errors
+  const isSubjectInvalid =
+    debouncedNormalized.length > 0 &&
+    debouncedNormalized === normalizedInput &&
+    !matchedSubject;
 
   if (!isOpen) return null;
 

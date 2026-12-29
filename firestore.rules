@@ -302,6 +302,11 @@ service cloud.firestore {
       allow read, write: if isValidId(codeId) && isAdmin();
     }
 
+    // Permanent cloud backup of student access code records (admin only; stores salted scrypt hashes, never raw codes)
+    match /studentAccessCodes/{codeId} {
+      allow read, write: if isValidId(codeId) && isAdmin();
+    }
+
     // Teacher assignment metadata (access code hashes NEVER stored in Firestore)
     match /teacherAssignments/{assignmentId} {
       allow read: if isSignedIn() && (isAdmin() || resource.data.teacherId == request.auth.uid);

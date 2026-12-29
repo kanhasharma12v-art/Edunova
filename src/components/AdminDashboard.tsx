@@ -345,7 +345,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   return (
-    <div className="space-y-5 pb-28 animate-slide-up">
+    <div className="space-y-5 sm:space-y-6 pb-6 lg:pb-8 animate-slide-up">
       {/* 1. Luminous Frosted Admin Header */}
       <section className="glass-panel rounded-3xl overflow-hidden">
         <div className="p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -398,7 +398,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {[
           { id: 'teachers' as const, label: 'Teacher Codes' },
           { id: 'students' as const, label: 'Student Codes' },
-          { id: 'platform' as const, label: 'Subjects, Live & Reports' },
+          { id: 'platform' as const, label: 'Doubt Subjects & Live' },
           { id: 'overview' as const, label: 'Overview' },
           { id: 'doubts' as const, label: `Doubts (${doubts.length})` },
           { id: 'solutions' as const, label: `Solutions (${solutions.length})` },
@@ -413,7 +413,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               onClick={() => setActiveTab(tab.id)}
               className={`pb-2.5 pt-1 text-xs font-semibold whitespace-nowrap border-b-2 transition-colors cursor-pointer tabular-nums ${
                 active
-                  ? 'border-blue-600 dark:border-sky-400 text-blue-700 dark:text-sky-300'
+                  ? 'border-violet-600 dark:border-violet-400 text-violet-700 dark:text-violet-300'
                   : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
@@ -782,14 +782,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {activeTab === 'subjects' && (
         <div className="space-y-5">
           {/* Sub-navigation for Curriculum section */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-4 rounded-3xl border border-slate-200">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-[#110e2b] p-4 rounded-2xl border border-slate-200 dark:border-violet-400/15">
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none text-xs">
               <button
                 onClick={() => setCurriculumSection('topics')}
-                className={`px-3.5 py-2 rounded-2xl font-bold transition cursor-pointer flex items-center gap-1.5 ${
+                className={`min-h-[40px] px-3.5 py-2 rounded-xl font-semibold transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                   curriculumSection === 'topics'
-                    ? 'bg-slate-900 text-white shadow-xs'
-                    : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                    ? 'btn-edunova text-white shadow-xs'
+                    : 'bg-slate-100 dark:bg-white/6 hover:bg-slate-200 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200'
                 }`}
               >
                 <BookOpen className="w-3.5 h-3.5" />
@@ -1136,14 +1136,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* TOPIC ADD / EDIT MODAL */}
       {isTopicModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm animate-in fade-in">
-          <div className="bg-white rounded-3xl w-full max-w-lg shadow-2xl border border-slate-200 p-6 space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <h3 className="text-base font-black text-slate-900">
+          <div className="bg-white dark:bg-[#110e2b] rounded-2xl w-full max-w-lg shadow-2xl border border-slate-200 dark:border-violet-400/20 p-6 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
                 {editingTopicId ? 'Edit Curriculum Topic' : 'Add New Curriculum Topic'}
               </h3>
               <button
                 onClick={() => setIsTopicModalOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-xl"
+                className="p-2 text-slate-400 hover:text-slate-700 dark:hover:text-white rounded-xl cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1267,15 +1267,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* MATERIAL EDIT MODAL (So mistakes after uploading can be corrected) */}
       {isMaterialModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm animate-in fade-in">
-          <div className="bg-white rounded-3xl w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 p-6 space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+          <div className="bg-white dark:bg-[#110e2b] rounded-2xl w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 dark:border-violet-400/20 p-6 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
               <div>
-                <h3 className="text-base font-black text-slate-900">Edit Uploaded Material</h3>
-                <p className="text-xs text-slate-400">Correct any errors in title, chapter, topic, formulas, or text.</p>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">Edit Uploaded Material</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">Correct any errors in title, chapter, topic, formulas, or text.</p>
               </div>
               <button
                 onClick={() => setIsMaterialModalOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-xl"
+                className="p-2 text-slate-400 hover:text-slate-700 dark:hover:text-white rounded-xl cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1603,19 +1603,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* Purge Confirmation Modal */}
       {showPurgeConfirm && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-4">
-            <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center">
+          <div className="bg-white dark:bg-[#110e2b] rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 dark:border-violet-400/20 space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center">
               <AlertTriangle className="w-6 h-6" />
             </div>
 
             <div>
-              <h3 className="text-lg font-bold text-slate-900">Clean Slate: Purge All Data?</h3>
-              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+              <h3 className="text-lg font-bold text-slate-900 dark:text-white">Clean Slate: Purge All Data?</h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
                 This will delete all documents from backend Firestore collections (doubts, solutions, study materials, curriculum topics, quizzes, and flashcards). Newly uploaded items after this will start cleanly from zero and persist as you create them.
               </p>
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
               <Button
                 variant="ghost"
                 size="sm"

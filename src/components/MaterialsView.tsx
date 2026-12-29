@@ -204,7 +204,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   // Filtering & search
   const [classFilter, setClassFilter] = useState<string>(isTeacher ? 'ALL' : studentGrade);
   const [searchQuery, setSearchQuery] = useState('');
-  const debouncedSearch = useDebounce(searchQuery, 220);
+  const debouncedSearch = useDebounce(searchQuery, 350);
 
   // Full-screen overlay viewers
   const [viewingPdf, setViewingPdf] = useState<StudyMaterial | null>(null);

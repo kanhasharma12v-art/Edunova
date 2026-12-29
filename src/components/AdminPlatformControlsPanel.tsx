@@ -3,6 +3,8 @@ import {
   Ban,
   BookOpen,
   Check,
+  Eye,
+  EyeOff,
   Loader2,
   Pencil,
   Plus,
@@ -11,12 +13,13 @@ import {
   ShieldAlert,
   Square,
   Trash2,
+  UserCheck,
   X,
 } from 'lucide-react';
-import { deleteDoc, doc, setDoc } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { collection, deleteDoc, doc, getDocs, limit, query, setDoc } from 'firebase/firestore';
+import { db, auth } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
-import { ManagedSubject, publishManagedSubjects } from '../lib/subjectsStore';
+import { ALL_CLASS_LEVELS, ManagedSubject, publishManagedSubjects } from '../lib/subjectsStore';
 import { LiveClass } from '../types';
 
 interface AggregatedReport {
@@ -50,8 +53,12 @@ export const AdminPlatformControlsPanel: React.FC = () => {
   const [loadingSubjects, setLoadingSubjects] = useState(true);
   const [newSubjectName, setNewSubjectName] = useState('');
   const [newSubjectColor, setNewSubjectColor] = useState('#2563eb');
+  const [newSubjectClasses, setNewSubjectClasses] = useState<string[]>([...ALL_CLASS_LEVELS]);
+  const [newSubjectVisible, setNewSubjectVisible] = useState(true);
+  const [newSubjectTeacher, setNewSubjectTeacher] = useState('');
   const [editingSubjectId, setEditingSubjectId] = useState<string | null>(null);
   const [editingSubjectName, setEditingSubjectName] = useState('');
+  const [editingSubjectTeacher, setEditingSubjectTeacher] = useState('');
   const [confirmDeleteSubId, setConfirmDeleteSubId] = useState<string | null>(null);
 
   // --- Live Classes State ---
@@ -77,17 +84,51 @@ export const AdminPlatformControlsPanel: React.FC = () => {
     setLoadingSubjects(true);
     setLoadingClasses(true);
     setLoadingReports(true);
+
+    // 1. Load permanent subjects from Firestore first so admin edits survive server restarts
+    let cloudSubjects: ManagedSubject[] = [];
+    if (auth.currentUser) {
+      try {
+        const snap = await getDocs(query(collection(db, 'subjects'), limit(120)));
+        if (!snap.empty) {
+          cloudSubjects = snap.docs
+            .map((d) => ({ id: d.id, ...(d.data() as any) }))
+            .filter((s) => s && typeof s.name === 'string' && s.name.trim())
+            .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+        }
+      } catch {
+        cloudSubjects = [];
+      }
+    }
+
     const [subRes, clsRes, repRes] = await Promise.allSettled([
       fetch('/api/subjects', { cache: 'no-store' }),
       fetch('/api/live/classes', { cache: 'no-store' }),
       fetch('/api/community/reports', { headers: authHeaders, cache: 'no-store' }),
     ]);
 
-    if (subRes.status === 'fulfilled' && subRes.value.ok) {
+    if (cloudSubjects.length > 0) {
+      setSubjects(cloudSubjects);
+      publishManagedSubjects(cloudSubjects);
+      // Keep server subjects store permanently hydrated from Firestore
+      void fetch('/api/subjects/restore', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ subjects: cloudSubjects }),
+      }).catch(() => {});
+    } else if (subRes.status === 'fulfilled' && subRes.value.ok) {
       const data = await subRes.value.json().catch(() => ({}));
       if (Array.isArray(data.subjects)) {
         setSubjects(data.subjects);
         publishManagedSubjects(data.subjects);
+        // Seed Firestore permanently if empty
+        if (auth.currentUser) {
+          for (const s of data.subjects) {
+            if (s?.id) {
+              void setDoc(doc(db, 'subjects', s.id), { ...s }, { merge: true }).catch(() => {});
+            }
+          }
+        }
       }
     }
     setLoadingSubjects(false);
@@ -113,53 +154,118 @@ export const AdminPlatformControlsPanel: React.FC = () => {
     void loadAll();
   }, [loadAll]);
 
+  const persistSubjectCloud = (subject: ManagedSubject) => {
+    if (!auth.currentUser || !subject?.id) return;
+    const clean: Record<string, any> = {};
+    for (const [k, v] of Object.entries(subject)) {
+      if (v !== undefined) clean[k] = v;
+    }
+    void setDoc(doc(db, 'subjects', subject.id), clean, { merge: true }).catch(() => {});
+  };
+
+  const handleToggleNewClass = (cls: string) => {
+    setNewSubjectClasses((prev) =>
+      prev.includes(cls) ? prev.filter((c) => c !== cls) : [...prev, cls]
+    );
+  };
+
   const handleAddSubject = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newSubjectName.trim()) return;
+    const classLevels = newSubjectClasses.length > 0 ? newSubjectClasses : [...ALL_CLASS_LEVELS];
+    const assignedTeacherNames = newSubjectTeacher
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
     try {
       const res = await fetch('/api/subjects', {
         method: 'POST',
         headers: authHeaders,
-        body: JSON.stringify({ name: newSubjectName.trim(), color: newSubjectColor }),
+        body: JSON.stringify({
+          name: newSubjectName.trim(),
+          color: newSubjectColor,
+          visibleToStudents: newSubjectVisible,
+          classLevels,
+          assignedTeacherNames,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Could not add subject.');
-      if (Array.isArray(data.subjects)) {
-        setSubjects(data.subjects);
-        publishManagedSubjects(data.subjects);
-      }
-      if (data.subject?.id) {
-        void setDoc(doc(db, 'subjects', data.subject.id), { ...data.subject }, { merge: true }).catch(() => {});
-      }
+      const savedSub: ManagedSubject = {
+        ...data.subject,
+        visibleToStudents: newSubjectVisible,
+        classLevels,
+        ...(assignedTeacherNames.length > 0 ? { assignedTeacherNames } : {}),
+      };
+      const nextList = Array.isArray(data.subjects)
+        ? data.subjects.map((s: ManagedSubject) => (s.id === savedSub.id ? savedSub : s))
+        : [...subjects, savedSub];
+      setSubjects(nextList);
+      publishManagedSubjects(nextList);
+      persistSubjectCloud(savedSub);
       setNewSubjectName('');
-      flash('ok', `Added subject "${data.subject?.name || newSubjectName.trim()}".`);
+      setNewSubjectTeacher('');
+      setNewSubjectClasses([...ALL_CLASS_LEVELS]);
+      setNewSubjectVisible(true);
+      flash('ok', `Added "${savedSub.name}" (${classLevels.join(', ')}).`);
     } catch (err: any) {
       flash('err', err?.message || 'Failed to add subject.');
     }
   };
 
-  const handleRenameSubject = async (id: string) => {
-    if (!editingSubjectName.trim()) return;
+  const handleUpdateSubject = async (id: string, patch: Partial<ManagedSubject>, msg?: string) => {
+    // Optimistic UI update so toggles feel instant!
+    const prevSubjects = subjects;
+    const optimistic = subjects.map((s) => (s.id === id ? { ...s, ...patch, updatedAt: new Date().toISOString() } : s));
+    setSubjects(optimistic);
+    publishManagedSubjects(optimistic);
+
     try {
       const res = await fetch(`/api/subjects/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         headers: authHeaders,
-        body: JSON.stringify({ name: editingSubjectName.trim() }),
+        body: JSON.stringify(patch),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Could not rename subject.');
+      if (!res.ok) throw new Error(data.error || 'Could not update subject.');
+      const confirmedTarget = data.subject?.id ? data.subject : optimistic.find((s) => s.id === id);
+      if (confirmedTarget) {
+        persistSubjectCloud(confirmedTarget);
+      }
       if (Array.isArray(data.subjects)) {
         setSubjects(data.subjects);
         publishManagedSubjects(data.subjects);
       }
-      if (data.subject?.id) {
-        void setDoc(doc(db, 'subjects', data.subject.id), { ...data.subject }, { merge: true }).catch(() => {});
-      }
-      setEditingSubjectId(null);
-      flash('ok', `Subject renamed to "${data.subject?.name}".`);
+      if (msg) flash('ok', msg);
     } catch (err: any) {
-      flash('err', err?.message || 'Failed to rename subject.');
+      setSubjects(prevSubjects);
+      publishManagedSubjects(prevSubjects);
+      flash('err', err?.message || 'Failed to update subject.');
     }
+  };
+
+  const handleSaveSubjectEdit = async (id: string) => {
+    if (!editingSubjectName.trim()) return;
+    const assignedTeacherNames = editingSubjectTeacher
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await handleUpdateSubject(
+      id,
+      { name: editingSubjectName.trim(), assignedTeacherNames },
+      `Saved "${editingSubjectName.trim()}".`
+    );
+    setEditingSubjectId(null);
+  };
+
+  const handleToggleSubjectClass = (sub: ManagedSubject, cls: string) => {
+    const current = sub.classLevels && sub.classLevels.length > 0 ? sub.classLevels : [...ALL_CLASS_LEVELS];
+    const next = current.includes(cls) ? current.filter((c) => c !== cls) : [...current, cls];
+    if (next.length === 0) {
+      flash('err', 'Keep at least one class selected, or hide the subject from students.');
+      return;
+    }
+    void handleUpdateSubject(sub.id, { classLevels: next });
   };
 
   const handleDeleteSubject = async (id: string) => {
@@ -174,7 +280,9 @@ export const AdminPlatformControlsPanel: React.FC = () => {
         setSubjects(data.subjects);
         publishManagedSubjects(data.subjects);
       }
-      void deleteDoc(doc(db, 'subjects', id)).catch(() => {});
+      if (auth.currentUser) {
+        void deleteDoc(doc(db, 'subjects', id)).catch(() => {});
+      }
       setConfirmDeleteSubId(null);
       flash('ok', 'Subject removed across Doubts and dropdowns.');
     } catch (err: any) {
@@ -273,11 +381,11 @@ export const AdminPlatformControlsPanel: React.FC = () => {
       <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
-              <BookOpen className="w-4 h-4 text-blue-600" /> Official Subjects Manager
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <BookOpen className="w-4 h-4 text-violet-600 dark:text-violet-400" /> Doubt &amp; Official Subjects Manager
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Add, rename, or remove subjects. Changes immediately update Doubts filters and dropdowns across Edunova.
+              Add, rename, hide, or assign classes and teachers. Changes sync permanently to Firestore and immediately update Doubts filters and dropdowns.
             </p>
           </div>
           <button
@@ -290,95 +398,210 @@ export const AdminPlatformControlsPanel: React.FC = () => {
           </button>
         </div>
 
-        <form onSubmit={handleAddSubject} className="flex flex-wrap items-center gap-2">
-          <input
-            type="text"
-            value={newSubjectName}
-            onChange={(e) => setNewSubjectName(e.target.value)}
-            placeholder="New subject name (e.g., Computer Science)"
-            className="flex-1 min-w-[200px] h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 text-xs"
-          />
-          <div className="flex items-center gap-1">
-            {COLOR_SWATCHES.map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                onClick={() => setNewSubjectColor(hex)}
-                className={`w-6 h-6 rounded-full cursor-pointer border-2 ${newSubjectColor === hex ? 'border-slate-900 dark:border-white scale-110' : 'border-transparent'}`}
-                style={{ backgroundColor: hex }}
-                aria-label={`Select color ${hex}`}
-              />
-            ))}
+        <form onSubmit={handleAddSubject} className="space-y-3 rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/40 p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={newSubjectName}
+              onChange={(e) => setNewSubjectName(e.target.value)}
+              placeholder="New subject name (e.g., Economics, Computer Science)"
+              className="flex-1 min-w-[180px] h-9 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs"
+            />
+            <input
+              type="text"
+              value={newSubjectTeacher}
+              onChange={(e) => setNewSubjectTeacher(e.target.value)}
+              placeholder="Assigned teacher(s), comma-separated"
+              className="flex-1 min-w-[170px] h-9 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs"
+            />
+            <button
+              type="submit"
+              disabled={!newSubjectName.trim()}
+              className="h-9 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" /> Add Subject
+            </button>
           </div>
-          <button
-            type="submit"
-            disabled={!newSubjectName.trim()}
-            className="h-10 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" /> Add Subject
-          </button>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-bold text-slate-500 mr-1">Visible for:</span>
+              {ALL_CLASS_LEVELS.map((cls) => {
+                const active = newSubjectClasses.includes(cls);
+                return (
+                  <button
+                    key={cls}
+                    type="button"
+                    onClick={() => handleToggleNewClass(cls)}
+                    className={`px-2 py-1 rounded-lg font-bold border cursor-pointer transition ${
+                      active
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {cls.replace('Class ', '')}th
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1">
+                {COLOR_SWATCHES.map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    onClick={() => setNewSubjectColor(hex)}
+                    className={`w-5 h-5 rounded-full cursor-pointer border-2 ${newSubjectColor === hex ? 'border-slate-900 dark:border-white scale-110' : 'border-transparent'}`}
+                    style={{ backgroundColor: hex }}
+                    aria-label={`Select color ${hex}`}
+                  />
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setNewSubjectVisible((v) => !v)}
+                className={`px-2.5 py-1 rounded-lg font-bold inline-flex items-center gap-1 cursor-pointer border ${
+                  newSubjectVisible
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                    : 'bg-slate-200 text-slate-600 border-slate-300 dark:bg-slate-700 dark:text-slate-300'
+                }`}
+              >
+                {newSubjectVisible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                <span>{newSubjectVisible ? 'Visible' : 'Hidden'}</span>
+              </button>
+            </div>
+          </div>
         </form>
 
         {loadingSubjects ? (
           <div className="text-xs text-slate-500 flex items-center gap-2"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading subjects...</div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {subjects.map((sub) => {
               const isEditing = editingSubjectId === sub.id;
               const isConfirmDel = confirmDeleteSubId === sub.id;
+              const isVisible = sub.visibleToStudents !== false;
+              const activeClasses = sub.classLevels && sub.classLevels.length > 0 ? sub.classLevels : [...ALL_CLASS_LEVELS];
               return (
                 <div
                   key={sub.id}
-                  className="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50 px-3 py-2.5 flex items-center justify-between gap-2"
+                  className={`rounded-xl border px-3 py-3 space-y-2.5 transition ${
+                    isVisible
+                      ? 'border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50'
+                      : 'border-dashed border-slate-300 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-900/50 opacity-75'
+                  }`}
                 >
                   {isEditing ? (
-                    <div className="flex items-center gap-1.5 flex-1">
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={editingSubjectName}
+                          onChange={(e) => setEditingSubjectName(e.target.value)}
+                          placeholder="Subject name"
+                          className="flex-1 h-8 rounded-lg border border-blue-400 bg-white dark:bg-slate-900 px-2 text-xs"
+                          autoFocus
+                        />
+                        <button type="button" onClick={() => void handleSaveSubjectEdit(sub.id)} className="p-1.5 rounded-lg bg-emerald-600 text-white cursor-pointer" title="Save"><Check className="w-3.5 h-3.5" /></button>
+                        <button type="button" onClick={() => setEditingSubjectId(null)} className="p-1.5 rounded-lg bg-slate-200 dark:bg-slate-700 cursor-pointer" title="Cancel"><X className="w-3.5 h-3.5" /></button>
+                      </div>
                       <input
                         type="text"
-                        value={editingSubjectName}
-                        onChange={(e) => setEditingSubjectName(e.target.value)}
-                        className="flex-1 h-8 rounded-lg border border-blue-400 bg-white dark:bg-slate-900 px-2 text-xs"
-                        autoFocus
+                        value={editingSubjectTeacher}
+                        onChange={(e) => setEditingSubjectTeacher(e.target.value)}
+                        placeholder="Teacher name(s), comma-separated"
+                        className="w-full h-8 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs"
                       />
-                      <button type="button" onClick={() => void handleRenameSubject(sub.id)} className="p-1.5 rounded-lg bg-emerald-600 text-white cursor-pointer"><Check className="w-3.5 h-3.5" /></button>
-                      <button type="button" onClick={() => setEditingSubjectId(null)} className="p-1.5 rounded-lg bg-slate-200 dark:bg-slate-700 cursor-pointer"><X className="w-3.5 h-3.5" /></button>
                     </div>
                   ) : (
                     <>
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: sub.color || '#2563eb' }} />
-                        <span className="text-xs font-bold text-slate-900 dark:text-white truncate">{sub.name}</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: sub.color || '#2563eb' }} />
+                          <span className="text-xs font-extrabold text-slate-900 dark:text-white truncate">{sub.name}</span>
+                          {!isVisible && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300">
+                              Hidden
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isConfirmDel ? (
+                            <>
+                              <button type="button" onClick={() => void handleDeleteSubject(sub.id)} className="px-2 py-1 rounded-lg bg-rose-600 text-white text-[10px] font-bold cursor-pointer">Delete</button>
+                              <button type="button" onClick={() => setConfirmDeleteSubId(null)} className="px-2 py-1 rounded-lg bg-slate-200 dark:bg-slate-700 text-[10px] font-bold cursor-pointer">No</button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleUpdateSubject(
+                                    sub.id,
+                                    { visibleToStudents: !isVisible },
+                                    !isVisible ? `"${sub.name}" is now visible to students.` : `"${sub.name}" is hidden from students.`
+                                  )
+                                }
+                                className={`p-1.5 rounded-lg cursor-pointer transition ${
+                                  isVisible
+                                    ? 'text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
+                                    : 'text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700'
+                                }`}
+                                title={isVisible ? 'Hide from students' : 'Show to students'}
+                              >
+                                {isVisible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingSubjectId(sub.id);
+                                  setEditingSubjectName(sub.name);
+                                  setEditingSubjectTeacher((sub.assignedTeacherNames || []).join(', '));
+                                }}
+                                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                                title="Edit subject & teacher"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteSubId(sub.id)}
+                                className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                                title="Delete subject"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {isConfirmDel ? (
-                          <>
-                            <button type="button" onClick={() => void handleDeleteSubject(sub.id)} className="px-2 py-1 rounded-lg bg-rose-600 text-white text-[10px] font-bold cursor-pointer">Delete</button>
-                            <button type="button" onClick={() => setConfirmDeleteSubId(null)} className="px-2 py-1 rounded-lg bg-slate-200 dark:bg-slate-700 text-[10px] font-bold cursor-pointer">No</button>
-                          </>
-                        ) : (
-                          <>
+
+                      {/* Class-level visibility toggles */}
+                      <div className="flex flex-wrap items-center gap-1">
+                        {ALL_CLASS_LEVELS.map((cls) => {
+                          const enabled = activeClasses.includes(cls);
+                          return (
                             <button
+                              key={cls}
                               type="button"
-                              onClick={() => {
-                                setEditingSubjectId(sub.id);
-                                setEditingSubjectName(sub.name);
-                              }}
-                              className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
-                              title="Rename subject"
+                              onClick={() => handleToggleSubjectClass(sub, cls)}
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border cursor-pointer transition ${
+                                enabled
+                                  ? 'bg-indigo-100 text-indigo-800 border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-300 dark:border-indigo-800'
+                                  : 'bg-white/60 text-slate-400 border-slate-200 dark:bg-slate-900/60 dark:border-slate-700 line-through'
+                              }`}
                             >
-                              <Pencil className="w-3.5 h-3.5" />
+                              {cls}
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteSubId(sub.id)}
-                              className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
-                              title="Delete subject"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </>
-                        )}
+                          );
+                        })}
                       </div>
+
+                      {sub.assignedTeacherNames && sub.assignedTeacherNames.length > 0 && (
+                        <div className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                          <UserCheck className="w-3 h-3 text-blue-600 dark:text-sky-400 shrink-0" />
+                          <span className="truncate font-medium">{sub.assignedTeacherNames.join(', ')}</span>
+                        </div>
+                      )}
                     </>
                   )}
                 </div>

@@ -55,11 +55,11 @@ export const ListSkeleton: React.FC<{ rows?: number }> = ({ rows = 4 }) => (
 
 export const AppBootSkeleton: React.FC = () => (
   <div
-    className="min-h-dvh bg-slate-50 dark:bg-slate-950 flex"
+    className="min-h-dvh edunova-canvas flex"
     role="status"
     aria-label="Loading EduNova workspace"
   >
-    <aside className="hidden lg:flex w-64 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 flex-col gap-5 shrink-0">
+    <aside className="hidden lg:flex w-[232px] border-r border-violet-200/60 dark:border-violet-400/15 bg-white/80 dark:bg-[#0b0922]/85 p-4 flex-col gap-5 shrink-0">
       <div className="flex items-center gap-3">
         <SkeletonBlock className="h-9 w-9 rounded-xl" />
         <SkeletonBlock className="h-5 w-28" />
@@ -73,7 +73,7 @@ export const AppBootSkeleton: React.FC = () => (
         <SkeletonBlock className="h-14 w-full rounded-xl" />
       </div>
     </aside>
-    <main className="flex-1 p-5 sm:p-8 space-y-6 max-w-6xl mx-auto w-full">
+    <main className="flex-1 p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto w-full">
       <div className="flex items-center justify-between gap-4">
         <div className="space-y-2">
           <SkeletonBlock className="h-7 w-52" />
@@ -115,9 +115,9 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
   className = '',
 }) => (
   <div
-    className={`rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white/90 dark:bg-slate-900/80 px-6 py-12 text-center flex flex-col items-center justify-center min-h-[220px] ${className}`}
+    className={`rounded-2xl border border-dashed border-violet-200 dark:border-violet-800/60 bg-white/90 dark:bg-[#110e2b]/85 px-6 py-12 text-center flex flex-col items-center justify-center min-h-[220px] ${className}`}
   >
-    <div className="w-12 h-12 rounded-2xl bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 flex items-center justify-center mb-3.5">
+    <div className="w-12 h-12 rounded-2xl bg-violet-50 dark:bg-violet-950/60 text-violet-600 dark:text-violet-400 flex items-center justify-center mb-3.5">
       {icon || <Inbox className="w-5 h-5" />}
     </div>
     <h3 className="text-base font-semibold text-slate-900 dark:text-white">{title}</h3>
@@ -128,7 +128,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
       <button
         type="button"
         onClick={onAction}
-        className="mt-4 inline-flex items-center justify-center px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium transition-colors cursor-pointer"
+        className="mt-4 inline-flex items-center justify-center min-h-[40px] px-4 py-2 rounded-xl btn-edunova text-sm font-semibold cursor-pointer whitespace-nowrap"
       >
         {actionLabel}
       </button>
@@ -171,12 +171,12 @@ export const PaginationControls: React.FC<PaginationControlsProps> = ({
           onClick={() => onPageChange(safePage - 1)}
           disabled={safePage <= 1}
           aria-label="Previous page"
-          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs sm:text-sm font-medium text-slate-900 dark:text-white hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1 min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#110e2b] text-xs sm:text-sm font-medium text-slate-900 dark:text-white hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
         >
           <ChevronLeft className="w-4 h-4" />
           Prev
         </button>
-        <span className="px-2.5 text-xs sm:text-sm font-medium text-slate-600 dark:text-slate-400 tabular-nums">
+        <span className="px-2.5 text-xs sm:text-sm font-medium text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
           {safePage} / {totalPages}
         </span>
         <button
@@ -184,7 +184,7 @@ export const PaginationControls: React.FC<PaginationControlsProps> = ({
           onClick={() => onPageChange(safePage + 1)}
           disabled={safePage >= totalPages}
           aria-label="Next page"
-          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs sm:text-sm font-medium text-slate-900 dark:text-white hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1 min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#110e2b] text-xs sm:text-sm font-medium text-slate-900 dark:text-white hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
         >
           Next
           <ChevronRight className="w-4 h-4" />

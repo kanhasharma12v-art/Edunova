@@ -267,7 +267,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     .toUpperCase();
 
   return (
-    <div className="space-y-6 pb-28">
+    <div className="space-y-5 sm:space-y-6 pb-6 lg:pb-8">
       {/* Subtle toast */}
       {badgeToastMessage && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 rounded-xl shadow-lg text-xs font-semibold">

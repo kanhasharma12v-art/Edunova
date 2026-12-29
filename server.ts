@@ -1499,18 +1499,22 @@ interface ManagedSubjectRecord {
   icon?: string;
   code?: string;
   order?: number;
+  visibleToStudents?: boolean;
+  classLevels?: string[];
+  assignedTeacherNames?: string[];
   chapters?: string[];
   createdAt?: string;
   updatedAt?: string;
 }
 
 const SUBJECTS_STORE_FILE = path.join(DATA_DIR, 'subjects_store.json');
+const ALL_CLASS_LEVELS = ['Class 9', 'Class 10', 'Class 11', 'Class 12'];
 const DEFAULT_SERVER_SUBJECTS: ManagedSubjectRecord[] = [
-  { id: 'physics', name: 'Physics', icon: 'Atom', color: '#2563eb', order: 1, chapters: [] },
-  { id: 'chemistry', name: 'Chemistry', icon: 'FlaskConical', color: '#059669', order: 2, chapters: [] },
-  { id: 'biology', name: 'Biology', icon: 'Dna', color: '#dc2626', order: 3, chapters: [] },
-  { id: 'mathematics', name: 'Mathematics', icon: 'Calculator', color: '#d97706', order: 4, chapters: [] },
-  { id: 'computer-science', name: 'Computer Science', icon: 'Cpu', color: '#7c3aed', order: 5, chapters: [] },
+  { id: 'physics', name: 'Physics', icon: 'Atom', color: '#2563eb', order: 1, visibleToStudents: true, classLevels: [...ALL_CLASS_LEVELS], chapters: [] },
+  { id: 'chemistry', name: 'Chemistry', icon: 'FlaskConical', color: '#059669', order: 2, visibleToStudents: true, classLevels: [...ALL_CLASS_LEVELS], chapters: [] },
+  { id: 'biology', name: 'Biology', icon: 'Dna', color: '#dc2626', order: 3, visibleToStudents: true, classLevels: [...ALL_CLASS_LEVELS], chapters: [] },
+  { id: 'mathematics', name: 'Mathematics', icon: 'Calculator', color: '#d97706', order: 4, visibleToStudents: true, classLevels: [...ALL_CLASS_LEVELS], chapters: [] },
+  { id: 'computer-science', name: 'Computer Science', icon: 'Cpu', color: '#7c3aed', order: 5, visibleToStudents: true, classLevels: [...ALL_CLASS_LEVELS], chapters: [] },
 ];
 
 let managedSubjectsList: ManagedSubjectRecord[] = [...DEFAULT_SERVER_SUBJECTS];
@@ -1654,6 +1658,25 @@ app.get('/api/subjects', (_req: Request, res: Response) => {
   return res.json({ ok: true, subjects: managedSubjectsList });
 });
 
+function normalizeSubjectClassLevels(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const cleaned = raw
+    .map((v) => String(v || '').trim())
+    .filter((v) => v.length > 0 && v.length <= 40);
+  return cleaned.length > 0 ? Array.from(new Set(cleaned)) : [];
+}
+
+function normalizeTeacherNames(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return Array.from(
+    new Set(
+      raw
+        .map((v) => String(v || '').trim().slice(0, 80))
+        .filter(Boolean)
+    )
+  ).slice(0, 20);
+}
+
 app.post('/api/subjects', (req: Request, res: Response) => {
   const actor = resolveRequesterRole(req);
   if (actor.role !== 'admin') {
@@ -1668,6 +1691,9 @@ app.post('/api/subjects', (req: Request, res: Response) => {
   const color = typeof req.body?.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(req.body.color.trim())
     ? req.body.color.trim()
     : '#2563eb';
+  const visibleToStudents = typeof req.body?.visibleToStudents === 'boolean' ? req.body.visibleToStudents : true;
+  const classLevels = normalizeSubjectClassLevels(req.body?.classLevels);
+  const assignedTeacherNames = normalizeTeacherNames(req.body?.assignedTeacherNames);
   const nowIso = new Date().toISOString();
   const newSubject: ManagedSubjectRecord = {
     id,
@@ -1675,6 +1701,9 @@ app.post('/api/subjects', (req: Request, res: Response) => {
     color,
     icon: 'BookOpen',
     order: managedSubjectsList.length + 1,
+    visibleToStudents,
+    classLevels: classLevels && classLevels.length > 0 ? classLevels : [...ALL_CLASS_LEVELS],
+    ...(assignedTeacherNames && assignedTeacherNames.length > 0 ? { assignedTeacherNames } : {}),
     chapters: [],
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -1682,6 +1711,41 @@ app.post('/api/subjects', (req: Request, res: Response) => {
   managedSubjectsList.push(newSubject);
   savePersistedSubjects();
   return res.json({ ok: true, subject: newSubject, subjects: managedSubjectsList });
+});
+
+app.post('/api/subjects/restore', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Only admins can restore official subjects.' });
+  }
+  const incoming = Array.isArray(req.body?.subjects) ? req.body.subjects : [];
+  if (incoming.length === 0) {
+    return res.json({ ok: true, subjects: managedSubjectsList });
+  }
+  const cleaned: ManagedSubjectRecord[] = [];
+  for (const raw of incoming) {
+    if (!raw || typeof raw.id !== 'string' || typeof raw.name !== 'string' || !raw.name.trim()) continue;
+    const classLevels = normalizeSubjectClassLevels(raw.classLevels);
+    const assignedTeacherNames = normalizeTeacherNames(raw.assignedTeacherNames);
+    cleaned.push({
+      id: raw.id.trim().slice(0, 128),
+      name: raw.name.trim().slice(0, 80),
+      color: typeof raw.color === 'string' ? raw.color.trim().slice(0, 20) : '#2563eb',
+      icon: typeof raw.icon === 'string' ? raw.icon.trim().slice(0, 40) : 'BookOpen',
+      order: typeof raw.order === 'number' ? raw.order : cleaned.length + 1,
+      visibleToStudents: typeof raw.visibleToStudents === 'boolean' ? raw.visibleToStudents : true,
+      classLevels: classLevels && classLevels.length > 0 ? classLevels : [...ALL_CLASS_LEVELS],
+      ...(assignedTeacherNames && assignedTeacherNames.length > 0 ? { assignedTeacherNames } : {}),
+      chapters: Array.isArray(raw.chapters) ? raw.chapters.map((c: unknown) => String(c || '')).filter(Boolean) : [],
+      createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString(),
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+    });
+  }
+  if (cleaned.length > 0) {
+    managedSubjectsList = cleaned;
+    savePersistedSubjects();
+  }
+  return res.json({ ok: true, subjects: managedSubjectsList });
 });
 
 app.patch('/api/subjects/:id', (req: Request, res: Response) => {
@@ -1698,6 +1762,17 @@ app.patch('/api/subjects/:id', (req: Request, res: Response) => {
   }
   if (typeof req.body?.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(req.body.color.trim())) {
     updates.color = req.body.color.trim();
+  }
+  if (typeof req.body?.visibleToStudents === 'boolean') {
+    updates.visibleToStudents = req.body.visibleToStudents;
+  }
+  if (req.body?.classLevels !== undefined) {
+    const cls = normalizeSubjectClassLevels(req.body.classLevels);
+    if (cls) updates.classLevels = cls;
+  }
+  if (req.body?.assignedTeacherNames !== undefined) {
+    const teachers = normalizeTeacherNames(req.body.assignedTeacherNames);
+    if (teachers) updates.assignedTeacherNames = teachers;
   }
   updates.updatedAt = new Date().toISOString();
   managedSubjectsList[idx] = { ...managedSubjectsList[idx], ...updates };

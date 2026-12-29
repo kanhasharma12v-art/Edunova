@@ -32,7 +32,8 @@ import {
   AssignmentDashboardStats,
   Doubt,
 } from '../types';
-import { SUBJECTS } from '../lib/constants';
+import { useManagedSubjects } from '../lib/subjectsStore';
+import { useDebounce } from '../hooks/useDebounce';
 import { useAuth } from '../context/AuthContext';
 import { Button, Card, Badge, SectionTitle } from '../design-system';
 
@@ -73,6 +74,7 @@ function generatePreviewCode(subjectId: string): string {
 
 export const AdminTeacherAssignmentsPanel: React.FC = () => {
   const { sessionToken } = useAuth();
+  const managedSubjects = useManagedSubjects();
 
   const [assignments, setAssignments] = useState<TeacherAssignment[]>([]);
   const [teachers, setTeachers] = useState<TeacherProfileRecord[]>([]);
@@ -96,6 +98,8 @@ export const AdminTeacherAssignmentsPanel: React.FC = () => {
   const [filterClass, setFilterClass] = useState('all');
   const [filterBatch, setFilterBatch] = useState('');
   const [filterStatus, setFilterStatus] = useState('all');
+  const debouncedSearch = useDebounce(searchQuery, 400);
+  const debouncedBatch = useDebounce(filterBatch, 400);
 
   // Create / Edit Modal
   const [isFormOpen, setIsFormOpen] = useState(false);
@@ -143,9 +147,9 @@ export const AdminTeacherAssignmentsPanel: React.FC = () => {
       const params = new URLSearchParams();
       if (filterSubject !== 'all') params.set('subject', filterSubject);
       if (filterClass !== 'all') params.set('classLevel', filterClass);
-      if (filterBatch.trim()) params.set('batchId', filterBatch.trim());
+      if (debouncedBatch.trim()) params.set('batchId', debouncedBatch.trim());
       if (filterStatus !== 'all') params.set('status', filterStatus);
-      if (searchQuery.trim()) params.set('search', searchQuery.trim());
+      if (debouncedSearch.trim()) params.set('search', debouncedSearch.trim());
 
       const res = await fetch(`/api/admin/assignments?${params.toString()}`, {
         headers: authHeaders(),
@@ -175,7 +179,7 @@ export const AdminTeacherAssignmentsPanel: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [authHeaders, filterSubject, filterClass, filterBatch, filterStatus, searchQuery]);
+  }, [authHeaders, filterSubject, filterClass, debouncedBatch, filterStatus, debouncedSearch]);
 
   useEffect(() => {
     fetchData();
@@ -192,12 +196,13 @@ export const AdminTeacherAssignmentsPanel: React.FC = () => {
     setSelectedTeacherId(teachers[0]?.id || '');
     setFormTeacherName(teachers[0]?.displayName || '');
     setFormTeacherEmail(teachers[0]?.email || '');
-    setFormSubjectId('mathematics');
+    const defaultSubId = managedSubjects[0]?.id || 'mathematics';
+    setFormSubjectId(defaultSubId);
     setFormClassLevel('Class 11');
     setFormClassLevels(['Class 11']);
     setFormStream('PCM');
     setFormBatchId('JEE 2027');
-    setFormAccessCode(generatePreviewCode('mathematics'));
+    setFormAccessCode(generatePreviewCode(defaultSubId));
     setFormStatus('active');
     setFormRoleType('primary');
     setFormSingleUse(false);
@@ -570,7 +575,7 @@ export const AdminTeacherAssignmentsPanel: React.FC = () => {
             className="bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-2 text-xs font-semibold"
           >
             <option value="all">All Subjects</option>
-            {SUBJECTS.map((s) => (
+            {managedSubjects.map((s) => (
               <option key={s.id} value={s.id}>{s.name}</option>
             ))}
           </select>
@@ -917,7 +922,7 @@ export const AdminTeacherAssignmentsPanel: React.FC = () => {
                     }}
                     className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 font-semibold"
                   >
-                    {SUBJECTS.map((s) => (
+                    {managedSubjects.map((s) => (
                       <option key={s.id} value={s.id}>{s.name}</option>
                     ))}
                   </select>

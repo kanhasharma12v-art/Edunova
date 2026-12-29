@@ -144,7 +144,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
   const [retryTick, setRetryTick] = useState(0);
   const [filterTab, setFilterTab] = useState<'all' | 'live' | 'upcoming' | 'recordings' | 'analytics'>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const debouncedSearch = useDebounce(searchQuery, 200);
+  const debouncedSearch = useDebounce(searchQuery, 350);
   const [currentPage, setCurrentPage] = useState(1);
   const PAGE_SIZE = 9;
 
@@ -882,7 +882,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
   const recordedCount = visibleClasses.filter((c) => c.status === 'AVAILABLE' || !!c.recordingUrl).length;
 
   return (
-    <div className="max-w-6xl mx-auto px-0 sm:px-1 py-2 pb-28 space-y-5 animate-slide-up">
+    <div className="w-full py-1 pb-6 lg:pb-8 space-y-5 sm:space-y-6 animate-slide-up">
       {/* 1. Modern Luminous Header Banner */}
       <section className="hero-edunova rounded-3xl text-white p-5 sm:p-7 overflow-hidden relative">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">

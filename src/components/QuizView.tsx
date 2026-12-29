@@ -148,9 +148,9 @@ export const QuizView: React.FC<QuizViewProps> = ({
     }
 
     return (
-      <div className="space-y-6 pb-24">
+      <div className="space-y-5 sm:space-y-6 pb-6 lg:pb-8">
         {/* Quiz Header Bar */}
-        <div className="bg-white rounded-3xl p-5 border border-slate-200 shadow-sm flex items-center justify-between">
+        <div className="bg-white dark:bg-[#110e2b] rounded-2xl p-5 border border-slate-200 dark:border-violet-400/15 shadow-xs flex items-center justify-between">
           <div>
             <span className="text-[11px] font-bold text-indigo-700 bg-indigo-50 px-2.5 py-0.5 rounded-full">
               {activeQuiz.subject} • {activeQuiz.chapter}
@@ -322,7 +322,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
   // Quizzes Hub View
   return (
-    <div className="space-y-6 pb-24">
+    <div className="space-y-5 sm:space-y-6 pb-6 lg:pb-8">
       {/* 1. Header & Actions */}
       <div className="flex items-center justify-between">
         <div>

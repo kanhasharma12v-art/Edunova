@@ -19,9 +19,9 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { Doubt, MistakeItem, LiveClass } from '../types';
-import { EduNovaBuddiesWidget } from './EduNovaBuddiesWidget';
 import heroAtom3d from '../assets/images/edunova_hero_3d_1797853635538.jpg';
 import focusBanner from '../assets/images/student_focus_banner_1797853143489.jpg';
+import HeroReadingMascots from './HeroReadingMascots';
 import {
   getStudyFocusStats,
   getStudyGoals,
@@ -400,8 +400,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       : { top: `${materialsCount}`, accent: 'Notes', sub: `${subjectFoldersCount} subjects open` };
 
   return (
-    <div className="space-y-4 sm:space-y-6 pb-28 animate-slide-up">
-      {/* 1. ELECTRIC ROYAL PURPLE-INDIGO SWIPEABLE HERO CAROUSEL */}
+    <div className="space-y-5 sm:space-y-6 pb-6 lg:pb-8 animate-slide-up">
+      {/* 1. CLEAN, COMPACT REDESIGNED HERO BANNER (No stacked photos, unified color lighting) */}
       <section className="space-y-2.5">
         <div
           onPointerDown={handleHeroPointerDown}
@@ -415,23 +415,24 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               e.stopPropagation();
             }
           }}
-          className="relative overflow-hidden rounded-[28px] hero-edunova text-white min-h-[212px] sm:min-h-[236px] select-none touch-pan-y cursor-grab active:cursor-grabbing"
+          className="relative overflow-hidden rounded-[24px] hero-edunova text-white min-h-[154px] sm:min-h-[196px] lg:min-h-[216px] select-none touch-pan-y cursor-grab active:cursor-grabbing"
+          style={{
+            background:
+              'radial-gradient(ellipse 46% 96% at 84% 58%, rgba(56, 189, 248, 0.24) 0%, rgba(99, 102, 241, 0.22) 38%, transparent 72%), radial-gradient(ellipse 56% 92% at 14% 92%, rgba(124, 58, 237, 0.42) 0%, transparent 64%), linear-gradient(122deg, #1b0e78 0%, #2f19b8 48%, #5214d8 86%, #6a1ae8 100%)',
+          }}
         >
-          {/* Decorative soft aurora glow blobs */}
+          {/* Subtle unified lighting washes matching mascot hoodie & book tones */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute -top-20 right-16 w-64 h-64 rounded-full bg-sky-400/25 blur-2xl"
+            className="pointer-events-none absolute -top-14 right-8 w-48 h-48 rounded-full bg-sky-400/18 blur-3xl"
           />
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute -bottom-24 -left-12 w-60 h-60 rounded-full bg-fuchsia-400/25 blur-2xl"
+            className="pointer-events-none absolute -bottom-16 -left-8 w-44 h-44 rounded-full bg-violet-400/24 blur-3xl"
           />
 
-          {/* Decorative 4-point sparkles */}
-          <Sparkles
-            aria-hidden="true"
-            className="animate-sparkle-twinkle pointer-events-none hidden sm:block absolute top-6 right-[38%] w-5 h-5 text-[#ffd426]/80"
-          />
+          {/* Seamless reading mascots placed directly inside hero lighting (zero stacked book photo) */}
+          <HeroReadingMascots className="absolute right-2 sm:right-5 lg:right-8 bottom-[5px] sm:bottom-[8px] w-[38%] sm:w-[32%] lg:w-[28%] max-w-[222px] z-[2]" />
 
           {/* Smooth GPU-accelerated sliding track */}
           <div
@@ -445,58 +446,45 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             {heroSlides.map((slide, idx) => (
               <div
                 key={idx}
-                className="w-full shrink-0 p-5 sm:p-7 lg:p-8 min-h-[222px] sm:min-h-[246px] flex items-center"
+                className="w-full shrink-0 px-4 py-3.5 sm:px-7 sm:py-5 min-h-[154px] sm:min-h-[196px] lg:min-h-[216px] flex items-center"
               >
-                <div className="w-full grid grid-cols-12 items-center gap-4 sm:gap-6">
-                  <div className="col-span-12 sm:col-span-7 lg:col-span-7 pr-[124px] sm:pr-0 space-y-2.5 sm:space-y-3">
-                    <p className="text-sm sm:text-base font-bold text-white/95 tracking-tight">
-                      {slide.greeting}
-                    </p>
+                <div className="w-full max-w-[60%] sm:max-w-[64%] lg:max-w-[66%] space-y-2 sm:space-y-2.5">
+                  <p className="text-[11px] sm:text-xs font-bold uppercase tracking-wider text-indigo-100/85">
+                    {slide.greeting}
+                  </p>
 
-                    <h1 className="text-[24px] sm:text-4xl lg:text-[42px] font-extrabold leading-[1.12] tracking-tight text-white">
-                      {slide.titleStart}{' '}
-                      <span className="text-[#ffd426]">{slide.highlight}</span>{' '}
-                      {slide.titleEnd}
-                    </h1>
+                  <h1 className="text-[18px] sm:text-[26px] lg:text-[32px] font-extrabold leading-[1.14] tracking-tight text-white drop-shadow-[0_2px_10px_rgba(16,6,68,0.35)]">
+                    {slide.titleStart}{' '}
+                    <span className="text-[#ffd426]">{slide.highlight}</span>{' '}
+                    {slide.titleEnd}
+                  </h1>
 
-                    <p className="text-xs sm:text-sm font-medium text-indigo-100/92 line-clamp-2 max-w-md leading-relaxed">
-                      {slide.subtitle}
-                    </p>
+                  <p className="hidden sm:block text-xs lg:text-[13px] font-medium text-indigo-100/88 line-clamp-1 max-w-md">
+                    {slide.subtitle}
+                  </p>
 
-                    <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 pt-1.5">
-                      <button
-                        type="button"
-                        onClick={slide.onCta}
-                        className="h-10 sm:h-11 px-4 sm:px-6 rounded-full bg-white text-[#28139e] hover:bg-violet-50 font-extrabold text-xs sm:text-sm shadow-[0_12px_28px_-8px_rgba(12,7,51,0.48)] inline-flex items-center gap-2 cursor-pointer transition active:scale-95"
-                      >
-                        <Play className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-[#5b18e8] text-[#5b18e8]" />
-                        <span>{slide.ctaLabel}</span>
-                      </button>
+                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 pt-0.5 sm:pt-1">
+                    <button
+                      type="button"
+                      onClick={slide.onCta}
+                      className="h-8 sm:h-9 px-3 sm:px-4 rounded-full bg-white text-[#23108f] hover:bg-violet-50 font-extrabold text-[11px] sm:text-[13px] shadow-[0_8px_18px_-6px_rgba(10,5,44,0.48)] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition active:scale-95 shrink-0"
+                    >
+                      <Play className="w-3 h-3 fill-[#5214d8] text-[#5214d8] shrink-0" />
+                      <span>{slide.ctaLabel}</span>
+                    </button>
 
-                      <button
-                        type="button"
-                        onClick={() => onOpenAskDoubt('type')}
-                        className="h-10 sm:h-11 px-3.5 sm:px-4 rounded-full bg-white/14 hover:bg-white/24 border border-white/28 backdrop-blur-xs text-white font-bold text-xs sm:text-sm inline-flex items-center gap-1.5 cursor-pointer transition active:scale-95"
-                      >
-                        <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                        <span>Ask Doubt</span>
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenAskDoubt('type')}
+                      className="h-8 sm:h-9 px-3 sm:px-3.5 rounded-full bg-white/15 hover:bg-white/24 border border-white/28 backdrop-blur-xs text-white font-bold text-[11px] sm:text-[13px] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer transition active:scale-95 shrink-0"
+                    >
+                      <Plus className="w-3 h-3 shrink-0" />
+                      <span>Doubt</span>
+                    </button>
                   </div>
-
-                  {/* Space reserved for the live sitting EduNova buddies */}
-                  <div className="hidden sm:block sm:col-span-5 lg:col-span-5" aria-hidden="true" />
                 </div>
               </div>
             ))}
-          </div>
-
-          {/* LIVE REAL-TIME EDUNOVA BUDDIES — Seated permanently on the Home hero, flipping pages! */}
-          <div className="hidden sm:flex items-end justify-end absolute right-4 lg:right-8 bottom-0 z-20 pointer-events-auto">
-            <EduNovaBuddiesWidget onTapStudy={() => onOpenAITutor(undefined, 'doubt')} />
-          </div>
-          <div className="sm:hidden absolute right-0.5 bottom-0 z-20 pointer-events-auto">
-            <EduNovaBuddiesWidget compact onTapStudy={() => onOpenAITutor(undefined, 'doubt')} />
           </div>
         </div>
 

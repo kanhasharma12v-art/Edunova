@@ -17,6 +17,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider, useTheme } from './context/ThemeContext';
 import { Navbar } from './components/Navbar';
 import { BottomNav, TabType } from './components/BottomNav';
+import { DesktopNavRail } from './components/DesktopNavRail';
 import { QuickJumpPalette } from './components/QuickJumpPalette';
 import { AuthEntryScreen } from './components/AuthEntryScreen';
 import { StudentOnboardingModal } from './components/StudentOnboardingModal';
@@ -2572,9 +2573,39 @@ function MainApp() {
     currentTab === 'community' ||
     (isLibraryFullScreen && currentTab === 'learn');
 
+  const activeLiveCount = scopedLiveClassesForRole.filter(
+    (c) => c.status === 'LIVE' || (c.status as string) === 'live' || Boolean((c as any).isLive)
+  ).length;
+
+  const handleSelectNavTab = (tab: TabType) => {
+    if (tab !== 'live') setIsLiveClassroomOpen(false);
+    if (tab !== 'learn') setIsLibraryFullScreen(false);
+    if (tab === 'ai') {
+      setAiInitialQuery('');
+      setAiInitialTab('doubt');
+    }
+    setCurrentTab(tab);
+  };
+
   return (
-    <div className="min-h-dvh edunova-canvas text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200 overflow-x-clip">
+    <div
+      className={`min-h-dvh edunova-canvas text-slate-900 dark:text-slate-100 flex flex-col font-sans transition-colors duration-200 overflow-x-clip ${
+        !hideAppChrome ? 'lg:pl-[232px]' : ''
+      }`}
+    >
       <OfflineBanner onReconnect={() => setReconnectTick((t) => t + 1)} />
+      {/* 0. Persistent Desktop Left Navigation Rail (lg+) */}
+      {!hideAppChrome && (
+        <DesktopNavRail
+          currentTab={currentTab}
+          onSelectTab={handleSelectNavTab}
+          onPrefetchTab={prefetchTabChunk}
+          onOpenQuickJump={() => setIsQuickJumpOpen(true)}
+          pendingDoubtsCount={pendingDoubtsCount}
+          liveClassesCount={activeLiveCount}
+        />
+      )}
+
       {/* 1. Header Navbar (hidden in fullscreen live classroom, library chapter, schedule/upload pages) */}
       {!hideAppChrome && (
         <Navbar
@@ -2590,7 +2621,7 @@ function MainApp() {
         className={
           hideAppChrome
             ? 'flex-1 w-full p-0 min-w-0'
-            : 'flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-24 sm:pb-28 min-w-0'
+            : 'flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-24 lg:pb-10 min-w-0'
         }
       >
         <div key={currentTab} className={hideAppChrome ? '' : 'animate-page-enter'}>
@@ -2771,22 +2802,14 @@ function MainApp() {
         </div>
       </main>
 
-      {/* 3. Mobile-First Bottom Navigation (hidden in fullscreen workspaces) */}
+      {/* 3. Mobile-First Bottom Navigation (hidden on lg+ and in fullscreen workspaces) */}
       {!hideAppChrome && (
         <BottomNav
           currentTab={currentTab}
-          onSelectTab={(tab) => {
-            if (tab !== 'live') setIsLiveClassroomOpen(false);
-            if (tab !== 'learn') setIsLibraryFullScreen(false);
-            if (tab === 'ai') {
-              setAiInitialQuery('');
-              setAiInitialTab('doubt');
-            }
-            setCurrentTab(tab);
-          }}
+          onSelectTab={handleSelectNavTab}
           onPrefetchTab={prefetchTabChunk}
           pendingDoubtsCount={pendingDoubtsCount}
-          liveClassesCount={scopedLiveClassesForRole.filter((c) => c.status === 'LIVE' || (c.status as string) === 'live' || Boolean((c as any).isLive)).length}
+          liveClassesCount={activeLiveCount}
         />
       )}
 
@@ -2942,7 +2965,9 @@ function MainApp() {
       {saveNotice && (
         <div
           role="alert"
-          className={`fixed bottom-20 left-1/2 -translate-x-1/2 z-[120] max-w-md w-[calc(100%-2rem)] px-4 py-3 rounded-xl shadow-lg border text-sm font-medium flex items-start justify-between gap-3 ${
+          className={`fixed bottom-20 lg:bottom-6 left-1/2 -translate-x-1/2 ${
+            !hideAppChrome ? 'lg:left-[calc(50%+116px)]' : ''
+          } z-[120] max-w-md w-[calc(100%-2rem)] px-4 py-3 rounded-xl shadow-lg border text-sm font-medium flex items-start justify-between gap-3 ${
             saveNotice.type === 'error'
               ? 'bg-red-50 dark:bg-red-950/90 border-red-200 dark:border-red-800 text-red-800 dark:text-red-200'
               : 'bg-sky-50 dark:bg-sky-950/90 border-sky-200 dark:border-sky-800 text-sky-800 dark:text-sky-200'

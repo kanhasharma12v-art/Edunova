@@ -939,6 +939,26 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
   const handleReactPost = async (postId: string, emoji: string) => {
     if (!activeGroup) return;
     setReactPickerPostId(null);
+
+    // Optimistic UI: toggle emoji immediately before network request completes
+    let snapshot: CommunityPost[] = [];
+    setPosts((prev) => {
+      snapshot = prev;
+      return prev.map((p) => {
+        if (p.id !== postId) return p;
+        const nextReactions: Record<string, string[]> = { ...(p.reactions || {}) };
+        const users = Array.isArray(nextReactions[emoji]) ? [...nextReactions[emoji]] : [];
+        if (users.includes(userId)) {
+          const filtered = users.filter((id) => id !== userId);
+          if (filtered.length > 0) nextReactions[emoji] = filtered;
+          else delete nextReactions[emoji];
+        } else {
+          nextReactions[emoji] = [...users, userId];
+        }
+        return { ...p, reactions: nextReactions };
+      });
+    });
+
     try {
       const res = await fetch(`/api/community/groups/${encodeURIComponent(activeGroup.id)}/posts/${encodeURIComponent(postId)}/react`, {
         method: 'POST',
@@ -946,7 +966,12 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         body: JSON.stringify({ userId, emoji }),
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data.reactions) {
+      if (!res.ok) {
+        setPosts(snapshot);
+        showToast('error', 'Could not add reaction.');
+        return;
+      }
+      if (data.reactions) {
         setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, reactions: data.reactions } : p)));
         if (currentUser) {
           setDoc(
@@ -957,6 +982,7 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
         }
       }
     } catch {
+      setPosts(snapshot);
       showToast('error', 'Could not add reaction.');
     }
   };
@@ -1094,29 +1120,64 @@ export const CommunityChatView: React.FC<CommunityChatViewProps> = ({ onClose })
 
   const handleLikeComment = async (postId: string, commentId: string) => {
     if (!activeGroup) return;
+
+    // Optimistic UI: update like count and active state instantly
+    let snapshot: CommunityPost[] = [];
+    let optimisticComments: CommunityPost['comments'] = [];
+    setPosts((prev) => {
+      snapshot = prev;
+      return prev.map((p) => {
+        if (p.id !== postId) return p;
+        const nextComments = (p.comments || []).map((c) => {
+          if (c.id !== commentId) return c;
+          const prevLikes = Array.isArray(c.likes) ? c.likes : [];
+          const nextLikes = prevLikes.includes(userId)
+            ? prevLikes.filter((id) => id !== userId)
+            : [...prevLikes, userId];
+          return { ...c, likes: nextLikes };
+        });
+        optimisticComments = nextComments;
+        return { ...p, comments: nextComments };
+      });
+    });
+
     try {
       const res = await fetch(
         `/api/community/groups/${encodeURIComponent(activeGroup.id)}/posts/${encodeURIComponent(postId)}/comments/${encodeURIComponent(commentId)}/like`,
         { method: 'POST', headers: authHeaders, body: JSON.stringify({ userId }) }
       );
       const data = await res.json().catch(() => ({}));
-      if (res.ok && Array.isArray(data.likes)) {
-        const target = posts.find((p) => p.id === postId);
-        const nextComments = (target?.comments || []).map((c) =>
+      if (!res.ok) {
+        setPosts(snapshot);
+        return;
+      }
+      if (Array.isArray(data.likes)) {
+        const finalComments = (optimisticComments || []).map((c) =>
           c.id === commentId ? { ...c, likes: data.likes } : c
         );
         setPosts((prev) =>
-          prev.map((p) => (p.id === postId ? { ...p, comments: nextComments } : p))
+          prev.map((p) =>
+            p.id === postId
+              ? {
+                  ...p,
+                  comments: (p.comments || []).map((c) =>
+                    c.id === commentId ? { ...c, likes: data.likes } : c
+                  ),
+                }
+              : p
+          )
         );
-        if (currentUser && target) {
+        if (currentUser) {
           setDoc(
             doc(db, 'communityGroups', activeGroup.id, 'posts', postId),
-            { comments: stripUndefined(nextComments) },
+            { comments: stripUndefined(finalComments) },
             { merge: true }
           ).catch(() => {});
         }
       }
-    } catch {}
+    } catch {
+      setPosts(snapshot);
+    }
   };
 
   const handleReportComment = async (postId: string, commentId: string) => {

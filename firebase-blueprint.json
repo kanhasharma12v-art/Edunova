@@ -298,6 +298,47 @@
         "createdAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "groupId", "userId", "day", "startTime", "endTime", "subject", "classLevel", "createdAt"]
+    },
+    "Subject": {
+      "title": "Subject",
+      "description": "Admin-managed official subject with per-class visibility and teacher assignments",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "color": { "type": "string", "maxLength": 20 },
+        "icon": { "type": "string", "maxLength": 40 },
+        "order": { "type": "number" },
+        "visibleToStudents": { "type": "boolean" },
+        "classLevels": { "type": "array" },
+        "assignedTeacherNames": { "type": "array" },
+        "chapters": { "type": "array" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "name"]
+    },
+    "StudentAccessCode": {
+      "title": "StudentAccessCode",
+      "description": "Admin-only permanent backup of assigned student access codes (salted scrypt hashes only, never raw codes)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 80 },
+        "studentEmail": { "type": "string", "maxLength": 120 },
+        "classLevel": { "type": "string", "maxLength": 40 },
+        "stream": { "type": "string", "enum": ["PCM", "PCB", "PCMB"] },
+        "batchId": { "type": "string", "maxLength": 80 },
+        "codeMask": { "type": "string", "maxLength": 32 },
+        "codeSalt": { "type": "string" },
+        "codeHash": { "type": "string" },
+        "codeLookup": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "inactive", "suspended", "revoked"] },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "studentId", "studentName", "classLevel", "status", "codeSalt", "codeHash"]
     }
   },
   "firestore": {
@@ -368,6 +409,14 @@
     "/communityGroups/{groupId}/timetable/{entryId}": {
       "schema": "CommunityTimetableEntry",
       "description": "Study timetable entries inside a community group"
+    },
+    "/subjects/{subjectId}": {
+      "schema": "Subject",
+      "description": "Admin-managed subjects controlling visibility to students per class and teacher assignment"
+    },
+    "/studentAccessCodes/{codeId}": {
+      "schema": "StudentAccessCode",
+      "description": "Admin-only permanent cloud backup of hashed student access code records"
     }
   }
 }

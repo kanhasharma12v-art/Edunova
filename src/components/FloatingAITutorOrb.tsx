@@ -17,10 +17,13 @@ interface Pos {
 
 function clampPos(x: number, y: number): Pos {
   if (typeof window === 'undefined') return { x: 280, y: 520 };
-  const maxX = Math.max(MARGIN, window.innerWidth - ORB_WIDTH - MARGIN);
-  const maxY = Math.max(MARGIN + 56, window.innerHeight - ORB_HEIGHT - 84);
+  const isDesktop = window.innerWidth >= 1024;
+  const minX = isDesktop ? 232 + MARGIN : MARGIN;
+  const bottomReserve = isDesktop ? 24 : 84;
+  const maxX = Math.max(minX, window.innerWidth - ORB_WIDTH - MARGIN);
+  const maxY = Math.max(MARGIN + 56, window.innerHeight - ORB_HEIGHT - bottomReserve);
   return {
-    x: Math.min(Math.max(MARGIN, x), maxX),
+    x: Math.min(Math.max(minX, x), maxX),
     y: Math.min(Math.max(MARGIN + 56, y), maxY),
   };
 }

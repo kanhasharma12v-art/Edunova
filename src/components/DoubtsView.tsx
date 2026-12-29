@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   HelpCircle,
   Plus,
@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { Doubt } from '../types';
 import { useAuth } from '../context/AuthContext';
-import { SUBJECTS } from '../lib/constants';
+import { filterSubjectsForStudent, useManagedSubjects } from '../lib/subjectsStore';
 import { useDebounce } from '../hooks/useDebounce';
 import { PaginationControls } from './ui/ProductionUI';
 
@@ -43,11 +43,20 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'solving' | 'solved'>('all');
   const [subjectFilter, setSubjectFilter] = useState<string>(lockedSubjectId || 'all');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const debouncedSearch = useDebounce(searchQuery, 200);
+  const debouncedSearch = useDebounce(searchQuery, 400);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const PAGE_SIZE = 10;
   const [deletingDoubtId, setDeletingDoubtId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const managedSubjects = useManagedSubjects();
+  const visibleSubjects = useMemo(
+    () =>
+      isTeacher
+        ? managedSubjects
+        : filterSubjectsForStudent(managedSubjects, userProfile?.grade),
+    [managedSubjects, isTeacher, userProfile?.grade]
+  );
 
   const effectiveSubjectFilter = lockedSubjectId || subjectFilter;
   const activeStudentId = currentUser?.uid || userProfile?.id || '';
@@ -115,7 +124,7 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
   const solvedCount = ownDoubtsForCounts.filter((d) => d.status === 'solved').length;
 
   return (
-    <div className="space-y-5 pb-28 animate-slide-up">
+    <div className="space-y-5 sm:space-y-6 pb-6 lg:pb-8 animate-slide-up">
       {/* Top Glass Header */}
       <section className="glass-panel rounded-3xl p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -220,7 +229,7 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
                 >
                   All Subjects
                 </button>
-                {SUBJECTS.map((sub) => (
+                {visibleSubjects.map((sub) => (
                   <button
                     key={sub.id}
                     onClick={() => setSubjectFilter(sub.id)}
@@ -270,13 +279,7 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
             return (
               <div
                 key={doubt.id}
-                className={`glass-panel card-3d-hover rounded-3xl p-5 border-l-4 space-y-3.5 ${
-                  doubt.status === 'solved'
-                    ? 'border-l-emerald-500'
-                    : doubt.status === 'accepted' || doubt.status === 'solving'
-                    ? 'border-l-blue-500'
-                    : 'border-l-amber-400'
-                }`}
+                className="glass-panel card-3d-hover rounded-2xl p-5 space-y-3.5"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
@@ -284,11 +287,16 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
                       <span className="text-xs font-bold text-blue-700 dark:text-sky-300 bg-blue-50 dark:bg-blue-950/60 px-2.5 py-0.5 rounded-full">
                         {doubt.subjectName}
                       </span>
+                      {doubt.classLevel && (
+                        <span className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200/80 dark:border-indigo-800/60 px-2 py-0.5 rounded-full">
+                          {doubt.classLevel}
+                        </span>
+                      )}
                       <span className="text-xs text-slate-500 dark:text-slate-400 font-medium truncate">{doubt.chapterTitle}</span>
                     </div>
                     {isTeacher && (
                       <p className="text-xs font-semibold text-slate-600 dark:text-slate-400 mt-1">
-                        Student: {doubt.studentName}
+                        Student: {doubt.studentName}{doubt.classLevel ? ` · ${doubt.classLevel}` : ''}
                       </p>
                     )}
                   </div>

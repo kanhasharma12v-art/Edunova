@@ -3013,11 +3013,21 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     const next = existing.includes(currentUid)
       ? existing.filter((id) => id !== currentUid)
       : [...existing, currentUid];
-    await setDoc(
-      doc(db, 'liveClasses', liveClass.id, 'questions', q.id),
-      { upvotes: next },
-      { merge: true }
-    ).catch(() => {});
+    // Optimistic UI: update upvote state immediately before cloud write finishes
+    setQuestions((prev) =>
+      prev.map((item) => (item.id === q.id ? { ...item, upvotes: next } : item))
+    );
+    try {
+      await setDoc(
+        doc(db, 'liveClasses', liveClass.id, 'questions', q.id),
+        { upvotes: next },
+        { merge: true }
+      );
+    } catch {
+      setQuestions((prev) =>
+        prev.map((item) => (item.id === q.id ? { ...item, upvotes: existing } : item))
+      );
+    }
   };
 
   const handleUpdateQuestionStatus = async (

@@ -13,7 +13,10 @@ import {
   Users,
   AlertCircle,
 } from 'lucide-react';
+import { collection, deleteDoc, doc, getDocs, limit, query, setDoc } from 'firebase/firestore';
+import { db, auth } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
+import { useDebounce } from '../hooks/useDebounce';
 
 interface StudentAccessRecord {
   id: string;
@@ -37,6 +40,7 @@ export const AdminStudentAccessPanel: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebounce(search, 350);
   const [classFilter, setClassFilter] = useState('all');
 
   const [showCreate, setShowCreate] = useState(false);
@@ -62,22 +66,93 @@ export const AdminStudentAccessPanel: React.FC = () => {
     [sessionToken]
   );
 
+  const stripUndefined = (obj: Record<string, any>) => {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v !== undefined) out[k] = v;
+    }
+    return out;
+  };
+
+  const backupToCloud = useCallback(async (record: any) => {
+    if (!auth.currentUser || !record?.id) return;
+    try {
+      await setDoc(doc(db, 'studentAccessCodes', record.id), stripUndefined(record), { merge: true });
+    } catch (err) {
+      console.warn('Cloud backup skipped for student code:', err);
+    }
+  }, []);
+
   const fetchStudents = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
+      // 1. Pull permanent cloud records from Firestore (survives refreshes & server restarts)
+      let cloudRecords: any[] = [];
+      if (auth.currentUser) {
+        try {
+          const snap = await getDocs(query(collection(db, 'studentAccessCodes'), limit(500)));
+          cloudRecords = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        } catch {
+          cloudRecords = [];
+        }
+      }
+
+      // 2. Restore any cloud-only codes back into the active server lookup index
+      if (cloudRecords.length > 0) {
+        const restoreRes = await fetch('/api/student-access/restore', {
+          method: 'POST',
+          headers: authHeaders(true),
+          body: JSON.stringify({ records: cloudRecords }),
+        }).catch(() => null);
+        if (restoreRes && restoreRes.ok) {
+          const restoredData = await restoreRes.json().catch(() => ({}));
+          if (Array.isArray(restoredData?.students)) {
+            setStudents(restoredData.students);
+            // Also push any server-only records up to Firestore
+            const backupRes = await fetch('/api/student-access/backup', { headers: authHeaders() }).catch(() => null);
+            if (backupRes && backupRes.ok) {
+              const bd = await backupRes.json().catch(() => ({}));
+              const cloudIds = new Set(cloudRecords.map((r) => r.id));
+              if (Array.isArray(bd?.records)) {
+                for (const rec of bd.records) {
+                  if (rec?.id && !cloudIds.has(rec.id)) {
+                    void backupToCloud(rec);
+                  }
+                }
+              }
+            }
+            return;
+          }
+        }
+      }
+
       const res = await fetch('/api/student-access', { headers: authHeaders() });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || 'Could not load student access codes.');
       }
-      setStudents(Array.isArray(data.students) ? data.students : []);
+      const list = Array.isArray(data.students) ? data.students : [];
+      setStudents(list);
+
+      // Seed permanent cloud backup for any existing server-side records
+      if (auth.currentUser && list.length > 0) {
+        const backupRes = await fetch('/api/student-access/backup', { headers: authHeaders() }).catch(() => null);
+        if (backupRes && backupRes.ok) {
+          const bd = await backupRes.json().catch(() => ({}));
+          if (Array.isArray(bd?.records)) {
+            for (const rec of bd.records) {
+              void backupToCloud(rec);
+            }
+          }
+        }
+      }
     } catch (err: any) {
       setError(err?.message || 'Unable to load student access codes.');
     } finally {
       setLoading(false);
     }
-  }, [authHeaders]);
+  }, [authHeaders, backupToCloud]);
 
   useEffect(() => {
     void fetchStudents();
@@ -104,6 +179,9 @@ export const AdminStudentAccessPanel: React.FC = () => {
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || 'Failed to create student code.');
+      }
+      if (data.backupRecord) {
+        await backupToCloud(data.backupRecord);
       }
       setStudents((prev) => [data.student, ...prev]);
       setIssuedBanner({ name: data.student.studentName, code: data.issuedCode });
@@ -133,6 +211,9 @@ export const AdminStudentAccessPanel: React.FC = () => {
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || 'Failed to update status.');
       }
+      if (data.backupRecord) {
+        await backupToCloud(data.backupRecord);
+      }
       setStudents((prev) => prev.map((item) => (item.id === s.id ? data.student : item)));
     } catch (err: any) {
       setError(err?.message || 'Status update failed.');
@@ -153,6 +234,9 @@ export const AdminStudentAccessPanel: React.FC = () => {
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || 'Failed to regenerate code.');
+      }
+      if (data.backupRecord) {
+        await backupToCloud(data.backupRecord);
       }
       setStudents((prev) => prev.map((item) => (item.id === s.id ? data.student : item)));
       setIssuedBanner({ name: data.student.studentName, code: data.issuedCode });
@@ -175,6 +259,9 @@ export const AdminStudentAccessPanel: React.FC = () => {
       if (!res.ok || !data?.success) {
         throw new Error(data?.error || 'Failed to delete student code.');
       }
+      if (auth.currentUser) {
+        void deleteDoc(doc(db, 'studentAccessCodes', s.id)).catch(() => {});
+      }
       setStudents((prev) => prev.filter((item) => item.id !== s.id));
       setConfirmDeleteId(null);
     } catch (err: any) {
@@ -195,7 +282,7 @@ export const AdminStudentAccessPanel: React.FC = () => {
   };
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = debouncedSearch.trim().toLowerCase();
     return students.filter((s) => {
       if (classFilter !== 'all' && s.classLevel !== classFilter) return false;
       if (!q) return true;
@@ -206,7 +293,7 @@ export const AdminStudentAccessPanel: React.FC = () => {
         (s.codeMask || '').toLowerCase().includes(q)
       );
     });
-  }, [students, search, classFilter]);
+  }, [students, debouncedSearch, classFilter]);
 
   return (
     <div className="space-y-4">

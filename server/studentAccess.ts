@@ -364,7 +364,75 @@ export function registerStudentAccessSystem(options: RegisterStudentAccessOption
     return res.status(201).json({
       success: true,
       student: stripSecrets(record),
+      backupRecord: record,
       issuedCode: plainCode, // Shown once to admin upon creation
+    });
+  });
+
+  app.get('/api/student-access/backup', async (req: Request, res: Response) => {
+    const authz = await authorizeAdmin(req);
+    if (!authz.ok) {
+      return res.status(403).json({ success: false, error: 'Administrator access required.' });
+    }
+    return res.json({
+      success: true,
+      records: store.students.map((s) => ({ ...s })),
+    });
+  });
+
+  app.post('/api/student-access/restore', async (req: Request, res: Response) => {
+    const authz = await authorizeAdmin(req);
+    if (!authz.ok) {
+      return res.status(403).json({ success: false, error: 'Administrator access required.' });
+    }
+    const incoming = Array.isArray(req.body?.records) ? req.body.records : [];
+    let merged = 0;
+    const byId = new Map<string, StoredStudentAccess>(store.students.map((s) => [s.id, s]));
+    for (const raw of incoming) {
+      if (!raw || typeof raw.id !== 'string' || typeof raw.codeHash !== 'string' || typeof raw.codeSalt !== 'string') {
+        continue;
+      }
+      const existing = byId.get(raw.id);
+      const rawUpdated = Date.parse(String(raw.updatedAt || raw.createdAt || '')) || 0;
+      const existingUpdated = existing ? Date.parse(String(existing.updatedAt || existing.createdAt || '')) || 0 : -1;
+      if (!existing || rawUpdated >= existingUpdated) {
+        byId.set(raw.id, {
+          id: raw.id,
+          studentId: String(raw.studentId || raw.id),
+          studentName: String(raw.studentName || 'Student').slice(0, 80),
+          ...(raw.studentEmail ? { studentEmail: String(raw.studentEmail).slice(0, 120) } : {}),
+          classLevel: normalizeClassLevel(String(raw.classLevel || 'Class 11')),
+          ...(normalizeStream(raw.stream) ? { stream: normalizeStream(raw.stream) } : {}),
+          ...(raw.batchId ? { batchId: String(raw.batchId).slice(0, 80) } : {}),
+          codeMask: String(raw.codeMask || '••••'),
+          status: ['active', 'inactive', 'suspended', 'revoked'].includes(raw.status) ? raw.status : 'active',
+          expiresAt: raw.expiresAt ?? null,
+          singleUse: Boolean(raw.singleUse),
+          isUsed: Boolean(raw.isUsed),
+          usedAt: raw.usedAt ?? null,
+          lastActiveAt: raw.lastActiveAt ?? null,
+          ...(raw.notes ? { notes: String(raw.notes).slice(0, 240) } : {}),
+          createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString(),
+          updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+          createdBy: typeof raw.createdBy === 'string' ? raw.createdBy : 'admin',
+          codeSalt: raw.codeSalt,
+          codeHash: raw.codeHash,
+          ...(typeof raw.codeLookup === 'string' ? { codeLookup: raw.codeLookup } : {}),
+        });
+        merged++;
+      }
+    }
+    if (merged > 0) {
+      store.students = Array.from(byId.values());
+      saveStore();
+    }
+    return res.json({
+      success: true,
+      restored: merged,
+      students: store.students
+        .slice()
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+        .map(stripSecrets),
     });
   });
 
@@ -415,7 +483,7 @@ export function registerStudentAccessSystem(options: RegisterStudentAccessOption
     }
     target.updatedAt = new Date().toISOString();
     saveStore();
-    return res.json({ success: true, student: stripSecrets(target) });
+    return res.json({ success: true, student: stripSecrets(target), backupRecord: target });
   });
 
   app.post('/api/student-access/:id/regenerate', async (req: Request, res: Response) => {
@@ -460,6 +528,7 @@ export function registerStudentAccessSystem(options: RegisterStudentAccessOption
     return res.json({
       success: true,
       student: stripSecrets(target),
+      backupRecord: target,
       issuedCode: plainCode,
     });
   });
