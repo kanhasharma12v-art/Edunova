@@ -14,7 +14,60 @@ import {
   User,
 } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+import defaultFirebaseConfig from '../../firebase-applet-config.json';
+
+type PublicFirebaseConfig = {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  firestoreDatabaseId: string;
+  storageBucket: string;
+  messagingSenderId: string;
+  appId: string;
+  measurementId?: string;
+  oAuthClientId?: string;
+};
+
+function resolveFirebaseConfig(): PublicFirebaseConfig {
+  const runtimeFb =
+    typeof window !== 'undefined'
+      ? (window as unknown as { __EDUNOVA_RUNTIME_CONFIG__?: { firebase?: Partial<PublicFirebaseConfig> } })
+          .__EDUNOVA_RUNTIME_CONFIG__?.firebase
+      : undefined;
+  const viteEnv = ((import.meta as unknown as { env?: Record<string, string | undefined> }).env || {}) as Record<
+    string,
+    string | undefined
+  >;
+  const pick = (runtimeVal: string | undefined, viteKey: string, fallbackVal: string | undefined) => {
+    const a = typeof runtimeVal === 'string' ? runtimeVal.trim() : '';
+    if (a) return a;
+    const b = typeof viteEnv[viteKey] === 'string' ? viteEnv[viteKey]!.trim() : '';
+    if (b) return b;
+    return typeof fallbackVal === 'string' ? fallbackVal.trim() : '';
+  };
+
+  return {
+    projectId: pick(runtimeFb?.projectId, 'VITE_FIREBASE_PROJECT_ID', defaultFirebaseConfig.projectId),
+    appId: pick(runtimeFb?.appId, 'VITE_FIREBASE_APP_ID', defaultFirebaseConfig.appId),
+    apiKey: pick(runtimeFb?.apiKey, 'VITE_FIREBASE_API_KEY', defaultFirebaseConfig.apiKey),
+    authDomain: pick(runtimeFb?.authDomain, 'VITE_FIREBASE_AUTH_DOMAIN', defaultFirebaseConfig.authDomain),
+    firestoreDatabaseId: pick(
+      runtimeFb?.firestoreDatabaseId,
+      'VITE_FIREBASE_FIRESTORE_DATABASE_ID',
+      defaultFirebaseConfig.firestoreDatabaseId
+    ),
+    storageBucket: pick(runtimeFb?.storageBucket, 'VITE_FIREBASE_STORAGE_BUCKET', defaultFirebaseConfig.storageBucket),
+    messagingSenderId: pick(
+      runtimeFb?.messagingSenderId,
+      'VITE_FIREBASE_MESSAGING_SENDER_ID',
+      defaultFirebaseConfig.messagingSenderId
+    ),
+    measurementId: pick(runtimeFb?.measurementId, 'VITE_FIREBASE_MEASUREMENT_ID', defaultFirebaseConfig.measurementId),
+    oAuthClientId: pick(runtimeFb?.oAuthClientId, 'VITE_FIREBASE_OAUTH_CLIENT_ID', defaultFirebaseConfig.oAuthClientId),
+  };
+}
+
+const firebaseConfig = resolveFirebaseConfig();
 
 // Initialize Firebase App
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();

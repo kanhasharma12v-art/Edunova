@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import {
   GraduationCap,
   ArrowRight,
@@ -23,13 +23,7 @@ interface AuthEntryScreenProps {
 }
 
 export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) => {
-  const {
-    continueWithCode,
-    signInWithGoogle,
-    enterAdminAsOwner,
-    authError,
-    clearAuthError,
-  } = useAuth();
+  const { continueWithCode, authError, clearAuthError } = useAuth();
   const { isDark, toggleTheme } = useTheme();
 
   const [code, setCode] = useState('');
@@ -37,17 +31,6 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
   const [submitting, setSubmitting] = useState(false);
   const [screenError, setScreenError] = useState<string | null>(null);
   const [infoNotice, setInfoNotice] = useState<{ title: string; body: string } | null>(null);
-  const [googleLoading, setGoogleLoading] = useState(false);
-
-  // Invisible owner-only recovery trigger via URL query (?recovery=1), never shown in normal UI
-  const isRecoveryMode = useMemo(() => {
-    if (typeof window === 'undefined') return false;
-    try {
-      return new URLSearchParams(window.location.search).get('recovery') === '1';
-    } catch {
-      return false;
-    }
-  }, []);
 
   const handleContinue = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -64,36 +47,12 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
         setCode('');
         onSuccess(result.role);
       } else {
-        setScreenError(result.error || 'Invalid access code.');
+        setScreenError(result.error || 'Invalid Access');
       }
     } catch (err: any) {
       setScreenError(err?.message || 'Unable to verify right now. Please try again.');
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleOwnerRecovery = async () => {
-    if (googleLoading) return;
-    setGoogleLoading(true);
-    setScreenError(null);
-    clearAuthError();
-    try {
-      const result = await signInWithGoogle();
-      if (result.success) {
-        const adminRes = await enterAdminAsOwner();
-        if (adminRes.success) {
-          onSuccess('admin');
-        } else {
-          setScreenError(adminRes.error || 'This account is not authorized as an administrator.');
-        }
-      } else if (result.error) {
-        setScreenError(result.error);
-      }
-    } catch (err: any) {
-      setScreenError(err?.message || 'Unable to continue.');
-    } finally {
-      setGoogleLoading(false);
     }
   };
 
@@ -167,7 +126,7 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
         </div>
       </aside>
 
-      {/* RIGHT: Pure Unified Code Entry Column */}
+      {/* RIGHT: Login Column */}
       <div className="lg:col-span-6 xl:col-span-5 flex flex-col justify-between min-h-screen p-5 sm:p-8 lg:p-10">
         {/* Top Mobile Brand + Theme Toggle */}
         <div className="flex items-center justify-between">
@@ -197,8 +156,8 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
           </button>
         </div>
 
-        {/* Center Minimal Glass Card — Blank code bracket + Continue ONLY */}
-        <div className="w-full max-w-[400px] mx-auto my-auto py-6">
+        {/* Center Glass Card */}
+        <div className="w-full max-w-[410px] mx-auto my-auto py-6">
           <div className="glass-panel rounded-[30px] p-6 sm:p-8 animate-slide-up space-y-6">
             <div className="text-center space-y-3">
               <div className="relative w-16 h-16 mx-auto">
@@ -269,20 +228,6 @@ export const AuthEntryScreen: React.FC<AuthEntryScreenProps> = ({ onSuccess }) =
                 )}
               </button>
             </form>
-
-            {isRecoveryMode && (
-              <div className="pt-2 border-t border-slate-200/70 dark:border-slate-700/70">
-                <button
-                  type="button"
-                  onClick={handleOwnerRecovery}
-                  disabled={googleLoading}
-                  className="w-full h-11 rounded-xl border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-slate-900/80 text-xs font-bold text-slate-700 dark:text-slate-200 hover:border-blue-400 transition flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  {googleLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
-                  <span>Continue</span>
-                </button>
-              </div>
-            )}
           </div>
         </div>
 

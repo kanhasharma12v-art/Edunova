@@ -261,10 +261,23 @@ export function createRateLimiter(options: RateLimiterOptions) {
 // ---------------------------------------------------------------------------
 // Firebase ID Token Verification (RS256 via Google Public x509 Certificates)
 // ---------------------------------------------------------------------------
-const OWNER_ADMIN_EMAILS = new Set([
+const BUILTIN_OWNER_ADMIN_EMAILS = [
   'priyankasharma1986d@gmail.com',
   'kanhasharma12v@gmail.com',
-]);
+];
+
+export function isAuthorizedAdminEmail(email: string | undefined | null): boolean {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean) return false;
+  if (BUILTIN_OWNER_ADMIN_EMAILS.includes(clean)) return true;
+  const extraRaw = process.env.AUTHORIZED_ADMIN_EMAILS || process.env.ADMIN_EMAILS || '';
+  if (!extraRaw) return false;
+  const extras = extraRaw
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return extras.includes(clean);
+}
 
 let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
 
@@ -312,7 +325,7 @@ export async function verifyFirebaseOwnerIdToken(
       if (payload.iss !== `https://securetoken.google.com/${expectedProjectId}`) return { valid: false };
     }
     if (!payload.email || payload.email_verified !== true) return { valid: false };
-    if (!OWNER_ADMIN_EMAILS.has(payload.email.toLowerCase())) return { valid: false };
+    if (!isAuthorizedAdminEmail(payload.email)) return { valid: false };
 
     const certs = await getGoogleSecureTokenCerts();
     const cert = certs[header.kid];
@@ -334,7 +347,7 @@ export async function verifyFirebaseOwnerIdToken(
 export async function verifyAnyFirebaseIdToken(
   idToken: string,
   expectedProjectId: string
-): Promise<{ valid: boolean; email?: string; uid?: string; name?: string; picture?: string }> {
+): Promise<{ valid: boolean; email?: string; emailVerified?: boolean; uid?: string; name?: string; picture?: string }> {
   try {
     const parts = String(idToken || '').split('.');
     if (parts.length !== 3) return { valid: false };
@@ -374,6 +387,7 @@ export async function verifyAnyFirebaseIdToken(
     return {
       valid: true,
       email: payload.email.toLowerCase(),
+      emailVerified: payload.email_verified === true,
       uid: payload.sub,
       name: typeof payload.name === 'string' ? payload.name.slice(0, 60) : undefined,
       picture: typeof payload.picture === 'string' ? payload.picture.slice(0, 400) : undefined,

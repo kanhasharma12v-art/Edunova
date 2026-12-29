@@ -946,19 +946,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  // Owner/Admin-only Admin Access Code setup or rotation (sends Firebase ID token or Admin session token)
+  // Owner/Admin-only Admin Access Code setup or rotation (sends Admin session token + Firebase ID token if available)
   const setupAdminPassword = async (
     password: string,
     confirmPassword: string
   ): Promise<{ success: boolean; error?: string; message?: string }> => {
     try {
       setAuthError(null);
-      let bearer = safeStorageGet(SESSION_TOKEN_KEY) || sessionToken || '';
-      if (currentUser) {
+      const bearer = safeStorageGet(SESSION_TOKEN_KEY) || sessionToken || '';
+      const fbUser = currentUser || auth.currentUser;
+      let fbIdToken = '';
+      if (fbUser) {
         try {
-          bearer = await currentUser.getIdToken();
+          fbIdToken = await fbUser.getIdToken();
         } catch {
-          // fallback to existing session token
+          fbIdToken = '';
         }
       }
       const res = await fetchWithRetry(
@@ -968,7 +970,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           headers: {
             'Content-Type': 'application/json',
             Accept: 'application/json',
-            ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+            ...(bearer || fbIdToken ? { Authorization: `Bearer ${bearer || fbIdToken}` } : {}),
+            ...(fbIdToken ? { 'X-Firebase-Id-Token': fbIdToken } : {}),
           },
           body: JSON.stringify({ password: password.trim(), confirmPassword: confirmPassword.trim() }),
         },
@@ -1029,7 +1032,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       );
       const { okJson, data } = await safeReadJson(res);
       if (!res.ok || !okJson || !data?.success || !data?.token || !data?.userProfile) {
-        return { success: false, error: data?.error || 'This account is not authorized as an administrator.' };
+        return { success: false, error: data?.error || 'Access Denied.' };
       }
       safeStorageSet(SESSION_TOKEN_KEY, data.token);
       safeStorageSet(SESSION_ROLE_KEY, 'admin');

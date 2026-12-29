@@ -1067,8 +1067,10 @@ Please diagnose the student misconception clearly. Explain why this is a common 
         {aiConfigured === false && (
           <div className="rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-200 leading-relaxed">
             <strong className="font-bold">AI जवाब अभी बंद है:</strong>{' '}
-            Gemini API key सेट नहीं है। कृपया <strong>Settings &gt; Secrets</strong> में{' '}
+            API key पर्यावरण (Environment Variables / Settings &gt; Secrets) में सेट नहीं है। कृपया{' '}
             <code className="font-mono text-xs bg-amber-100/80 dark:bg-amber-900/50 px-1 py-0.5 rounded">GEMINI_API_KEY</code>{' '}
+            या{' '}
+            <code className="font-mono text-xs bg-amber-100/80 dark:bg-amber-900/50 px-1 py-0.5 rounded">API_KEY</code>{' '}
             जोड़ें। तब तक लाइव माइक (Voice-to-Text) सीधे चलता रहेगा।
           </div>
         )}

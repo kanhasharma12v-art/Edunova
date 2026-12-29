@@ -36,11 +36,21 @@ import {
 import { brotliCompressionMiddleware } from './server/ops/compression.ts';
 import { BackupManager, readJsonWithRollback, writeJsonAtomic } from './server/ops/backup.ts';
 import { paginateArray, parsePagination } from './server/ops/pagination.ts';
-
-dotenv.config();
+import {
+  getEnvAdminCode,
+  resolveFirebasePublicConfig,
+  resolveGeminiApiKey,
+  type FirebasePublicConfig,
+  type StoredAdminCredentials,
+} from './server/ops/runtimeConfig.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Load .env.local (if present) and .env without overriding host-injected environment variables (e.g., CloudBees / Cloud Run)
+dotenv.config({ path: path.resolve(__dirname, '.env.local') });
+dotenv.config({ path: path.resolve(__dirname, '.env') });
+dotenv.config();
 
 // Ensure persistent uploads directory exists
 const UPLOADS_DIR = path.resolve(__dirname, 'public', 'uploads');
@@ -90,6 +100,16 @@ app.use('/api/auth', (_req: Request, res: Response, next) => {
 app.use('/api', (req: Request, res: Response, next) => {
   const method = req.method.toUpperCase();
   if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+    const reqPath = (req.path || '').split('?')[0];
+    // Credential-submitting / token-verified auth entrypoints verify explicit secrets or Bearer tokens, never ambient cookies
+    if (
+      reqPath === '/auth/continue-code' ||
+      reqPath === '/auth/verify-role-code' ||
+      reqPath === '/auth/verify-session' ||
+      reqPath === '/auth/logout'
+    ) {
+      return next();
+    }
     const hasAuthHeader = Boolean(req.headers.authorization);
     const hasSessionCookie =
       typeof req.headers.cookie === 'string' && req.headers.cookie.includes('edunova_session=');
@@ -563,13 +583,7 @@ let studentAccessServiceRef: ReturnType<typeof registerStudentAccessSystem> | nu
 async function matchesAdminSecretCandidate(rawCode: string): Promise<boolean> {
   const candidate = String(rawCode || '').trim();
   if (!candidate) return false;
-  const envCode = (process.env.ADMIN_ACCESS_CODE || '').trim();
-  if (envCode) {
-    return matchesAccessCode(candidate, [envCode]);
-  }
-  const claimed = loadClaimedAdminCredentials();
-  if (!claimed) return false;
-  return verifyClaimedAdminSecret(candidate, claimed);
+  return verifyAdminAccessCode(candidate);
 }
 
 const teacherAssignmentService = registerTeacherAssignmentSystem({
@@ -633,23 +647,28 @@ registerReplayStoreRoutes(app, {
 });
 
 // Admin Credential Management:
-// 1. process.env.ADMIN_ACCESS_CODE always takes highest precedence when configured.
-// 2. Otherwise, if no admin credential hash has been claimed yet, allow one-time first-run
-//    setup via POST /api/auth/admin-setup (stored atomically as a salted scrypt hash).
+// 1. Reads ADMIN_ACCESS_CODE (or alias env var) from hosting environment variables first.
+// 2. Falls back to Argon2id/scrypt hash in DATA_DIR/admin_credentials.json when configured in-panel.
 const ADMIN_CREDS_FILE = path.join(DATA_DIR, 'admin_credentials.json');
 const ADMIN_MIN_PASSWORD_LEN = 8;
 
-interface StoredAdminCredentials {
-  salt?: string;
-  hash: string;
-  algorithm?: 'argon2id' | 'scrypt';
-  claimedAt: string;
-  upgradedAt?: string;
+function getFirebasePublicConfig(): FirebasePublicConfig {
+  return resolveFirebasePublicConfig(__dirname);
 }
 
-function getEnvAdminCode(): string {
-  return (process.env.ADMIN_ACCESS_CODE || '').trim();
+function getFirebaseProjectId(): string {
+  return getFirebasePublicConfig().projectId;
 }
+
+// Serve ONLY public Firebase web client config (zero server secrets) so CloudBees/cloud runtime env vars work immediately
+app.get('/api/runtime-config.js', (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  const publicCfg = {
+    firebase: getFirebasePublicConfig(),
+  };
+  return res.send(`window.__EDUNOVA_RUNTIME_CONFIG__=${JSON.stringify(publicCfg)};`);
+});
 
 function loadClaimedAdminCredentials(): StoredAdminCredentials | null {
   try {
@@ -664,7 +683,23 @@ function loadClaimedAdminCredentials(): StoredAdminCredentials | null {
   }
 }
 
-function getAdminAuthStatus(): { configured: boolean; needsSetup: boolean; source: 'env' | 'setup' | 'none' } {
+function persistLocalAdminCredentials(record: StoredAdminCredentials): void {
+  writeJsonAtomic(ADMIN_CREDS_FILE, record, 0o600);
+}
+
+async function verifyAdminAccessCode(candidate: string): Promise<boolean> {
+  const envCode = getEnvAdminCode();
+  if (envCode) {
+    return matchesAccessCode(candidate, [envCode]);
+  }
+  const creds = loadClaimedAdminCredentials();
+  if (creds && creds.hash) {
+    return verifyClaimedAdminSecret(candidate, creds);
+  }
+  return false;
+}
+
+async function getAdminAuthStatus(): Promise<{ configured: boolean; needsSetup: boolean; source: 'env' | 'setup' | 'none' }> {
   if (getEnvAdminCode()) {
     return { configured: true, needsSetup: false, source: 'env' };
   }
@@ -680,16 +715,12 @@ async function verifyClaimedAdminSecret(candidate: string, creds: StoredAdminCre
     // Seamlessly upgrade legacy scrypt credential to Argon2id on successful login
     try {
       const argonHash = await hashPasswordArgon2id(candidate);
-      writeJsonAtomic(
-        ADMIN_CREDS_FILE,
-        {
-          hash: argonHash,
-          algorithm: 'argon2id',
-          claimedAt: creds.claimedAt,
-          upgradedAt: new Date().toISOString(),
-        },
-        0o600
-      );
+      persistLocalAdminCredentials({
+        ...creds,
+        hash: argonHash,
+        algorithm: 'argon2id',
+        upgradedAt: new Date().toISOString(),
+      });
       logger.info('admin_credentials_upgraded_to_argon2id');
     } catch (err) {
       logger.warn('admin_credentials_argon2id_upgrade_failed', { error: String((err as Error)?.message || err) });
@@ -742,42 +773,28 @@ function createAdminSessionResponse(res: Response, message: string) {
   });
 }
 
-function getFirebaseProjectId(): string {
-  try {
-    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      return String(cfg.projectId || '').trim();
-    }
-  } catch {
-    // ignore
-  }
-  return '';
-}
-
-async function authorizeOwnerOrAdmin(req: Request): Promise<{ ok: boolean; source?: 'admin_session' | 'owner_google'; email?: string }> {
+async function authorizeOwnerOrAdmin(
+  req: Request
+): Promise<{ ok: boolean; source?: 'admin_session' | 'owner_google'; email?: string; uid?: string }> {
   const { token } = extractSessionToken(req);
+  if (token && token.includes('.')) {
+    const ownerCheck = await verifyFirebaseOwnerIdToken(token, getFirebaseProjectId());
+    if (ownerCheck.valid) {
+      return { ok: true, source: 'owner_google', email: ownerCheck.email, uid: ownerCheck.uid };
+    }
+  }
   if (token && activeSessions.has(token)) {
     const sess = activeSessions.get(token)!;
     if (sess.role === 'admin' && sess.expiresAt > Date.now()) {
-      return { ok: true, source: 'admin_session', email: sess.email };
-    }
-  }
-  const authHeader = req.headers.authorization;
-  const rawBearer = typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const idToken = rawBearer || (typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '');
-  if (idToken && idToken.includes('.')) {
-    const verified = await verifyFirebaseOwnerIdToken(idToken, getFirebaseProjectId());
-    if (verified.valid) {
-      return { ok: true, source: 'owner_google', email: verified.email };
+      return { ok: true, source: 'admin_session', email: sess.email, uid: sess.uid };
     }
   }
   return { ok: false };
 }
 
 // GET: Check whether Admin access code is configured (never triggers public setup wizard!)
-app.get('/api/auth/admin-status', (_req: Request, res: Response) => {
-  const status = getAdminAuthStatus();
+app.get('/api/auth/admin-status', async (_req: Request, res: Response) => {
+  const status = await getAdminAuthStatus();
   return res.json({
     configured: status.configured,
     needsSetup: false, // Never prompt public visitors to create an admin password
@@ -801,10 +818,10 @@ app.post('/api/auth/admin-setup', async (req: Request, res: Response) => {
   const password = typeof body.password === 'string' ? body.password.trim() : '';
   const confirmPassword = typeof body.confirmPassword === 'string' ? body.confirmPassword.trim() : '';
 
-  if (password.length < ADMIN_MIN_PASSWORD_LEN) {
+  if (password.length < ADMIN_MIN_PASSWORD_LEN || password.length > 128) {
     return res.status(400).json({
       success: false,
-      error: `Admin password must be at least ${ADMIN_MIN_PASSWORD_LEN} characters long.`,
+      error: `Admin password must be between ${ADMIN_MIN_PASSWORD_LEN} and 128 characters long.`,
     });
   }
 
@@ -825,12 +842,11 @@ app.post('/api/auth/admin-setup', async (req: Request, res: Response) => {
 
   try {
     const hash = await hashPasswordArgon2id(password);
-    const record: StoredAdminCredentials = {
+    persistLocalAdminCredentials({
       hash,
       algorithm: 'argon2id',
       claimedAt: new Date().toISOString(),
-    };
-    writeJsonAtomic(ADMIN_CREDS_FILE, record, 0o600);
+    });
     logger.info('admin_access_code_updated_by_owner', { source: authz.source });
   } catch (err: any) {
     logger.error('admin_creds_persist_failed', { error: err?.message || String(err) });
@@ -841,12 +857,7 @@ app.post('/api/auth/admin-setup', async (req: Request, res: Response) => {
   }
 
   clearRateLimit(clientIp);
-  return createAdminSessionResponse(
-    res,
-    getEnvAdminCode()
-      ? 'Saved backup code. Note: ADMIN_ACCESS_CODE environment variable currently takes priority.'
-      : 'Admin access code saved securely.'
-  );
+  return createAdminSessionResponse(res, 'Admin access code saved securely.');
 });
 
 // POST: Verified Owner Google Sign-In -> Admin Session (prevents lockouts after server restarts)
@@ -855,7 +866,7 @@ app.post('/api/auth/owner-admin-login', async (req: Request, res: Response) => {
   if (!authz.ok) {
     return res.status(403).json({
       success: false,
-      error: 'This Google account is not authorized as a platform administrator.',
+      error: 'Access Denied.',
     });
   }
   return createAdminSessionResponse(res, 'Owner admin session verified.');
@@ -885,7 +896,7 @@ app.post('/api/auth/continue-code', async (req: Request, res: Response) => {
     });
   }
 
-  // 1) Check fixed Admin code first (env var takes priority, otherwise persisted Argon2id hash)
+  // 1) Check Admin code against authoritative backend DB + invalidated-old-code rules
   const adminMatch = await matchesAdminSecretCandidate(cleanCode);
   if (adminMatch) {
     clearRateLimit(clientIp);
@@ -975,7 +986,7 @@ app.post('/api/auth/continue-code', async (req: Request, res: Response) => {
   }
   return res.status(401).json({
     success: false,
-    error: `Invalid access code. ${failure.remainingAttempts} attempt(s) remaining.`,
+    error: `Invalid Access`,
     remainingAttempts: failure.remainingAttempts,
   });
 });
@@ -1005,23 +1016,16 @@ app.post('/api/auth/verify-role-code', async (req: Request, res: Response) => {
   const cleanCode = code;
 
   if (role === 'admin') {
-    const envCode = getEnvAdminCode();
-    let authorized = false;
-
-    if (envCode) {
-      authorized = matchesAccessCode(cleanCode, [envCode]);
-    } else {
-      const claimed = loadClaimedAdminCredentials();
-      if (!claimed) {
-        return res.status(503).json({
-          success: false,
-          needsSetup: false,
-          error: 'Admin access code is not configured yet. Please sign in with the owner Google account to set it in Profile, or add ADMIN_ACCESS_CODE in server environment variables.',
-        });
-      }
-      authorized = await verifyClaimedAdminSecret(cleanCode, claimed);
+    const status = await getAdminAuthStatus();
+    if (!status.configured) {
+      return res.status(503).json({
+        success: false,
+        needsSetup: false,
+        error: 'Admin access code is not configured yet. Please configure ADMIN_ACCESS_CODE in your server environment variables.',
+      });
     }
 
+    const authorized = await verifyAdminAccessCode(cleanCode);
     if (authorized) {
       clearRateLimit(clientIp);
       return createAdminSessionResponse(res, 'Admin access authorized successfully.');
@@ -1039,7 +1043,7 @@ app.post('/api/auth/verify-role-code', async (req: Request, res: Response) => {
 
     return res.status(401).json({
       success: false,
-      error: `Invalid admin access code. ${failure.remainingAttempts} attempt(s) remaining before lockout.`,
+      error: 'Invalid Access',
       remainingAttempts: failure.remainingAttempts,
     });
   }
@@ -3075,49 +3079,6 @@ app.delete('/api/live/classes/:id', (req: Request, res: Response) => {
   return res.json({ ok: true, id: classId, deletedIds: Array.from(deletedLiveClassIds).slice(-200) });
 });
 
-// Dynamic server-side Gemini API key resolution (supports GEMINI_API_KEY and common aliases)
-const GEMINI_ENV_CANDIDATES = [
-  'GEMINI_API_KEY',
-  'GOOGLE_API_KEY',
-  'GOOGLE_GEMINI_API_KEY',
-  'GEMINI_KEY',
-  'GEMINI_API',
-  'Gemini API',
-  'GEMINI API',
-  'GEMINI',
-  'Gemini',
-  'Gemini API key',
-  'GEMINI API KEY',
-] as const;
-
-function sanitizeEnvSecret(raw: string | undefined): string {
-  if (!raw) return '';
-  return raw.trim().replace(/^(['"])([\s\S]*)\1$/, '$2').trim();
-}
-
-function resolveGeminiApiKey(): { key: string; source: string | null } {
-  for (const name of GEMINI_ENV_CANDIDATES) {
-    const val = sanitizeEnvSecret(process.env[name]);
-    if (val) return { key: val, source: name };
-  }
-  // Case-insensitive normalized fallback (handles typos like "gemini_api_key", "Gemini API", or "Gemini API Key")
-  for (const envName of Object.keys(process.env)) {
-    const normalized = envName.toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (
-      normalized === 'geminiapikey' ||
-      normalized === 'googlegeminiapikey' ||
-      normalized === 'geminiapi' ||
-      normalized === 'geminikey' ||
-      normalized === 'gemini' ||
-      normalized === 'googleapikey'
-    ) {
-      const val = sanitizeEnvSecret(process.env[envName]);
-      if (val) return { key: val, source: envName };
-    }
-  }
-  return { key: '', source: null };
-}
-
 let cachedAiKey = '';
 let cachedAiClient: GoogleGenAI | null = null;
 let cachedAudioAiClient: GoogleGenAI | null = null;
@@ -3249,7 +3210,7 @@ async function callGeminiInteraction(params: {
 }): Promise<string> {
   if (!isGeminiConfigured()) {
     const err: any = new Error(
-      'Gemini API key set nahi hai. Kripya Settings > Secrets mein GEMINI_API_KEY add karein.'
+      'API key set nahi hai. Kripya hosting Environment Variables (ya Settings > Secrets) mein GEMINI_API_KEY ya API_KEY add karein.'
     );
     err.status = 503;
     throw err;
@@ -4158,7 +4119,6 @@ app.get('/api/health', (_req: Request, res: Response) => {
     recordingFiles: recordingCount,
     recordingStorageMb: Math.round((storageBytes / (1024 * 1024)) * 100) / 100,
     aiConfigured: isGeminiConfigured(),
-    aiKeySource: resolveGeminiApiKey().source,
     sfuConfigured: Boolean(process.env.LIVEKIT_URL && process.env.LIVEKIT_API_KEY),
     turnConfigured: Boolean(process.env.TURN_SERVER_URLS),
     compression: 'brotli',
