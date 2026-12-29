@@ -431,8 +431,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             className="pointer-events-none absolute -bottom-16 -left-8 w-44 h-44 rounded-full bg-violet-400/24 blur-3xl"
           />
 
-          {/* Seamless reading mascots placed directly inside hero lighting (zero stacked book photo) */}
-          <HeroReadingMascots className="absolute right-2 sm:right-5 lg:right-8 bottom-[5px] sm:bottom-[8px] w-[38%] sm:w-[32%] lg:w-[28%] max-w-[222px] z-[2]" />
+          {/* Seamless reading mascots pinned bottom-right inside hero lighting (never shifts flow/height) */}
+          <div className="pointer-events-none absolute right-1.5 sm:right-5 lg:right-8 bottom-[2px] sm:bottom-[6px] w-[41%] sm:w-[33%] lg:w-[28%] max-w-[156px] sm:max-w-[218px] z-[2]">
+            <HeroReadingMascots className="w-full" />
+          </div>
 
           {/* Smooth GPU-accelerated sliding track */}
           <div
@@ -446,14 +448,14 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             {heroSlides.map((slide, idx) => (
               <div
                 key={idx}
-                className="w-full shrink-0 px-4 py-3.5 sm:px-7 sm:py-5 min-h-[154px] sm:min-h-[196px] lg:min-h-[216px] flex items-center"
+                className="w-full shrink-0 px-4 py-3.5 sm:px-7 sm:py-5 min-h-[154px] sm:min-h-[192px] lg:min-h-[212px] flex items-center"
               >
-                <div className="w-full max-w-[60%] sm:max-w-[64%] lg:max-w-[66%] space-y-2 sm:space-y-2.5">
-                  <p className="text-[11px] sm:text-xs font-bold uppercase tracking-wider text-indigo-100/85">
+                <div className="w-full max-w-[61%] sm:max-w-[64%] lg:max-w-[66%] space-y-1.5 sm:space-y-2.5">
+                  <p className="text-[11px] sm:text-xs font-bold uppercase tracking-wider text-indigo-100/85 truncate">
                     {slide.greeting}
                   </p>
 
-                  <h1 className="text-[18px] sm:text-[26px] lg:text-[32px] font-extrabold leading-[1.14] tracking-tight text-white drop-shadow-[0_2px_10px_rgba(16,6,68,0.35)]">
+                  <h1 className="text-[17px] sm:text-[26px] lg:text-[32px] font-extrabold leading-[1.14] tracking-tight text-white drop-shadow-[0_2px_10px_rgba(16,6,68,0.35)]">
                     {slide.titleStart}{' '}
                     <span className="text-[#ffd426]">{slide.highlight}</span>{' '}
                     {slide.titleEnd}
@@ -463,11 +465,11 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     {slide.subtitle}
                   </p>
 
-                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 pt-0.5 sm:pt-1">
+                  <div className="flex flex-nowrap items-center gap-1.5 sm:gap-2 pt-0.5 sm:pt-1">
                     <button
                       type="button"
                       onClick={slide.onCta}
-                      className="h-8 sm:h-9 px-3 sm:px-4 rounded-full bg-white text-[#23108f] hover:bg-violet-50 font-extrabold text-[11px] sm:text-[13px] shadow-[0_8px_18px_-6px_rgba(10,5,44,0.48)] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition active:scale-95 shrink-0"
+                      className="h-8 sm:h-9 px-2.5 sm:px-4 rounded-full bg-white text-[#23108f] hover:bg-violet-50 font-extrabold text-[11px] sm:text-[13px] shadow-[0_8px_18px_-6px_rgba(10,5,44,0.48)] inline-flex items-center gap-1 sm:gap-1.5 whitespace-nowrap cursor-pointer transition active:scale-95 shrink-0"
                     >
                       <Play className="w-3 h-3 fill-[#5214d8] text-[#5214d8] shrink-0" />
                       <span>{slide.ctaLabel}</span>
@@ -476,7 +478,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     <button
                       type="button"
                       onClick={() => onOpenAskDoubt('type')}
-                      className="h-8 sm:h-9 px-3 sm:px-3.5 rounded-full bg-white/15 hover:bg-white/24 border border-white/28 backdrop-blur-xs text-white font-bold text-[11px] sm:text-[13px] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer transition active:scale-95 shrink-0"
+                      className="h-8 sm:h-9 px-2.5 sm:px-3.5 rounded-full bg-white/15 hover:bg-white/24 border border-white/28 backdrop-blur-xs text-white font-bold text-[11px] sm:text-[13px] inline-flex items-center gap-1 whitespace-nowrap cursor-pointer transition active:scale-95 shrink-0"
                     >
                       <Plus className="w-3 h-3 shrink-0" />
                       <span>Doubt</span>

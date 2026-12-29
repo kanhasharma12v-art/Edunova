@@ -77,10 +77,11 @@ interface HeroReadingMascotsProps {
 export const HeroReadingMascots: React.FC<HeroReadingMascotsProps> = ({
   className = '',
 }) => {
+  const hasPositionClass = /\b(absolute|fixed|sticky|relative)\b/.test(className);
   return (
     <div
       aria-hidden="true"
-      className={`pointer-events-none select-none relative ${className}`}
+      className={`pointer-events-none select-none ${hasPositionClass ? '' : 'relative'} ${className}`}
     >
       {/* 1. Ambient color-matched studio backlight aura blending into hero */}
       <div
@@ -91,14 +92,12 @@ export const HeroReadingMascots: React.FC<HeroReadingMascotsProps> = ({
         }}
       />
 
-      {/* 2. Subtle pulsing glowing ring halo directly beneath seated posture */}
+      {/* 2. Soft seamless radial floor glow directly beneath seated posture (no hard border line) */}
       <div
-        className="animate-mascot-ring absolute left-[8%] right-[8%] bottom-[-3%] h-[16%] rounded-full will-change-[transform,opacity]"
+        className="animate-mascot-ring absolute left-[8%] right-[8%] bottom-[-2%] h-[16%] rounded-full blur-[6px] will-change-[transform,opacity]"
         style={{
-          border: '1px solid rgba(165, 243, 252, 0.34)',
           background:
-            'radial-gradient(ellipse at center, rgba(96, 165, 250, 0.20) 0%, rgba(124, 58, 237, 0.14) 55%, transparent 76%)',
-          boxShadow: '0 0 18px rgba(56, 189, 248, 0.26)',
+            'radial-gradient(ellipse at center, rgba(96, 165, 250, 0.28) 0%, rgba(124, 58, 237, 0.16) 56%, transparent 80%)',
         }}
       />
 
