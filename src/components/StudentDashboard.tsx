@@ -159,6 +159,59 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     return Math.round(signals.reduce((acc, v) => acc + v, 0) / signals.length);
   }, [stats.doubtsAsked, stats.quizzesAttempted, stats.flashcardsReviewed, resolutionPercent, studyGoals.length, goalsPercent]);
 
+  // Luminous pulse & bounce celebration when daily streak or learning progress increases
+  const [streakPulseKey, setStreakPulseKey] = useState(0);
+  const [isStreakPulsing, setIsStreakPulsing] = useState(false);
+  const prevProgressRef = useRef<{
+    streakDays: number;
+    overallCompletion: number;
+    doubtsSolved: number;
+    quizzesAttempted: number;
+    flashcardsReviewed: number;
+  } | null>(null);
+  const pulseTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const current = {
+      streakDays: focusStats.streakDays,
+      overallCompletion,
+      doubtsSolved: stats.doubtsSolved,
+      quizzesAttempted: stats.quizzesAttempted,
+      flashcardsReviewed: stats.flashcardsReviewed,
+    };
+    const prev = prevProgressRef.current;
+    prevProgressRef.current = current;
+    if (!prev) return;
+
+    const increased =
+      current.streakDays > prev.streakDays ||
+      current.overallCompletion > prev.overallCompletion ||
+      current.doubtsSolved > prev.doubtsSolved ||
+      current.quizzesAttempted > prev.quizzesAttempted ||
+      current.flashcardsReviewed > prev.flashcardsReviewed;
+
+    if (increased) {
+      setStreakPulseKey((k) => k + 1);
+      setIsStreakPulsing(true);
+      if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = window.setTimeout(() => {
+        setIsStreakPulsing(false);
+      }, 1250);
+    }
+  }, [
+    focusStats.streakDays,
+    overallCompletion,
+    stats.doubtsSolved,
+    stats.quizzesAttempted,
+    stats.flashcardsReviewed,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
+    };
+  }, []);
+
   // Interactive Hero Slides grounded in real student data
   const heroSlides = useMemo(
     () => [
@@ -641,7 +694,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               </div>
               <div className="w-full h-2.5 rounded-full bg-white/25 overflow-hidden">
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-[#a78bfa] via-white to-[#ffffff] transition-all duration-700"
+                  key={`bar-${streakPulseKey}`}
+                  className={`h-full rounded-full bg-gradient-to-r from-[#a78bfa] via-white to-[#ffd426] transition-all duration-700 ${
+                    isStreakPulsing ? 'animate-progress-glow' : ''
+                  }`}
                   style={{ width: `${Math.max(4, overallCompletion)}%` }}
                 />
               </div>
@@ -650,15 +706,37 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             {/* Subtle vertical divider */}
             <div aria-hidden="true" className="w-px self-stretch bg-white/22 shrink-0" />
 
-            {/* Right Golden Trophy & Real Highlight Stat */}
+            {/* Right Golden Trophy & Daily Study Streak Counter */}
             <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
-              <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-[#ffd426]/18 border border-[#ffd426]/35 flex items-center justify-center shadow-[0_0_24px_rgba(255,212,38,0.28)]">
-                <Trophy className="w-6 h-6 sm:w-7 sm:h-7 text-[#ffd426] fill-[#ffd426]/25" />
+              <div
+                key={`halo-${streakPulseKey}`}
+                className={`relative w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-[#ffd426]/18 border border-[#ffd426]/35 flex items-center justify-center shadow-[0_0_24px_rgba(255,212,38,0.28)] transition-colors ${
+                  isStreakPulsing
+                    ? 'animate-streak-halo bg-[#ffd426]/32 border-[#ffd426]/85'
+                    : ''
+                }`}
+              >
+                {isStreakPulsing && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 rounded-2xl bg-[#ffd426]/45 animate-ping"
+                  />
+                )}
+                <Trophy className="relative z-10 w-6 h-6 sm:w-7 sm:h-7 text-[#ffd426] fill-[#ffd426]/25" />
               </div>
-              <div className="min-w-0">
+              <div
+                key={`stat-${streakPulseKey}`}
+                className={`min-w-0 ${isStreakPulsing ? 'animate-streak-bounce' : ''}`}
+              >
                 <div className="text-base sm:text-lg font-extrabold leading-tight whitespace-nowrap tabular-nums">
                   {highlightStat.top}{' '}
-                  <span className="text-[#ffd426]">{highlightStat.accent}</span>
+                  <span
+                    className={`text-[#ffd426] ${
+                      isStreakPulsing ? 'drop-shadow-[0_0_10px_rgba(255,212,38,0.85)]' : ''
+                    }`}
+                  >
+                    {highlightStat.accent}
+                  </span>
                 </div>
                 <p className="text-[11px] font-medium text-indigo-100/85 leading-snug">
                   {highlightStat.sub}

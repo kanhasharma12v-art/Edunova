@@ -29,7 +29,6 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
   const ambientVideoRef = useRef<HTMLVideoElement | null>(null);
   const exitCalledRef = useRef(false);
 
-  const [progress, setProgress] = useState(0);
   const [exiting, setExiting] = useState(false);
   const [needsSoundTap, setNeedsSoundTap] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
@@ -44,7 +43,7 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
       // ignore
     }
     setExiting(true);
-    window.setTimeout(() => onComplete(), 380);
+    window.setTimeout(() => onComplete(), 360);
   };
 
   // Attempt unmuted playback immediately; fall back gracefully only if browser blocks autoplay audio
@@ -100,14 +99,14 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
     };
   }, []);
 
-  // Keep ambient backdrop synced to main video playback
+  // Keep ambient backdrop synced to main video playback without React re-renders
   useEffect(() => {
     const vid = mainVideoRef.current;
     const amb = ambientVideoRef.current;
     if (!vid || !amb) return;
 
     const syncTime = () => {
-      if (Math.abs(amb.currentTime - vid.currentTime) > 0.35) {
+      if (Math.abs(amb.currentTime - vid.currentTime) > 0.45) {
         try {
           amb.currentTime = vid.currentTime;
         } catch {
@@ -139,8 +138,8 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
     <div
       role="dialog"
       aria-label="EduNova intro animation"
-      className={`fixed inset-0 z-[100] w-screen h-dvh flex items-center justify-center overflow-hidden select-none transition-all duration-400 ${
-        exiting ? 'opacity-0 scale-[1.03] pointer-events-none' : 'opacity-100 scale-100'
+      className={`fixed inset-0 z-[100] w-screen h-dvh flex items-center justify-center overflow-hidden select-none transition-all duration-350 ${
+        exiting ? 'opacity-0 scale-[1.02] pointer-events-none' : 'opacity-100 scale-100'
       }`}
       style={{
         background:
@@ -157,7 +156,7 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
         loop
         preload="auto"
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 w-full h-full object-cover scale-110 blur-3xl opacity-45 brightness-75 saturate-125 hidden sm:block"
+        className="pointer-events-none absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-42 brightness-75 saturate-125 hidden sm:block will-change-transform"
       />
 
       {/* Crisp foreground video stage — untouched original quality, zero cropping on any aspect ratio */}
@@ -170,38 +169,21 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
           autoPlay
           preload="auto"
           onLoadedData={() => setVideoReady(true)}
-          onTimeUpdate={(e) => {
-            const v = e.currentTarget;
-            if (v.duration && Number.isFinite(v.duration)) {
-              setProgress(Math.min(100, Math.max(0, (v.currentTime / v.duration) * 100)));
-            }
-          }}
-          onEnded={() => {
-            setProgress(100);
-            handleExit();
-          }}
+          onEnded={() => handleExit()}
           onError={handleVideoError}
-          className={`w-full h-full object-cover sm:object-contain drop-shadow-[0_28px_80px_rgba(0,0,0,0.65)] transition-opacity duration-300 ${
+          className={`w-full h-full object-cover sm:object-contain drop-shadow-[0_24px_60px_rgba(0,0,0,0.58)] transition-opacity duration-300 will-change-transform ${
             videoReady ? 'opacity-100' : 'opacity-95'
           }`}
           style={{
             transform: 'translateZ(0)',
-            imageRendering: 'auto',
           }}
         />
       </div>
 
-      {/* Subtle Top Overlay: Progress bar + Brand badge + Skip button ONLY */}
-      <div className="pointer-events-none fixed top-0 left-0 right-0 z-20 p-3 sm:p-5 bg-gradient-to-b from-black/55 via-black/20 to-transparent flex flex-col gap-2.5">
-        <div className="max-w-xl w-full mx-auto h-1 rounded-full bg-white/25 overflow-hidden">
-          <div
-            className="h-full rounded-full bg-gradient-to-r from-[#38bdf8] via-[#c4b5fd] to-[#ffd426] transition-[width] duration-150 ease-linear"
-            style={{ width: `${progress}%` }}
-          />
-        </div>
-
+      {/* Clean Minimal Top Overlay: Brand badge + Skip button ONLY (no progress line) */}
+      <div className="pointer-events-none fixed top-0 left-0 right-0 z-20 p-3 sm:p-5 bg-gradient-to-b from-black/45 via-black/15 to-transparent">
         <div className="max-w-5xl w-full mx-auto flex items-center justify-between gap-3">
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/40 backdrop-blur-md border border-white/20 text-white shadow-sm">
+          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/38 backdrop-blur-md border border-white/20 text-white shadow-sm">
             <EduNovaLogo className="w-5 h-5" />
             <span className="text-xs font-extrabold tracking-tight">EduNova</span>
           </div>
