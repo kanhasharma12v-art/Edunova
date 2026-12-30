@@ -146,9 +146,9 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
             <button
               type="button"
               onClick={onOpenAskDoubt}
-              className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-xl btn-edunova text-white font-bold text-sm transition shrink-0 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1.5 h-8 px-3.5 rounded-full btn-edunova text-white font-bold text-xs transition shrink-0 cursor-pointer whitespace-nowrap"
             >
-              <Plus className="w-4 h-4 stroke-[2.5]" />
+              <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
               <span>Ask Doubt</span>
             </button>
           )}
@@ -266,10 +266,10 @@ export const DoubtsView: React.FC<DoubtsViewProps> = ({
             {!isTeacher && (
               <button
                 onClick={onOpenAskDoubt}
-                className="mt-2 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 text-white font-bold text-xs hover:bg-indigo-700 transition shadow cursor-pointer"
+                className="mt-2 inline-flex items-center gap-1 h-8 px-3.5 rounded-full btn-edunova text-white font-bold text-xs transition cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Ask your first doubt</span>
+                <span>Ask Doubt</span>
               </button>
             )}
           </div>

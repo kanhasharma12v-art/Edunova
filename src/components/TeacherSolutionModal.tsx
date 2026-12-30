@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
-  X,
+  ArrowLeft,
   Video,
   VideoOff,
   Mic,
@@ -303,27 +303,37 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
   if (!isOpen || !doubt) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm animate-in fade-in">
-      <div className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-2xl max-h-[94vh] overflow-y-auto shadow-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-4">
-        {/* Header */}
-        <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-          <div>
-            <h2 className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
-              <span>Teacher Solution Studio</span>
-              <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 px-2 py-0.5 rounded-md uppercase tracking-wider">
-                Faculty
-              </span>
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">Provide authoritative step-by-step and video answers</p>
+    <div className="fixed inset-0 z-[70] edunova-canvas text-slate-900 dark:text-slate-100 overflow-y-auto animate-page-enter">
+      {/* Sticky Dedicated Page Header */}
+      <header className="sticky top-0 z-20 glass-bar pt-safe">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={isSubmitting}
+              aria-label="Back"
+              className="w-10 h-10 rounded-2xl bg-white/95 dark:bg-[#171336]/85 border border-white dark:border-violet-400/20 shadow-[0_6px_16px_-8px_rgba(76,29,149,0.24)] flex items-center justify-center text-slate-700 dark:text-violet-100 hover:text-[#5b18e8] transition cursor-pointer shrink-0 press-spring"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <h1 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white tracking-tight truncate">
+                Teacher Solution Studio
+              </h1>
+              <p className="text-[11px] font-medium text-slate-500 dark:text-violet-200/70 truncate">
+                Provide authoritative step-by-step and video answers
+              </p>
+            </div>
           </div>
-          <button
-            onClick={onClose}
-            disabled={isSubmitting}
-            className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-full transition cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hidden sm:inline shrink-0">
+            Faculty
+          </span>
         </div>
+      </header>
+
+      <main className="max-w-4xl mx-auto px-4 sm:px-6 py-5 sm:py-8 pb-16">
+        <div className="glass-panel rounded-[26px] p-5 sm:p-7 space-y-5">
 
         {errorMessage && (
           <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-300 text-xs flex items-center gap-2">
@@ -598,7 +608,8 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
             </button>
           </div>
         </form>
-      </div>
+        </div>
+      </main>
     </div>
   );
 };

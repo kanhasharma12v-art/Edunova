@@ -301,6 +301,7 @@ function MainApp() {
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const [isQuickJumpOpen, setIsQuickJumpOpen] = useState(false);
   const [isLiveClassroomOpen, setIsLiveClassroomOpen] = useState(false);
+  const [pendingJoinLiveClass, setPendingJoinLiveClass] = useState<LiveClass | null>(null);
   const [reconnectTick, setReconnectTick] = useState(0);
   const [isLibraryFullScreen, setIsLibraryFullScreen] = useState(false);
   const [focusedMaterialId, setFocusedMaterialId] = useState<string | null>(null);
@@ -619,7 +620,13 @@ function MainApp() {
 
     const syncDoubtsFromServer = async () => {
       try {
-        const res = await fetch('/api/doubts/sync', { cache: 'no-store', headers: { Accept: 'application/json' } });
+        const res = await fetch('/api/doubts/sync', {
+          cache: 'no-store',
+          headers: {
+            Accept: 'application/json',
+            ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+          },
+        });
         const ct = res.headers.get('content-type') || '';
         if (!res.ok || !ct.includes('application/json') || cancelledSync) return;
         const data = await res.json();
@@ -752,9 +759,13 @@ function MainApp() {
   useEffect(() => {
     if (!currentUser?.uid) return;
 
-    // 1. Doubts listener (never lets stale pending overwrite solved!)
+    // 1. Doubts listener (scoped to own doubts for students to match private Firestore rules)
+    const doubtsQuery =
+      role === 'admin' || role === 'teacher'
+        ? query(collection(db, 'doubts'), limit(500))
+        : query(collection(db, 'doubts'), where('studentId', '==', currentUser.uid), limit(500));
     const doubtsUnsub = onSnapshot(
-      collection(db, 'doubts'),
+      doubtsQuery,
       (snapshot) => {
         const loaded: Doubt[] = [];
         snapshot.forEach((docSnap) => {
@@ -1235,10 +1246,16 @@ function MainApp() {
         prev.map((d) => (d.id === doubtId ? { ...d, studentDeleted: true, studentDeletedAt: nowIso } : d))
       );
 
+      const deleteToken = currentUser
+        ? await currentUser.getIdToken().catch(() => sessionToken || '')
+        : sessionToken || '';
       await Promise.allSettled([
         fetch(`/api/doubts/${encodeURIComponent(doubtId)}/delete`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(deleteToken ? { Authorization: `Bearer ${deleteToken}` } : {}),
+          },
           body: JSON.stringify({
             role: 'student',
             studentId: targetDoubt.studentId,
@@ -2621,7 +2638,7 @@ function MainApp() {
         className={
           hideAppChrome
             ? 'flex-1 w-full p-0 min-w-0'
-            : 'flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-24 lg:pb-10 min-w-0'
+            : 'flex-1 max-w-7xl w-full mx-auto px-3 min-[390px]:px-4 sm:px-6 lg:px-8 pt-3.5 sm:pt-6 pb-24 lg:pb-10 min-w-0'
         }
       >
         <div key={currentTab} className={hideAppChrome ? '' : 'animate-page-enter'}>
@@ -2673,7 +2690,10 @@ function MainApp() {
               onNavigateTab={(tab) => setCurrentTab(tab)}
               onOpenDoubt={handleOpenDoubtDetail}
               onOpenNotifications={() => setIsNotificationsOpen(true)}
-              onOpenLiveClass={() => setCurrentTab('live')}
+              onOpenLiveClass={(cls) => {
+                setPendingJoinLiveClass(cls);
+                setCurrentTab('live');
+              }}
               doubts={scopedDoubtsForRole}
               liveClasses={scopedLiveClassesForRole}
               mistakes={mistakes}
@@ -2687,6 +2707,8 @@ function MainApp() {
           <LiveClassesView
             onLiveSessionChange={setIsLiveClassroomOpen}
             onLiveClassesSync={setLiveClasses}
+            initialJoinClass={pendingJoinLiveClass}
+            onInitialJoinConsumed={() => setPendingJoinLiveClass(null)}
             subjectFolders={role === 'teacher' ? teacherMultiSubjectFolders : scopedSubjectFoldersForRole}
             chapterFolders={role === 'teacher' ? teacherMultiChapterFolders : scopedChapterFoldersForRole}
             materials={scopedMaterialsForRole}

@@ -77,13 +77,13 @@ export class BackupManager {
   }
 
   createSnapshot(reason = 'scheduled'): BackupSnapshotInfo {
-    fs.mkdirSync(this.dataDir, { recursive: true });
-    fs.mkdirSync(this.backupsDir, { recursive: true });
+    fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.backupsDir, { recursive: true, mode: 0o700 });
 
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     const id = `snap_${ts}`;
     const snapDir = path.join(this.backupsDir, id);
-    fs.mkdirSync(snapDir, { recursive: true });
+    fs.mkdirSync(snapDir, { recursive: true, mode: 0o700 });
 
     const entries = fs.readdirSync(this.dataDir, { withFileTypes: true });
     const files: string[] = [];
@@ -94,6 +94,11 @@ export class BackupManager {
       const src = path.join(this.dataDir, entry.name);
       const dest = path.join(snapDir, entry.name);
       fs.copyFileSync(src, dest);
+      try {
+        fs.chmodSync(dest, 0o600);
+      } catch {
+        // ignore chmod failures on filesystems that disallow it
+      }
       files.push(entry.name);
       totalBytes += fs.statSync(dest).size;
     }
@@ -108,7 +113,7 @@ export class BackupManager {
     fs.writeFileSync(
       path.join(snapDir, 'manifest.json'),
       JSON.stringify({ ...info, reason, version: process.env.npm_package_version || '0.1.0' }, null, 2),
-      'utf8'
+      { encoding: 'utf8', mode: 0o600 }
     );
 
     this.lastBackup = info;
@@ -158,8 +163,9 @@ export class BackupManager {
     if (!/^snap_[0-9A-Za-z\-]+$/.test(snapshotId)) {
       throw new Error('Invalid snapshot ID.');
     }
-    const snapDir = path.join(this.backupsDir, snapshotId);
-    if (!fs.existsSync(snapDir)) {
+    const snapDir = path.resolve(this.backupsDir, snapshotId);
+    const resolvedBackupsRoot = path.resolve(this.backupsDir);
+    if (!snapDir.startsWith(resolvedBackupsRoot + path.sep) || !fs.existsSync(snapDir)) {
       throw new Error('Backup snapshot not found.');
     }
     // Create a safety backup before overwriting active data
@@ -168,11 +174,17 @@ export class BackupManager {
     const restoredFiles: string[] = [];
     for (const entry of fs.readdirSync(snapDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name === 'manifest.json') continue;
-      const src = path.join(snapDir, entry.name);
-      const dest = path.join(this.dataDir, entry.name);
+      const src = path.resolve(snapDir, entry.name);
+      const dest = path.resolve(this.dataDir, entry.name);
+      if (!src.startsWith(snapDir + path.sep) || !dest.startsWith(path.resolve(this.dataDir) + path.sep)) continue;
       // Verify JSON integrity before restoring
       JSON.parse(fs.readFileSync(src, 'utf8'));
       fs.copyFileSync(src, dest);
+      try {
+        fs.chmodSync(dest, 0o600);
+      } catch {
+        // ignore chmod failures
+      }
       restoredFiles.push(entry.name);
     }
     logger.info('backup_snapshot_restored', { snapshotId, restoredFiles });

@@ -101,6 +101,7 @@ export interface UseLiveMediaReturn {
   clearMediaError: () => void;
   retryMedia: () => Promise<void>;
   unlockAudio: () => Promise<void>;
+  audioPlaybackBlocked: boolean;
   cleanupAll: () => void;
 }
 
@@ -153,6 +154,10 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   // Callback refs to keep effects stable
   const onSignalEventRef = useRef(onSignalEvent);
   const onMediaStateChangeRef = useRef(onMediaStateChange);
+  const roleRef = useRef(role);
+  useEffect(() => {
+    roleRef.current = role;
+  }, [role]);
   useEffect(() => {
     onSignalEventRef.current = onSignalEvent;
   }, [onSignalEvent]);
@@ -191,6 +196,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [isInitializing, setIsInitializing] = useState(false);
   const [isSwitchingCamera, setIsSwitchingCamera] = useState(false);
+  const [audioPlaybackBlocked, setAudioPlaybackBlocked] = useState(false);
   const [captionsEnabled, setCaptionsEnabled] = useState(false);
   const [captionsText, setCaptionsText] = useState('');
   const captionsSupported = Boolean(getSpeechRecognitionCtor());
@@ -294,7 +300,17 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
         tracks.push(screenAudioPub.track.mediaStreamTrack);
       }
 
-      const stream = tracks.length > 0 ? new MediaStream(tracks) : null;
+      const existingPeer = remotePeersMapRef.current.get(p.identity);
+      const prevTrackIds = existingPeer?.stream
+        ? existingPeer.stream.getTracks().map((t) => t.id).sort().join(',')
+        : '';
+      const nextTrackIds = tracks.map((t) => t.id).sort().join(',');
+      const stream =
+        tracks.length === 0
+          ? null
+          : existingPeer?.stream && prevTrackIds === nextTrackIds
+          ? existingPeer.stream
+          : new MediaStream(tracks);
       const peerObj: RemotePeerStream = {
         userId: p.identity,
         userName: p.name || p.identity,
@@ -906,9 +922,16 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     }
   }, [applyQualityConstraints]);
 
-  // Acquire initial local media (safe to call again on retry)
+  // Acquire initial local media (safe to call again on retry; strictly NO-OP for students!)
   const initializeLocalMedia = useCallback(
     async (wantAudio: boolean, wantVideo: boolean) => {
+      if (roleRef.current === 'student') {
+        if (mountedRef.current) {
+          setIsInitializing(false);
+          setMediaError(null);
+        }
+        return;
+      }
       if (mountedRef.current) {
         setIsInitializing(true);
         setMediaError(null);
@@ -1276,6 +1299,10 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
             connStateRef.current = 'DISCONNECTED';
             setConnectionState('DISCONNECTED');
           });
+          room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
+            if (!mountedRef.current) return;
+            setAudioPlaybackBlocked(!room.canPlaybackAudio);
+          });
 
           await room.connect(tokenData.livekitUrl, tokenData.token);
           if (!mountedRef.current) {
@@ -1289,15 +1316,29 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
           setBuiltInTurn(Boolean(tokenData.builtInTurn ?? true));
           connectedViaLiveKit = true;
 
-          // Publish initial local tracks via LiveKit (gracefully tolerate missing mic/cam)
-          if (initialAudioEnabled) {
+          // Attempt immediate audio unlock for LiveKit SFU subscribers
+          if (typeof room.startAudio === 'function') {
+            room.startAudio()
+              .then(() => {
+                if (mountedRef.current) setAudioPlaybackBlocked(!room.canPlaybackAudio);
+              })
+              .catch(() => {
+                if (mountedRef.current) setAudioPlaybackBlocked(true);
+              });
+          } else {
+            setAudioPlaybackBlocked(!room.canPlaybackAudio);
+          }
+
+          // Strictly only teacher/admin can publish audio/video (server token also enforces canPublish: false for students)
+          const canPublishLocal = roleRef.current !== 'student' && tokenData?.permissions?.canPublishAudio !== false;
+          if (canPublishLocal && initialAudioEnabled) {
             try {
               await room.localParticipant.setMicrophoneEnabled(true);
             } catch (err: any) {
               setMediaError(formatMediaError(err, 'microphone'));
             }
           }
-          if (initialVideoEnabled) {
+          if (canPublishLocal && initialVideoEnabled && tokenData?.permissions?.canPublishVideo !== false) {
             try {
               await room.localParticipant.setCameraEnabled(true);
             } catch (err: any) {
@@ -1305,7 +1346,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
             }
           }
 
-          await refreshDevices();
+          if (roleRef.current !== 'student') {
+            await refreshDevices();
+          }
           syncLiveKitLocalTracks(room);
           syncLiveKitParticipants(room);
           setConnectionState('EXCELLENT');
@@ -1382,8 +1425,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, roomId, userId]);
 
-  // 1. Reliable Microphone Toggle (mutex-locked, re-acquires if missing/ended)
+  // 1. Reliable Microphone Toggle (mutex-locked, strictly disabled for students!)
   const toggleMicrophone = useCallback(async () => {
+    if (roleRef.current === 'student') return;
     if (micLockRef.current) return;
     micLockRef.current = true;
     try {
@@ -1461,8 +1505,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     emitMediaState();
   }, [emitMediaState, restartAudioMeter, syncLiveKitLocalTracks]);
 
-  // 2. Reliable Camera Toggle (mutex-locked, re-acquires if missing/ended)
+  // 2. Reliable Camera Toggle (mutex-locked, strictly disabled for students!)
   const toggleCamera = useCallback(async () => {
+    if (roleRef.current === 'student') return;
     if (camLockRef.current) return;
     camLockRef.current = true;
     try {
@@ -1526,8 +1571,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     }
   }, [emitMediaState, rebuildLocalStreamState, refreshDevices, replaceTrackOnPeers]);
 
-  // 3. Safe Switch Front / Rear Camera (acquire NEW track before stopping old track)
+  // 3. Safe Switch Front / Rear Camera (strictly disabled for students!)
   const switchCamera = useCallback(async () => {
+    if (roleRef.current === 'student') return;
     if (switchLockRef.current) return;
     switchLockRef.current = true;
     setIsSwitchingCamera(true);
@@ -1811,6 +1857,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   }, [emitMediaState, replaceTrackOnPeers, syncLiveKitLocalTracks]);
 
   const toggleScreenShare = useCallback(async () => {
+    if (roleRef.current === 'student') return;
     if (screenLockRef.current) return;
     screenLockRef.current = true;
     try {
@@ -1917,6 +1964,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   const clearMediaError = useCallback(() => setMediaError(null), []);
 
   const retryMedia = useCallback(async () => {
+    if (roleRef.current === 'student') return;
     await initializeLocalMedia(true, initialVideoEnabled || camEnabledRef.current);
   }, [initialVideoEnabled, initializeLocalMedia]);
 
@@ -1925,9 +1973,12 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     if (lk && typeof lk.startAudio === 'function') {
       try {
         await lk.startAudio();
+        if (mountedRef.current) setAudioPlaybackBlocked(!lk.canPlaybackAudio);
       } catch {
-        // ignore if already running or blocked
+        if (mountedRef.current) setAudioPlaybackBlocked(true);
       }
+    } else if (mountedRef.current) {
+      setAudioPlaybackBlocked(false);
     }
   }, []);
 
@@ -1975,6 +2026,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     clearMediaError,
     retryMedia,
     unlockAudio,
+    audioPlaybackBlocked,
     cleanupAll,
   };
 }

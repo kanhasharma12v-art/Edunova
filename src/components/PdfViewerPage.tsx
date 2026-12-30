@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
+import { getSafeHref } from '../lib/safeUrl';
 import {
   ArrowLeft,
   ZoomIn,
@@ -328,7 +329,7 @@ export const PdfViewerPage: React.FC<PdfViewerPageProps> = ({
           )}
 
           <a
-            href={url}
+            href={getSafeHref(url)}
             download={downloadName}
             className="h-9 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold inline-flex items-center gap-1.5 transition shrink-0"
           >
@@ -353,7 +354,7 @@ export const PdfViewerPage: React.FC<PdfViewerPageProps> = ({
             <AlertCircle className="w-10 h-10 text-rose-400" />
             <p className="text-sm font-semibold text-white">{errorMsg}</p>
             <a
-              href={url}
+              href={getSafeHref(url)}
               download={downloadName}
               className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-xs font-bold text-white"
             >

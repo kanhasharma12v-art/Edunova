@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ArrowLeft,
   X,
   Plus,
   Trash2,
@@ -275,28 +276,33 @@ export const CreateCustomTestModal: React.FC<CreateCustomTestModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-[90] bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5">
-      <div className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-3xl max-h-[92vh] flex flex-col border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
-        {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
-          <div>
-            <h2 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white">
-              Upload Custom Test
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Create your own MCQ test or bulk-import questions — students open it in full-page exam mode.
-            </p>
+    <div className="fixed inset-0 z-[90] edunova-canvas text-slate-900 dark:text-slate-100 overflow-y-auto animate-page-enter">
+      {/* Sticky Dedicated Page Header */}
+      <header className="sticky top-0 z-20 glass-bar pt-safe">
+        <div className="max-w-4xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Back"
+              className="w-10 h-10 rounded-2xl bg-white/95 dark:bg-[#171336]/85 border border-white dark:border-violet-400/20 shadow-[0_6px_16px_-8px_rgba(76,29,149,0.24)] flex items-center justify-center text-slate-700 dark:text-violet-100 hover:text-[#5b18e8] transition cursor-pointer shrink-0 press-spring"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <h1 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white truncate">
+                Upload Custom Test
+              </h1>
+              <p className="text-[11px] font-medium text-slate-500 dark:text-violet-200/70 truncate">
+                Create MCQ tests or bulk-import questions for full-page exam mode
+              </p>
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
         </div>
+      </header>
 
-        <form onSubmit={handleSave} className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
+      <main className="max-w-4xl mx-auto px-4 sm:px-6 py-5 sm:py-8 pb-16">
+        <form onSubmit={handleSave} className="glass-panel rounded-[26px] p-5 sm:p-7 space-y-5">
           {/* Test Metadata */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div className="sm:col-span-2">
@@ -585,7 +591,7 @@ export const CreateCustomTestModal: React.FC<CreateCustomTestModalProps> = ({
             </button>
           </div>
         </form>
-      </div>
+      </main>
     </div>
   );
 };

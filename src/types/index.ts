@@ -401,6 +401,7 @@ export interface LiveClass {
   teacherId: string;
   teacherName: string;
   teacherAvatar?: string | null;
+  posterUrl?: string | null;
   classLevel: string; // 'Class 9' | 'Class 10' | 'Class 11' | 'Class 12'
   stream?: 'PCM' | 'PCB' | 'PCMB' | null;
   batchId: string;

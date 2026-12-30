@@ -334,6 +334,7 @@ export interface RegisterTeacherAssignmentDeps {
   matchesExternalCode?: (rawCode: string) => Promise<boolean> | boolean;
   onLiveClassesMutated?: () => void;
   onSessionsMutated?: () => void;
+  verifyStudentRequester?: (req: Request) => Promise<{ ok: boolean; uid?: string }>;
 }
 
 export interface TeacherUnifiedVerifyResult {
@@ -373,6 +374,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
     dataDir,
     activeSessions,
     serverLiveClasses,
+    verifyStudentRequester,
     sessionTtlMs,
     matchesExternalCode,
     onLiveClassesMutated,
@@ -1809,7 +1811,7 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
   });
 
   // POST /api/doubts/:doubtId/delete — persistent soft-delete per end; marks fullyDeletedAt when deleted from all ends
-  app.post('/api/doubts/:doubtId/delete', (req: Request, res: Response) => {
+  app.post('/api/doubts/:doubtId/delete', async (req: Request, res: Response) => {
     const doubtId = String(req.params.doubtId || '').trim();
     if (!doubtId || !/^[a-zA-Z0-9_\-:.]{1,128}$/.test(doubtId)) {
       return res.status(400).json({ error: 'Invalid doubt ID.' });
@@ -1866,8 +1868,17 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
       return res.json({ ok: true, id: doubtId, doubt });
     }
 
-    // Student soft-delete (strictly owner-scoped)
-    const studentId = String(body.studentId || '').trim();
+    // Student soft-delete (strictly verified token owner — blocks IDOR spoofing of studentId)
+    let studentId = '';
+    if (verifyStudentRequester) {
+      const verified = await verifyStudentRequester(req);
+      if (!verified.ok || !verified.uid) {
+        return res.status(401).json({ error: 'Verified sign-in session required to delete your doubt.' });
+      }
+      studentId = verified.uid;
+    } else {
+      studentId = String(body.studentId || '').trim();
+    }
     if (!studentId) {
       return res.status(400).json({ error: 'Student ID is required.' });
     }

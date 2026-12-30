@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { getSafeHref } from '../lib/safeUrl';
 import {
   Pen,
   Pencil,
@@ -5091,7 +5092,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                           Pages
                         </button>
                         <a
-                          href={res.fileUrl}
+                          href={getSafeHref(res.fileUrl)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[10px] font-bold"
@@ -5101,7 +5102,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                       </div>
                     ) : (
                       <a
-                        href={res.fileUrl}
+                        href={getSafeHref(res.fileUrl)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[10px] font-bold shrink-0"

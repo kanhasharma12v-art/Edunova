@@ -112,6 +112,8 @@ export function mergeLiveClassLists<
     scheduledStartAt?: string;
     createdAt?: string;
     recordingUrl?: string;
+    mediaRoomId?: string;
+    posterUrl?: string | null;
   }
 >(firestoreList: T[], serverList: T[]): T[] {
   const rank = (s?: string) => LIVE_CLASS_STATUS_RANK[String(s || 'SCHEDULED')] || 1;
@@ -141,6 +143,7 @@ export function mergeLiveClassLists<
     if (!primary.actualEndedAt && secondary.actualEndedAt) out.actualEndedAt = secondary.actualEndedAt;
     if (!primary.recordingUrl && secondary.recordingUrl) out.recordingUrl = secondary.recordingUrl;
     if (!primary.chapterTitle && secondary.chapterTitle) out.chapterTitle = secondary.chapterTitle;
+    if (!primary.posterUrl && secondary.posterUrl) out.posterUrl = secondary.posterUrl;
     return out;
   };
   const pickWinner = (a: T, b: T): T => {
@@ -174,22 +177,60 @@ export function mergeLiveClassLists<
     return tB >= tA ? preserveRealFields(b, a) : preserveRealFields(a, b);
   };
 
-  const map = new Map<string, T>();
+  // Pass 1: Deduplicate strictly by document ID
+  const byId = new Map<string, T>();
   for (const item of serverList) {
-    if (item?.id) map.set(item.id, item);
+    if (item?.id) byId.set(item.id, item);
   }
   for (const item of firestoreList) {
     if (!item?.id) continue;
-    const prev = map.get(item.id);
-    map.set(item.id, prev ? pickWinner(prev, item) : item);
+    const prev = byId.get(item.id);
+    byId.set(item.id, prev ? pickWinner(prev, item) : item);
   }
-  const merged = Array.from(map.values());
-  merged.sort((a, b) => {
+
+  // Pass 2: Collapse accidental duplicates created under different IDs
+  // (same non-empty mediaRoomId, OR identical title+classLevel+subject+scheduledStartAt)
+  const semanticKey = (item: T): string | null => {
+    const title = String(item.title || '').trim().toLowerCase();
+    const cls = normalizeClassLevel(item.classLevel);
+    const subj = String(item.subjectId || item.subjectName || '').trim().toLowerCase();
+    const start = String(item.scheduledStartAt || '').trim();
+    if (title && !isStubTitle(title) && cls && subj && start) {
+      const startMs = Date.parse(start);
+      const startKey = Number.isFinite(startMs) ? String(Math.floor(startMs / 60000)) : start;
+      return `slot:${cls}|${subj}|${title}|${startKey}`;
+    }
+    return null;
+  };
+  const byRoom = new Map<string, T>();
+  const bySlot = new Map<string, T>();
+  const deduped: T[] = [];
+  for (const item of byId.values()) {
+    const room = String(item.mediaRoomId || '').trim();
+    const slot = semanticKey(item);
+    const existingByRoom = room ? byRoom.get(room) : undefined;
+    const existingBySlot = slot ? bySlot.get(slot) : undefined;
+    const existing = existingByRoom || existingBySlot;
+    if (existing) {
+      const winner = pickWinner(existing, item);
+      const idx = deduped.indexOf(existing);
+      if (idx >= 0) deduped[idx] = winner;
+      if (room) byRoom.set(room, winner);
+      if (slot) bySlot.set(slot, winner);
+      if (existing.mediaRoomId) byRoom.set(existing.mediaRoomId, winner);
+      continue;
+    }
+    deduped.push(item);
+    if (room) byRoom.set(room, item);
+    if (slot) bySlot.set(slot, item);
+  }
+
+  deduped.sort((a, b) => {
     if (a.status === 'LIVE' && b.status !== 'LIVE') return -1;
     if (b.status === 'LIVE' && a.status !== 'LIVE') return 1;
     const aTime = new Date(a.actualStartedAt || a.scheduledStartAt || a.createdAt || 0).getTime();
     const bTime = new Date(b.actualStartedAt || b.scheduledStartAt || b.createdAt || 0).getTime();
     return bTime - aTime;
   });
-  return merged;
+  return deduped;
 }

@@ -77,6 +77,38 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 const SESSION_TOKEN_KEY = 'edunova_session_token';
 const SESSION_ROLE_KEY = 'edunova_session_role';
 const SESSION_CLASS_PICKED_KEY = 'edunova_teacher_class_picked';
+const STUDENT_NAME_BACKUP_PREFIX = 'edunova_student_name_backup_';
+
+function isRealStudentDisplayName(name?: string | null): boolean {
+  if (typeof name !== 'string') return false;
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  return lower !== 'student' && lower !== 'edunova scholar' && lower !== 'guest' && lower !== 'unknown';
+}
+
+function rememberStudentName(uid: string | undefined | null, name: string | undefined | null): void {
+  if (!uid || !isRealStudentDisplayName(name)) return;
+  safeStorageSet(`${STUDENT_NAME_BACKUP_PREFIX}${uid}`, name!.trim().slice(0, 80));
+}
+
+function getRememberedStudentName(uid: string | undefined | null): string {
+  if (!uid) return '';
+  const saved = safeStorageGet(`${STUDENT_NAME_BACKUP_PREFIX}${uid}`);
+  return saved && isRealStudentDisplayName(saved) ? saved.trim() : '';
+}
+
+function pickBestStudentName(uid: string | undefined | null, ...candidates: Array<string | undefined | null>): string {
+  for (const cand of candidates) {
+    if (isRealStudentDisplayName(cand)) return cand!.trim();
+  }
+  const backup = getRememberedStudentName(uid);
+  if (backup) return backup;
+  for (const cand of candidates) {
+    if (typeof cand === 'string' && cand.trim()) return cand.trim();
+  }
+  return '';
+}
 
 function safeSessionGet(key: string): string | null {
   try {
@@ -337,15 +369,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               cachedProfile = null;
             }
           }
-          const immediateProfile: UserProfile = cachedProfile || {
-            id: redirectUser.uid,
-            email: redirectUser.email || '',
-            displayName: redirectUser.displayName || '',
-            ...(redirectUser.photoURL ? { photoURL: redirectUser.photoURL } : {}),
-            role: 'student',
-            createdAt: new Date().toISOString(),
-            onboarded: false,
-          };
+          const bestName = pickBestStudentName(redirectUser.uid, cachedProfile?.displayName, redirectUser.displayName);
+          const immediateProfile: UserProfile = cachedProfile
+            ? { ...cachedProfile, displayName: bestName || cachedProfile.displayName }
+            : {
+                id: redirectUser.uid,
+                email: redirectUser.email || '',
+                displayName: bestName,
+                ...(redirectUser.photoURL ? { photoURL: redirectUser.photoURL } : {}),
+                role: 'student',
+                createdAt: new Date().toISOString(),
+                onboarded: false,
+              };
+          rememberStudentName(redirectUser.uid, immediateProfile.displayName);
           setUserProfile(immediateProfile);
           setRole('student');
           setNeedsOnboarding(!immediateProfile.onboarded);
@@ -411,21 +447,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
             if (snap.exists()) {
               const data = snap.data() as UserProfile;
+              const bestName = pickBestStudentName(
+                firebaseUser.uid,
+                data.displayName,
+                cachedProfile?.displayName,
+                firebaseUser.displayName
+              );
               if (data.onboarded) {
-                setUserProfile(data);
+                const merged: UserProfile = {
+                  ...(cachedProfile || {}),
+                  ...data,
+                  displayName: bestName || data.displayName,
+                  role: 'student',
+                  onboarded: true,
+                };
+                rememberStudentName(firebaseUser.uid, merged.displayName);
+                setUserProfile(merged);
                 setRole('student');
                 setNeedsOnboarding(false);
-                safeStorageSet(`edunova_cached_profile_${firebaseUser.uid}`, JSON.stringify(data));
+                safeStorageSet(`edunova_cached_profile_${firebaseUser.uid}`, JSON.stringify(merged));
               } else {
                 const partial: UserProfile = {
                   id: firebaseUser.uid,
                   email: firebaseUser.email || '',
-                  displayName: data.displayName || firebaseUser.displayName || '',
-                  photoURL: data.photoURL || firebaseUser.photoURL || undefined,
+                  displayName: bestName,
+                  photoURL: data.photoURL || cachedProfile?.photoURL || firebaseUser.photoURL || undefined,
                   role: 'student',
-                  createdAt: data.createdAt || new Date().toISOString(),
+                  createdAt: data.createdAt || cachedProfile?.createdAt || new Date().toISOString(),
                   onboarded: false,
                 };
+                rememberStudentName(firebaseUser.uid, partial.displayName);
                 setUserProfile(partial);
                 setRole('student');
                 setNeedsOnboarding(true);
@@ -434,12 +485,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               const initial: UserProfile = {
                 id: firebaseUser.uid,
                 email: firebaseUser.email || '',
-                displayName: firebaseUser.displayName || '',
+                displayName: pickBestStudentName(firebaseUser.uid, cachedProfile?.displayName, firebaseUser.displayName),
                 photoURL: firebaseUser.photoURL || undefined,
                 role: 'student',
                 createdAt: new Date().toISOString(),
                 onboarded: false,
               };
+              rememberStudentName(firebaseUser.uid, initial.displayName);
               setUserProfile(initial);
               setRole('student');
               setNeedsOnboarding(true);
@@ -448,10 +500,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           .catch((err: any) => {
             console.warn('Background Firestore profile sync notice:', err?.message || err);
             if (!isMounted || cachedProfile) return;
+            const fallbackName = pickBestStudentName(firebaseUser.uid, firebaseUser.displayName) || 'EduNova Scholar';
             setUserProfile({
               id: firebaseUser.uid,
               email: firebaseUser.email || '',
-              displayName: firebaseUser.displayName || 'EduNova Scholar',
+              displayName: fallbackName,
               photoURL: firebaseUser.photoURL || undefined,
               role: 'student',
               createdAt: new Date().toISOString(),
@@ -506,9 +559,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                       try { cached = JSON.parse(raw) as UserProfile; } catch { cached = null; }
                     }
                   }
+                  const bestName = pickBestStudentName(uid, data.userProfile?.displayName, cached?.displayName);
                   const merged: UserProfile = {
                     ...(cached || {}),
                     ...data.userProfile,
+                    ...(bestName ? { displayName: bestName } : {}),
                     grade: data.userProfile?.grade || cached?.grade || undefined,
                     stream: data.userProfile?.stream || cached?.stream || undefined,
                     role: 'student',
@@ -516,6 +571,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   const isOnboarded = Boolean(merged.grade && (data.userProfile?.onboarded || cached?.onboarded));
                   merged.onboarded = isOnboarded;
                   if (uid) {
+                    rememberStudentName(uid, merged.displayName);
                     safeStorageSet(`edunova_cached_profile_${uid}`, JSON.stringify(merged));
                   }
                   setUserProfile(merged);
@@ -633,15 +689,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       // Immediately enter the app with cached profile (or fresh Google profile) — ZERO Firestore blocking wait!
-      const immediateProfile: UserProfile = cachedProfile || {
-        id: user.uid,
-        email: user.email || '',
-        displayName: user.displayName || '',
-        ...(user.photoURL ? { photoURL: user.photoURL } : {}),
-        role: 'student',
-        createdAt: new Date().toISOString(),
-        onboarded: false,
-      };
+      const bestName = pickBestStudentName(user.uid, cachedProfile?.displayName, user.displayName);
+      const immediateProfile: UserProfile = cachedProfile
+        ? { ...cachedProfile, displayName: bestName || cachedProfile.displayName }
+        : {
+            id: user.uid,
+            email: user.email || '',
+            displayName: bestName,
+            ...(user.photoURL ? { photoURL: user.photoURL } : {}),
+            role: 'student',
+            createdAt: new Date().toISOString(),
+            onboarded: false,
+          };
+      rememberStudentName(user.uid, immediateProfile.displayName);
       const immediateNeedsOnboarding = !immediateProfile.onboarded;
 
       setUserProfile(immediateProfile);
@@ -655,8 +715,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         .then((snap) => {
           if (snap.exists() && (snap.data() as UserProfile).onboarded) {
             const existingProfile = snap.data() as UserProfile;
-            safeStorageSet(`edunova_cached_profile_${user.uid}`, JSON.stringify(existingProfile));
-            setUserProfile(existingProfile);
+            const resolvedName = pickBestStudentName(user.uid, existingProfile.displayName, cachedProfile?.displayName, user.displayName);
+            const mergedExisting: UserProfile = {
+              ...existingProfile,
+              displayName: resolvedName || existingProfile.displayName,
+            };
+            rememberStudentName(user.uid, mergedExisting.displayName);
+            safeStorageSet(`edunova_cached_profile_${user.uid}`, JSON.stringify(mergedExisting));
+            setUserProfile(mergedExisting);
             setRole('student');
             setNeedsOnboarding(false);
           }
@@ -723,7 +789,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         createdAt: userProfile?.createdAt || new Date().toISOString(),
       };
 
-      // Cache locally first so reloads never trap the student in onboarding
+      // Cache locally first so reloads never trap the student in onboarding or lose their name
+      rememberStudentName(activeUid, studentProfile.displayName);
       safeStorageSet(`edunova_cached_profile_${activeUid}`, JSON.stringify(studentProfile));
 
       // Persist to Firestore when signed in via Firebase Auth
@@ -826,6 +893,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const verifiedRole: UserRole = data.role;
       safeStorageSet(SESSION_TOKEN_KEY, data.token);
       safeStorageSet(SESSION_ROLE_KEY, verifiedRole);
+      if (verifiedRole === 'student' && data.userProfile?.id) {
+        rememberStudentName(data.userProfile.id, data.userProfile.displayName);
+        safeStorageSet(`edunova_cached_profile_${data.userProfile.id}`, JSON.stringify(data.userProfile));
+      }
       setSessionToken(data.token);
       setUserProfile(data.userProfile);
       setRole(verifiedRole);
@@ -1129,10 +1200,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       classChangeDates: updatedClassDates,
     };
 
-    // Optimistic local save so UI reflects changes immediately
+    // Optimistic local save so UI reflects changes immediately and name is backed up permanently
     setUserProfile(nextProfile);
     if (currentUser?.uid || userProfile.id) {
-      safeStorageSet(`edunova_cached_profile_${currentUser?.uid || userProfile.id}`, JSON.stringify(nextProfile));
+      const targetUid = currentUser?.uid || userProfile.id;
+      rememberStudentName(targetUid, nextProfile.displayName);
+      safeStorageSet(`edunova_cached_profile_${targetUid}`, JSON.stringify(nextProfile));
     }
 
     if (currentUser?.uid) {

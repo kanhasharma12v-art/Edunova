@@ -82,10 +82,13 @@ import {
   enterLiveFullscreenAndLandscape,
   exitLiveFullscreenAndLandscape,
 } from '../lib/liveFullscreen';
+import { resolveLiveClassPoster } from '../lib/subjectPosters';
 
 interface LiveClassesViewProps {
   onLiveSessionChange?: (isActive: boolean) => void;
   onLiveClassesSync?: (classes: LiveClass[]) => void;
+  initialJoinClass?: LiveClass | null;
+  onInitialJoinConsumed?: () => void;
   subjectFolders?: SubjectFolder[];
   chapterFolders?: ChapterFolder[];
   materials?: StudyMaterial[];
@@ -120,6 +123,8 @@ function writeCachedLiveClasses(list: LiveClass[]) {
 export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
   onLiveSessionChange,
   onLiveClassesSync,
+  initialJoinClass = null,
+  onInitialJoinConsumed,
   subjectFolders = [],
   chapterFolders = [],
   materials = [],
@@ -644,8 +649,35 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
     void enterLiveFullscreenAndLandscape();
   };
 
-  // Launch Waiting Room
+  // Direct 1-tap join into LiveClassroomModal (no second "Enter Live Class" screen!)
+  const handleJoinLiveDirect = (cls: LiveClass) => {
+    enterFullscreenNow();
+    setInitialAudioState(isTeacher);
+    setInitialVideoState(isTeacher);
+    setSelectedClassForWaiting(null);
+    setSelectedClassForRoom(cls);
+  };
+
+  // If navigated from Dashboard "Join Live", open classroom directly in 1 tap
+  useEffect(() => {
+    if (!initialJoinClass) return;
+    if (initialJoinClass.status === 'LIVE') {
+      handleJoinLiveDirect(initialJoinClass);
+    } else if (initialJoinClass.status === 'SCHEDULED') {
+      setSelectedClassForWaiting(initialJoinClass);
+    } else if (initialJoinClass.recordingUrl) {
+      openReplayWithUrl(initialJoinClass);
+    }
+    onInitialJoinConsumed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialJoinClass]);
+
+  // Launch Waiting Room (only for scheduled / not-yet-started classes)
   const handleOpenWaitingRoom = (cls: LiveClass) => {
+    if (cls.status === 'LIVE') {
+      handleJoinLiveDirect(cls);
+      return;
+    }
     setSelectedClassForWaiting(cls);
   };
 
@@ -1018,25 +1050,37 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
             .map((cls) => (
               <div
                 key={cls.id}
-                className="p-5 rounded-3xl bg-gradient-to-r from-rose-500/10 via-indigo-500/10 to-blue-500/10 border-2 border-rose-500/40 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4"
+                className="p-4 sm:p-5 rounded-3xl bg-gradient-to-r from-rose-500/10 via-indigo-500/10 to-blue-500/10 border-2 border-rose-500/40 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4"
               >
-                <div className="space-y-1.5">
-                  <div className="flex items-center gap-2">
-                    <span className="px-2.5 py-0.5 rounded-full bg-rose-600 text-white font-black text-[10px] uppercase animate-pulse">
-                      Live Broadcast
-                    </span>
-                    <span className="text-xs font-bold text-slate-500">{cls.subjectName}</span>
-                    <span className="text-xs text-slate-400">•</span>
-                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                      {cls.classLevel}
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3.5 min-w-0">
+                  <div className="relative w-full sm:w-40 h-24 rounded-2xl overflow-hidden shrink-0 border border-white/20 shadow-md bg-slate-900">
+                    <img
+                      src={resolveLiveClassPoster(cls)}
+                      alt={`${cls.subjectName || 'Live'} poster`}
+                      className="w-full h-full object-cover"
+                    />
+                    <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-rose-600 text-white font-black text-[9.5px] uppercase animate-pulse shadow">
+                      LIVE
                     </span>
                   </div>
-                  <h3 className="text-base sm:text-lg font-black text-[#0a192f] dark:text-white">
-                    {cls.title}
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Conducted by <strong className="text-slate-700 dark:text-slate-200">{cls.teacherName}</strong> • {cls.expectedDurationMinutes} Minutes
-                  </p>
+                  <div className="space-y-1.5 min-w-0">
+                    <div className="flex items-center flex-wrap gap-2">
+                      <span className="px-2.5 py-0.5 rounded-full bg-rose-600 text-white font-black text-[10px] uppercase">
+                        Live Broadcast
+                      </span>
+                      <span className="text-xs font-bold text-slate-600 dark:text-slate-300">{cls.subjectName}</span>
+                      <span className="text-xs text-slate-400">•</span>
+                      <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                        {cls.classLevel}
+                      </span>
+                    </div>
+                    <h3 className="text-base sm:text-lg font-black text-[#0a192f] dark:text-white truncate">
+                      {cls.title}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Conducted by <strong className="text-slate-700 dark:text-slate-200">{cls.teacherName}</strong> • {cls.expectedDurationMinutes} Minutes
+                    </p>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1071,11 +1115,11 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
                       </button>
                     ))}
                   <button
-                    onClick={() => handleOpenWaitingRoom(cls)}
+                    onClick={() => handleJoinLiveDirect(cls)}
                     className="px-6 py-3 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg shadow-rose-600/30 transition cursor-pointer"
                   >
                     <Radio className="w-4 h-4 animate-pulse" />
-                    <span>{isTeacher ? 'Enter Classroom' : 'Join Live Class'}</span>
+                    <span>{isTeacher ? 'Enter Classroom' : 'Join Live'}</span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
                 </div>
@@ -1134,8 +1178,9 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
           </div>
         ) : (() => {
           const isRecordingsOnly = filterTab === 'recordings';
+          // Exclude LIVE classes here because they are already shown ONCE in the Live Now Banner above!
           const activeItems = paginatedClasses.filter(
-            (c) => c.status === 'LIVE' || c.status === 'SCHEDULED'
+            (c) => c.status === 'SCHEDULED'
           );
           const completedItems = paginatedClasses.filter(
             (c) => c.status === 'ENDED' || c.status === 'AVAILABLE' || Boolean(c.recordingUrl)
@@ -1192,18 +1237,26 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
                         className="glass-panel card-3d-hover rounded-3xl p-5 flex flex-col justify-between gap-4"
                       >
                         <div className="space-y-3">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-extrabold text-[#5b18e8] dark:text-violet-300 uppercase tracking-wider truncate">
-                              {cls.subjectName}
-                            </span>
+                          <div className="relative -mx-5 -mt-5 h-32 overflow-hidden rounded-t-3xl bg-slate-900">
+                            <img
+                              src={resolveLiveClassPoster(cls)}
+                              alt={`${cls.subjectName || 'Live'} poster`}
+                              loading="lazy"
+                              className="w-full h-full object-cover"
+                            />
                             <span
-                              className={`text-xs font-bold px-2.5 py-0.5 rounded-full uppercase shrink-0 ${
+                              className={`absolute top-3 right-3 text-[10px] font-bold px-2.5 py-0.5 rounded-full uppercase shrink-0 shadow ${
                                 isLive
                                   ? 'bg-rose-500 text-white'
-                                  : 'bg-[#efeaff] dark:bg-violet-950/70 text-[#5b18e8] dark:text-violet-200 border border-violet-200/80 dark:border-violet-700/60'
+                                  : 'bg-white/95 text-[#5b18e8]'
                               }`}
                             >
                               {isLive ? 'LIVE' : cls.status}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-0.5">
+                            <span className="text-xs font-extrabold text-[#5b18e8] dark:text-violet-300 uppercase tracking-wider truncate">
+                              {cls.subjectName}
                             </span>
                           </div>
 
@@ -1236,7 +1289,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
                             <>
                               <button
                                 type="button"
-                                onClick={() => handleOpenWaitingRoom(cls)}
+                                onClick={() => handleJoinLiveDirect(cls)}
                                 className="flex-1 min-h-[42px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-md shadow-rose-600/25 cursor-pointer"
                               >
                                 <Radio className="w-4 h-4" />

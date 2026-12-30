@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
+import { getSafeHref } from '../lib/safeUrl';
 import {
-  X,
+  ArrowLeft,
   CheckCircle,
   Clock,
   Video,
@@ -197,28 +198,27 @@ export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
   const isSolved = doubt.status === 'solved';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm animate-in fade-in">
-      <div className="bg-white dark:bg-slate-900 rounded-3xl w-full max-w-2xl max-h-[92vh] overflow-y-auto shadow-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-7 space-y-5">
-        {/* Header with status and actions */}
-        <div className="flex items-start sm:items-center justify-between gap-2 pb-3.5 border-b border-slate-100 dark:border-slate-800">
-          <div className="flex items-center flex-wrap gap-2">
-            <span
-              className={`text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-md ${
-                doubt.status === 'solved'
-                  ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
-                  : doubt.status === 'solving'
-                  ? 'bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800'
-                  : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
-              }`}
+    <div className="fixed inset-0 z-[70] edunova-canvas text-slate-900 dark:text-slate-100 overflow-y-auto animate-page-enter">
+      {/* Sticky Dedicated Page Header */}
+      <header className="sticky top-0 z-20 glass-bar pt-safe">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Back"
+              className="w-10 h-10 rounded-2xl bg-white/95 dark:bg-[#171336]/85 border border-white dark:border-violet-400/20 shadow-[0_6px_16px_-8px_rgba(76,29,149,0.24)] flex items-center justify-center text-slate-700 dark:text-violet-100 hover:text-[#5b18e8] transition cursor-pointer shrink-0 press-spring"
             >
-              {doubt.status}
-            </span>
-            <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-              {doubt.subjectName} · {doubt.chapterTitle}
-            </span>
-            <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
-              {displayClasses}
-            </span>
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <h1 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white tracking-tight truncate">
+                {doubt.subjectName} · {doubt.chapterTitle}
+              </h1>
+              <p className="text-[11px] font-medium text-slate-500 dark:text-violet-200/70 truncate">
+                <span className="capitalize">{doubt.status}</span> · {displayClasses}
+              </p>
+            </div>
           </div>
 
           <div className="flex items-center space-x-1.5 shrink-0">
@@ -229,10 +229,10 @@ export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
                   setEditError('');
                   setIsEditingSubject((prev) => !prev);
                 }}
-                className={`px-2.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
                   isEditingSubject
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800'
+                    ? 'btn-edunova text-white'
+                    : 'bg-white/95 dark:bg-[#171336]/85 text-[#5b18e8] dark:text-violet-200 border border-white dark:border-violet-400/20 shadow-xs'
                 }`}
                 title="Edit doubt subject and target classes"
               >
@@ -246,34 +246,34 @@ export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
               (role === 'student' && (doubt.studentId === userProfile?.id || doubt.studentId === 'student-demo-101' || doubt.studentId === 'student-user'))
             ) && (
               <button
+                type="button"
                 onClick={() => setShowDeleteConfirm(true)}
-                className="p-2 text-rose-500 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-xl transition cursor-pointer"
+                className="w-9 h-9 flex items-center justify-center text-rose-500 hover:text-rose-700 bg-white/95 dark:bg-[#171336]/85 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-white dark:border-violet-400/20 rounded-xl shadow-xs transition cursor-pointer"
                 title={role === 'admin' ? 'Delete this doubt' : 'Remove from my view'}
               >
-                <Trash2 className="w-5 h-5" />
+                <Trash2 className="w-4 h-4" />
               </button>
             )}
             {onToggleBookmark && (
               <button
+                type="button"
                 onClick={() => onToggleBookmark(doubt)}
-                className={`p-2 rounded-xl transition cursor-pointer ${
+                className={`w-9 h-9 flex items-center justify-center rounded-xl border border-white dark:border-violet-400/20 shadow-xs transition cursor-pointer ${
                   isBookmarked
                     ? 'text-amber-500 bg-amber-50 dark:bg-amber-950/60'
-                    : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    : 'text-slate-600 dark:text-violet-200 bg-white/95 dark:bg-[#171336]/85 hover:text-[#5b18e8]'
                 }`}
                 title={isBookmarked ? 'Bookmarked' : 'Save to bookmarks'}
               >
-                {isBookmarked ? <BookmarkCheck className="w-5 h-5 fill-current" /> : <Bookmark className="w-5 h-5" />}
+                {isBookmarked ? <BookmarkCheck className="w-4 h-4 fill-current" /> : <Bookmark className="w-4 h-4" />}
               </button>
             )}
-            <button
-              onClick={onClose}
-              className="p-2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
           </div>
         </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-4 sm:px-6 py-5 sm:py-8 pb-16 space-y-5">
+        <div className="glass-panel rounded-[26px] p-5 sm:p-7 space-y-5">
 
         {/* Admin-Only Inline Subject & Target Classes Editor */}
         {canEditSubject && isEditingSubject && (
@@ -465,7 +465,7 @@ export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
                     className="w-full h-auto max-h-80 object-contain"
                   />
                   <a
-                    href={doubt.questionImageUrl}
+                    href={getSafeHref(doubt.questionImageUrl)}
                     target="_blank"
                     rel="noreferrer"
                     className="absolute top-2 right-2 bg-slate-900/80 hover:bg-black text-white px-2.5 py-1 rounded-xl text-[11px] font-bold flex items-center gap-1.5 shadow"
@@ -580,7 +580,8 @@ export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
             </div>
           )}
         </div>
-      </div>
+        </div>
+      </main>
     </div>
   );
 };

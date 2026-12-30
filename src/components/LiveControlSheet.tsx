@@ -24,6 +24,7 @@ import {
   SmilePlus,
   Video,
   VideoOff,
+  MessageSquare,
 } from 'lucide-react';
 import type { LiveConnectionState, VideoQualityPreset } from '../types';
 import { VIDEO_QUALITY_PRESETS } from '../lib/webrtc';
@@ -62,10 +63,12 @@ export interface LiveControlSheetProps {
   onEndClass?: () => void;
   isPaused?: boolean;
   entryLocked?: boolean;
+  chatEnabled?: boolean;
   reactionsEnabled?: boolean;
   questionsEnabled?: boolean;
   onTogglePauseClass?: () => void;
   onToggleEntryLock?: () => void;
+  onToggleChatEnabled?: () => void;
   onToggleReactionsEnabled?: () => void;
   onToggleQuestionsEnabled?: () => void;
 }
@@ -162,10 +165,12 @@ export const LiveControlSheet: React.FC<LiveControlSheetProps> = ({
   onEndClass,
   isPaused,
   entryLocked,
+  chatEnabled = true,
   reactionsEnabled = true,
   questionsEnabled = true,
   onTogglePauseClass,
   onToggleEntryLock,
+  onToggleChatEnabled,
   onToggleReactionsEnabled,
   onToggleQuestionsEnabled,
 }) => {
@@ -371,6 +376,15 @@ export const LiveControlSheet: React.FC<LiveControlSheetProps> = ({
                     label={entryLocked ? 'Unlock' : 'Lock Entry'}
                     danger={Boolean(entryLocked)}
                     onClick={onToggleEntryLock}
+                  />
+                ) : null}
+                {onToggleChatEnabled ? (
+                  <ControlTile
+                    icon={<MessageSquare className="w-5 h-5" />}
+                    label={chatEnabled ? 'Pause Chat' : 'Allow Chat'}
+                    active={chatEnabled}
+                    danger={!chatEnabled}
+                    onClick={onToggleChatEnabled}
                   />
                 ) : null}
                 {onToggleReactionsEnabled ? (

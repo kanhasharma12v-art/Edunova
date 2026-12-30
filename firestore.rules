@@ -94,14 +94,18 @@ service cloud.firestore {
       }
     }
 
-    // Healthcheck / test connection
+    // Healthcheck / test connection (locked down — no public reads)
     match /test/connection {
-      allow read: if true;
+      allow read, write: if false;
     }
 
-    // Doubts collection
+    // Doubts collection (strictly owner student, teacher, or admin — blocks cross-student reads)
     match /doubts/{doubtId} {
-      allow read: if isSignedIn();
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        isTeacher() ||
+        resource.data.studentId == request.auth.uid
+      );
       allow create: if isValidId(doubtId) &&
         isSignedIn() &&
         request.resource.data.studentId == request.auth.uid &&
@@ -192,12 +196,13 @@ service cloud.firestore {
       allow update, delete: if isValidId(mistakeId) && isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
     }
 
-    // Notifications collection
+    // Notifications collection (blocks spamming notifications to other users)
     match /notifications/{notificationId} {
       allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
       allow create: if isValidId(notificationId) && isSignedIn() &&
         request.resource.data.userId is string &&
         request.resource.data.userId.size() <= 128 &&
+        (isAdmin() || isTeacher() || request.resource.data.userId == request.auth.uid) &&
         (!('message' in request.resource.data) || isValidShortString(request.resource.data.message, 1000));
       allow update, delete: if isValidId(notificationId) && isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
     }
@@ -216,58 +221,85 @@ service cloud.firestore {
       allow update, delete: if isValidId(activityId) && isAdmin();
     }
 
-    // Live Classes collection & subcollections
-    // Note: Teachers may authenticate via server-issued faculty session tokens without a Firebase Auth token,
-    // so ID format validation guards all document paths while preserving live classroom continuity.
+    // Live Classes collection & subcollections (PRIVATE: authenticated users only, role-gated writes)
     match /liveClasses/{classId} {
-      allow read: if true;
-      allow create, update, delete: if isValidId(classId);
+      allow read: if isSignedIn();
+      allow create, update, delete: if isValidId(classId) && (isTeacher() || isAdmin());
 
       match /participants/{participantId} {
-        allow read: if true;
-        allow write: if isValidId(classId) && isValidId(participantId);
+        allow read: if isSignedIn();
+        allow create, update: if isValidId(classId) && isValidId(participantId) && isSignedIn() &&
+          (isOwner(participantId) || isTeacher() || isAdmin());
+        allow delete: if isValidId(classId) && isValidId(participantId) && isSignedIn() &&
+          (isOwner(participantId) || isTeacher() || isAdmin());
       }
 
       match /messages/{messageId} {
-        allow read: if true;
-        allow write: if isValidId(classId) && isValidId(messageId);
+        allow read: if isSignedIn();
+        allow create: if isValidId(classId) && isValidId(messageId) && isSignedIn() &&
+          request.resource.data.senderId == request.auth.uid &&
+          (!('message' in request.resource.data) || isValidShortString(request.resource.data.message, 1000));
+        allow update, delete: if isValidId(classId) && isValidId(messageId) && isSignedIn() &&
+          (isTeacher() || isAdmin() || resource.data.senderId == request.auth.uid);
       }
 
       match /questions/{questionId} {
-        allow read: if true;
-        allow write: if isValidId(classId) && isValidId(questionId);
+        allow read: if isSignedIn();
+        allow create: if isValidId(classId) && isValidId(questionId) && isSignedIn() &&
+          request.resource.data.studentId == request.auth.uid &&
+          (!('question' in request.resource.data) || isValidShortString(request.resource.data.question, 1500));
+        allow update: if isValidId(classId) && isValidId(questionId) && isSignedIn() && (
+          isTeacher() ||
+          isAdmin() ||
+          (resource.data.studentId == request.auth.uid && request.resource.data.studentId == resource.data.studentId) ||
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['upvotes'])
+        );
+        allow delete: if isValidId(classId) && isValidId(questionId) && isSignedIn() &&
+          (isTeacher() || isAdmin() || resource.data.studentId == request.auth.uid);
       }
 
       match /polls/{pollId} {
-        allow read: if true;
-        allow write: if isValidId(classId) && isValidId(pollId);
+        allow read: if isSignedIn();
+        allow create, delete: if isValidId(classId) && isValidId(pollId) && (isTeacher() || isAdmin());
+        allow update: if isValidId(classId) && isValidId(pollId) && isSignedIn() && (
+          isTeacher() ||
+          isAdmin() ||
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['votes', 'options', 'totalVotes', 'responses', 'responseMeta'])
+        );
 
         match /responses/{responseId} {
-          allow read: if true;
-          allow write: if isValidId(classId) && isValidId(pollId) && isValidId(responseId);
+          allow read: if isSignedIn();
+          allow create, update, delete: if isValidId(classId) && isValidId(pollId) && isValidId(responseId) && isSignedIn() &&
+            (isOwner(responseId) || isTeacher() || isAdmin());
         }
       }
 
       match /resources/{resourceId} {
-        allow read: if true;
-        allow write: if isValidId(classId) && isValidId(resourceId);
+        allow read: if isSignedIn();
+        allow create, update, delete: if isValidId(classId) && isValidId(resourceId) && (isTeacher() || isAdmin());
       }
 
       match /attendance/{attendanceId} {
-        allow read: if true;
-        allow write: if isValidId(classId) && isValidId(attendanceId);
+        allow read: if isSignedIn() && (isOwner(attendanceId) || isTeacher() || isAdmin());
+        allow create, update: if isValidId(classId) && isValidId(attendanceId) && isSignedIn() &&
+          (isOwner(attendanceId) || isTeacher() || isAdmin());
+        allow delete: if isValidId(classId) && isValidId(attendanceId) && isAdmin();
       }
 
       match /whiteboard/{docId} {
-        allow read: if true;
-        allow write: if isValidId(classId) && isValidId(docId);
+        allow read: if isSignedIn();
+        allow create, update, delete: if isValidId(classId) && isValidId(docId) && (isTeacher() || isAdmin());
       }
     }
 
-    // AI-generated & teacher-approved post-class lecture notes
+    // AI-generated & teacher-approved post-class lecture notes (private: approved only for students)
     match /lectureNotes/{noteId} {
-      allow read: if true;
-      allow create, update, delete: if isValidId(noteId);
+      allow read: if isSignedIn() && (
+        isTeacher() ||
+        isAdmin() ||
+        resource.data.approvedByTeacher == true
+      );
+      allow create, update, delete: if isValidId(noteId) && (isTeacher() || isAdmin());
     }
 
     // Academic organization collections
@@ -293,7 +325,10 @@ service cloud.firestore {
 
     match /auditLogs/{logId} {
       allow read: if isAdmin();
-      allow create: if isValidId(logId) && isSignedIn();
+      allow create: if isValidId(logId) && isSignedIn() &&
+        request.resource.data.actorId == request.auth.uid &&
+        (!('action' in request.resource.data) || isValidShortString(request.resource.data.action, 100)) &&
+        (!('details' in request.resource.data) || isValidShortString(request.resource.data.details, 1000));
       allow update, delete: if false;
     }
 
@@ -362,7 +397,10 @@ service cloud.firestore {
         allow update: if isValidId(groupId) && isValidId(postId) && isSignedIn() &&
           exists(/databases/$(database)/documents/communityGroups/$(groupId)) && (
             isTeacher() ||
-            resource.data.userId == request.auth.uid ||
+            (resource.data.userId == request.auth.uid &&
+             request.resource.data.userId == resource.data.userId &&
+             request.resource.data.groupId == resource.data.groupId &&
+             request.resource.data.createdAt == resource.data.createdAt) ||
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'views', 'comments', 'reportedBy'])
           );
         allow delete: if isValidId(groupId) && isValidId(postId) && isSignedIn() && (

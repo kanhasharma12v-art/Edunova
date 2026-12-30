@@ -26,6 +26,7 @@ import {
 import { SUBJECTS } from '../lib/constants';
 import { useManagedSubjects } from '../lib/subjectsStore';
 import { useAuth } from '../context/AuthContext';
+import { resolveLiveClassPoster } from '../lib/subjectPosters';
 
 function normalizeSubjectToken(val: string): string {
   return val.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -195,6 +196,10 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [preClassResources, setPreClassResources] = useState<PreClassAttachmentDraft[]>([]);
+  const [posterUrl, setPosterUrl] = useState<string>(existingDraft?.posterUrl || '');
+  const [uploadingPoster, setUploadingPoster] = useState(false);
+  const posterInputRef = useRef<HTMLInputElement | null>(null);
+  const submitLockRef = useRef(false);
   const [uploadingFile, setUploadingFile] = useState(false);
   const [linkName, setLinkName] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
@@ -480,6 +485,37 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
     }
   };
 
+  const handleUploadPoster = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setFormError('Please pick a valid image file (PNG, JPG, or WebP) for the class poster.');
+      return;
+    }
+    setUploadingPoster(true);
+    setFormError(null);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const token = sessionToken || localStorage.getItem('edunova_session_token') || '';
+      const res = await fetch('/api/upload', {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: formData,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.url) {
+        throw new Error(data?.error || 'Could not upload poster image.');
+      }
+      setPosterUrl(String(data.url));
+    } catch (err: any) {
+      setFormError(err?.message || 'Failed to upload poster image.');
+    } finally {
+      setUploadingPoster(false);
+    }
+  };
+
   const handleAddPreClassLink = () => {
     const cleanName = linkName.trim();
     const cleanUrl = linkUrl.trim();
@@ -509,6 +545,7 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
   const isSenior = effectiveClassForFolders === 'Class 11' || effectiveClassForFolders === 'Class 12';
 
   const handleSubmit = async (isDraft = false) => {
+    if (submitLockRef.current || saving) return;
     if (!title.trim()) {
       setFormError('Class Title is required.');
       return;
@@ -530,6 +567,7 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
       return;
     }
 
+    submitLockRef.current = true;
     try {
       setSaving(true);
       setFormError(null);
@@ -560,6 +598,7 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
         teacherId: activeTeacherAssignment?.teacherId || currentUser?.uid || userProfile?.id || 'faculty-educator',
         teacherName: activeTeacherAssignment?.teacherName || userProfile?.displayName || 'Faculty Educator',
         teacherAvatar: userProfile?.photoURL || null,
+        ...(posterUrl.trim() ? { posterUrl: posterUrl.trim() } : {}),
         classLevel: effectiveClass,
         stream: effectiveStream as any,
         batchId: effectiveBatch,
@@ -589,6 +628,7 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
     } catch (err: any) {
       setFormError(err?.message || 'Failed to schedule live class. Please try again.');
     } finally {
+      submitLockRef.current = false;
       setSaving(false);
     }
   };
@@ -923,6 +963,71 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
                 placeholder="Share key topics and problem-solving objectives for students..."
                 className="w-full bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 dark:text-white font-medium focus:bg-white dark:focus:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 transition resize-none"
               />
+            </div>
+
+            <div className="space-y-2 pt-2 border-t border-slate-200/70 dark:border-slate-700/70">
+              <label className={labelClass}>Class Poster (Auto-picked by Subject, or upload custom)</label>
+              <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3">
+                <div className="relative w-full sm:w-44 h-24 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-900 shrink-0 shadow-sm">
+                  <img
+                    src={resolveLiveClassPoster({
+                      posterUrl: posterUrl || null,
+                      subjectName:
+                        activeTeacherAssignment?.subjectName ||
+                        subjectVerification.matchedSubjectName ||
+                        subjectInput ||
+                        currentSubjectObj.name,
+                      subjectId:
+                        activeTeacherAssignment?.subjectId ||
+                        subjectVerification.matchedSubjectId ||
+                        currentSubjectObj.id,
+                      classLevel: effectiveClassForFolders,
+                    })}
+                    alt="Live class poster preview"
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <div className="flex-1 w-full space-y-2">
+                  <input
+                    ref={posterInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handleUploadPoster}
+                    className="hidden"
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={uploadingPoster}
+                      onClick={() => posterInputRef.current?.click()}
+                      className="h-9 px-3.5 rounded-xl bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-sky-300 border border-blue-200 dark:border-blue-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      {uploadingPoster ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      <span>{uploadingPoster ? 'Uploading...' : posterUrl ? 'Change Poster' : 'Upload Poster'}</span>
+                    </button>
+                    {posterUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setPosterUrl('')}
+                        className="h-9 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-xs font-bold cursor-pointer"
+                      >
+                        Use Auto Subject Poster
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="url"
+                    value={posterUrl}
+                    onChange={(e) => setPosterUrl(e.target.value)}
+                    placeholder="Or paste custom poster image URL (https://...)"
+                    className="w-full h-9 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl px-3 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+              </div>
             </div>
           </section>
 

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { getSafeHref } from '../lib/safeUrl';
 import {
   BookOpen,
   Folder,
@@ -1131,7 +1132,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
           )}
           {hasVideo && mat.videoUrl && (
             <a
-              href={mat.videoUrl}
+              href={getSafeHref(mat.videoUrl)}
               target="_blank"
               rel="noopener noreferrer"
               className="h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
@@ -1142,7 +1143,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
           )}
           {isPdf && mat.fileUrl && (
             <a
-              href={mat.fileUrl}
+              href={getSafeHref(mat.fileUrl)}
               download={mat.fileName || `${mat.title}.pdf`}
               className="h-9 w-9 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center shrink-0"
               title="Download PDF"

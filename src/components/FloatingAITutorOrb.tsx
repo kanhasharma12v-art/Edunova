@@ -5,9 +5,9 @@ interface FloatingAITutorOrbProps {
   onClick: () => void;
 }
 
-const STORAGE_KEY = 'edunova_ai_orb_pos_v1';
-const ORB_WIDTH = 72;
-const ORB_HEIGHT = 86;
+const STORAGE_KEY = 'edunova_ai_orb_pos_v2';
+const ORB_WIDTH = 60;
+const ORB_HEIGHT = 72;
 const MARGIN = 10;
 
 interface Pos {
@@ -16,10 +16,10 @@ interface Pos {
 }
 
 function clampPos(x: number, y: number): Pos {
-  if (typeof window === 'undefined') return { x: 280, y: 520 };
+  if (typeof window === 'undefined') return { x: 280, y: 580 };
   const isDesktop = window.innerWidth >= 1024;
   const minX = isDesktop ? 232 + MARGIN : MARGIN;
-  const bottomReserve = isDesktop ? 24 : 84;
+  const bottomReserve = isDesktop ? 20 : 72;
   const maxX = Math.max(minX, window.innerWidth - ORB_WIDTH - MARGIN);
   const maxY = Math.max(MARGIN + 56, window.innerHeight - ORB_HEIGHT - bottomReserve);
   return {
@@ -29,7 +29,7 @@ function clampPos(x: number, y: number): Pos {
 }
 
 function getInitialPos(): Pos {
-  if (typeof window === 'undefined') return { x: 280, y: 520 };
+  if (typeof window === 'undefined') return { x: 280, y: 580 };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
@@ -41,7 +41,7 @@ function getInitialPos(): Pos {
   } catch {
     // ignore storage errors
   }
-  return clampPos(window.innerWidth - ORB_WIDTH - 14, window.innerHeight - ORB_HEIGHT - 96);
+  return clampPos(window.innerWidth - ORB_WIDTH - 12, window.innerHeight - ORB_HEIGHT - 74);
 }
 
 /**
@@ -150,7 +150,7 @@ export const FloatingAITutorOrb: React.FC<FloatingAITutorOrbProps> = ({ onClick 
         isDragging ? 'cursor-grabbing scale-105' : 'cursor-grab transition-transform duration-150 hover:scale-105'
       }`}
     >
-      <div className="ai-orb-glow w-16 h-16 rounded-full p-[3px] bg-gradient-to-tr from-[#3b82f6] via-[#6d1cf5] to-[#a855f7] shadow-[0_14px_32px_-8px_rgba(91,24,232,0.62)] pointer-events-none">
+      <div className="ai-orb-glow w-14 h-14 rounded-full p-[2.5px] bg-gradient-to-tr from-[#3b82f6] via-[#6d1cf5] to-[#a855f7] shadow-[0_12px_28px_-8px_rgba(91,24,232,0.58)] pointer-events-none">
         <div className="w-full h-full rounded-full overflow-hidden bg-white ring-2 ring-white/95">
           <img
             src={tutorBot3d}
@@ -161,7 +161,7 @@ export const FloatingAITutorOrb: React.FC<FloatingAITutorOrbProps> = ({ onClick 
           />
         </div>
       </div>
-      <span className="-mt-2 px-2.5 py-0.5 rounded-full bg-[#1a104f] text-white text-[10px] font-extrabold tracking-wide shadow-md ring-1 ring-white/25 whitespace-nowrap pointer-events-none">
+      <span className="-mt-1.5 px-2 py-0.5 rounded-full bg-[#1a104f] text-white text-[9.5px] font-extrabold tracking-wide shadow-md ring-1 ring-white/25 whitespace-nowrap pointer-events-none">
         AI Tutor
       </span>
     </button>

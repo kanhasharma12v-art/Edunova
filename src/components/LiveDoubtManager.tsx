@@ -62,9 +62,9 @@ const STATUS_META: Record<string, { label: string; className: string }> = {
   UNDER_REVIEW: { label: 'Under Review', className: 'bg-sky-500/20 text-sky-200' },
   ACCEPTED: { label: 'Accepted', className: 'bg-emerald-500/20 text-emerald-200' },
   BEING_ANSWERED: { label: 'Answering', className: 'bg-blue-500/25 text-blue-100 border border-blue-400/40' },
-  ANSWERED: { label: 'Answered', className: 'bg-emerald-600/25 text-emerald-200' },
-  RESOLVED: { label: 'Resolved', className: 'bg-teal-600/25 text-teal-200' },
-  REJECTED: { label: 'Rejected', className: 'bg-rose-500/20 text-rose-200' },
+  ANSWERED: { label: 'Solved', className: 'bg-emerald-600/25 text-emerald-200' },
+  RESOLVED: { label: 'Solved', className: 'bg-teal-600/25 text-teal-200' },
+  REJECTED: { label: 'Skipped', className: 'bg-rose-500/20 text-rose-200' },
   DISMISSED: { label: 'Skipped', className: 'bg-slate-600/30 text-slate-300' },
 };
 
@@ -137,7 +137,7 @@ export const LiveDoubtManager: React.FC<LiveDoubtManagerProps> = ({
   const filteredDoubts = useMemo(() => {
     const base = doubts.filter((q) => {
       if (filter === 'mine') return q.studentId === currentUid;
-      if (filter === 'pending') return isPendingStatus(q.status) && !q.isFlagged;
+      if (filter === 'pending') return isPendingStatus(q.status);
       if (filter === 'relevant') {
         return !q.isFlagged && !q.isDuplicate && (q.relevanceScore ?? 60) >= 65;
       }
@@ -255,12 +255,12 @@ export const LiveDoubtManager: React.FC<LiveDoubtManagerProps> = ({
               { id: 'duplicates', label: `Dup (${stats.duplicates})` },
               { id: 'flagged', label: `Flagged (${stats.flagged})` },
               { id: 'saved', label: 'Saved' },
-              { id: 'answered', label: `Done (${stats.answered})` },
+              { id: 'answered', label: `Solved (${stats.answered})` },
             ]
           : [
               { id: 'all', label: `All (${doubts.length})` },
               { id: 'mine', label: 'My Doubts' },
-              { id: 'answered', label: 'Answered' },
+              { id: 'answered', label: 'Solved' },
             ]
         ).map((tab) => (
           <button
@@ -454,13 +454,13 @@ export const LiveDoubtManager: React.FC<LiveDoubtManagerProps> = ({
                         <button
                           type="button"
                           onClick={() =>
-                            onUpdateQuestionStatus(q, 'ANSWERED', {
+                            onUpdateQuestionStatus(q, 'RESOLVED', {
                               answeredAt: new Date().toISOString(),
                             })
                           }
-                          className="h-7 px-2.5 rounded-lg bg-emerald-600/30 border border-emerald-400/40 text-emerald-100 text-[10px] font-semibold flex items-center gap-1"
+                          className="h-7 px-2.5 rounded-lg bg-emerald-600/35 border border-emerald-400/50 text-emerald-100 text-[10px] font-bold flex items-center gap-1 cursor-pointer hover:bg-emerald-600/50"
                         >
-                          <CheckCircle2 className="w-3 h-3" /> Answered
+                          <CheckCircle2 className="w-3 h-3" /> Solved
                         </button>
                         <button
                           type="button"
@@ -520,7 +520,7 @@ export const LiveDoubtManager: React.FC<LiveDoubtManagerProps> = ({
                       type="button"
                       onClick={() => {
                         if (!replyText.trim()) return;
-                        onUpdateQuestionStatus(q, 'ANSWERED', {
+                        onUpdateQuestionStatus(q, 'RESOLVED', {
                           teacherResponse: replyText.trim(),
                           answeredAt: new Date().toISOString(),
                         });

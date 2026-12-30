@@ -118,13 +118,17 @@ export const HeroReadingMascots: React.FC<HeroReadingMascotsProps> = ({
           <div className="relative w-full h-full origin-[50%_88%] animate-mascot-nod will-change-transform">
             {/* 7. Natural breathing expansion anchored flush at seated base */}
             <div className="relative w-full h-full origin-[50%_98%] animate-mascot-breathe will-change-transform">
-              {/* Supplied transparent 3D PNG cutout — zero background box, matched lighting */}
+              {/* Supplied transparent 3D PNG cutout — feathered radial edge blend, zero box outline */}
               <img
                 src="/assets/aistudio/file_0000000047a89211b5e0879ef1a98f7a_b63a0a5c.png"
                 alt="Two EduNova student mascots reading together"
                 draggable={false}
                 decoding="async"
-                className="block w-full h-full object-contain object-bottom drop-shadow-[0_10px_22px_rgba(14,5,58,0.48)]"
+                className="block w-full h-full object-contain object-bottom drop-shadow-[0_10px_22px_rgba(14,5,58,0.42)]"
+                style={{
+                  WebkitMaskImage: 'radial-gradient(ellipse 96% 94% at 50% 52%, #000 78%, transparent 100%)',
+                  maskImage: 'radial-gradient(ellipse 96% 94% at 50% 52%, #000 78%, transparent 100%)',
+                }}
               />
 
               {/* 8 & 9. Staggered natural blinking eyelids (hidden while eyes are open) */}

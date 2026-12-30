@@ -136,10 +136,12 @@ export interface RegisterStudentAccessOptions {
   authorizeAdmin: (req: Request) => Promise<{ ok: boolean; email?: string; uid?: string }>;
   matchesOtherRoleCode: (rawCode: string, role: 'admin' | 'teacher') => Promise<boolean> | boolean;
   onRevokeStudentSessions?: (studentId: string) => void;
+  onStudentUpdated?: (student: StudentAccessRecord) => void;
+  onStoreMutated?: (reason: string) => void;
 }
 
 export function registerStudentAccessSystem(options: RegisterStudentAccessOptions) {
-  const { app, dataDir, authorizeAdmin, matchesOtherRoleCode, onRevokeStudentSessions } = options;
+  const { app, dataDir, authorizeAdmin, matchesOtherRoleCode, onRevokeStudentSessions, onStudentUpdated, onStoreMutated } = options;
   const storePath = path.join(dataDir, 'student_access_codes.json');
 
   let store: StudentAccessStore = { students: [], updatedAt: new Date().toISOString() };
@@ -167,11 +169,55 @@ export function registerStudentAccessSystem(options: RegisterStudentAccessOption
   };
   rebuildIndex();
 
-  const saveStore = () => {
+  const saveStore = (reason = 'student_access_update') => {
     store.updatedAt = new Date().toISOString();
     writeJsonAtomic(storePath, store, 0o600);
     rebuildIndex();
+    onStoreMutated?.(reason);
   };
+
+  function updateStudentProfileById(
+    studentId: string,
+    updates: {
+      studentName?: string;
+      classLevel?: string;
+      stream?: 'PCM' | 'PCB' | 'PCMB';
+      studentEmail?: string;
+    }
+  ): boolean {
+    if (!studentId) return false;
+    const target = store.students.find((s) => s.studentId === studentId);
+    if (!target) return false;
+    let changed = false;
+    if (typeof updates.studentName === 'string') {
+      const cleanName = updates.studentName.trim().slice(0, 80);
+      if (cleanName && cleanName.toLowerCase() !== 'student' && cleanName !== target.studentName) {
+        target.studentName = cleanName;
+        changed = true;
+      }
+    }
+    if (typeof updates.classLevel === 'string' && updates.classLevel.trim()) {
+      const normClass = normalizeClassLevel(updates.classLevel);
+      if (normClass !== target.classLevel) {
+        target.classLevel = normClass;
+        changed = true;
+      }
+    }
+    if (updates.stream && ['PCM', 'PCB', 'PCMB'].includes(updates.stream) && updates.stream !== target.stream) {
+      target.stream = updates.stream;
+      changed = true;
+    }
+    if (typeof updates.studentEmail === 'string' && updates.studentEmail.trim() && updates.studentEmail.trim() !== target.studentEmail) {
+      target.studentEmail = updates.studentEmail.trim().slice(0, 120);
+      changed = true;
+    }
+    if (changed) {
+      target.updatedAt = new Date().toISOString();
+      saveStore('student_profile_sync');
+      onStudentUpdated?.(stripSecrets(target));
+    }
+    return changed;
+  }
 
   function hasMatchingCode(rawCode: string, excludeId?: string): boolean {
     const norm = normalizeAccessCode(rawCode);
@@ -482,8 +528,10 @@ export function registerStudentAccessSystem(options: RegisterStudentAccessOption
       }
     }
     target.updatedAt = new Date().toISOString();
-    saveStore();
-    return res.json({ success: true, student: stripSecrets(target), backupRecord: target });
+    saveStore('student_admin_edit');
+    const safeStudent = stripSecrets(target);
+    onStudentUpdated?.(safeStudent);
+    return res.json({ success: true, student: safeStudent, backupRecord: target });
   });
 
   app.post('/api/student-access/:id/regenerate', async (req: Request, res: Response) => {
@@ -552,5 +600,6 @@ export function registerStudentAccessSystem(options: RegisterStudentAccessOption
   return {
     verifyStudentCode,
     hasMatchingCode,
+    updateStudentProfileById,
   };
 }

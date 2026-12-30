@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getSafeHref } from '../lib/safeUrl';
 import {
   ArrowLeft,
   Calendar,
@@ -1209,7 +1210,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 <a
-                  href={r.fileUrl}
+                  href={getSafeHref(r.fileUrl)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="h-8 px-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1"
@@ -1217,7 +1218,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                   Open <ExternalLink className="w-3 h-3" />
                 </a>
                 <a
-                  href={r.fileUrl}
+                  href={getSafeHref(r.fileUrl)}
                   download={r.name}
                   aria-label={`Download ${r.name}`}
                   className="h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 inline-flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -1253,7 +1254,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                 </button>
               ) : m.fileUrl ? (
                 <a
-                  href={m.fileUrl}
+                  href={getSafeHref(m.fileUrl)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="h-8 px-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1"

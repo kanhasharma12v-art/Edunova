@@ -76,8 +76,8 @@ export const StudentOnboardingModal: React.FC<StudentOnboardingModalProps> = ({ 
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50 backdrop-blur-md animate-in fade-in">
-      <div className="w-full max-w-lg glass-panel rounded-[30px] overflow-hidden p-6 sm:p-8 space-y-6 animate-slide-up">
+    <div className="fixed inset-0 z-50 edunova-canvas overflow-y-auto flex items-center justify-center p-4 sm:p-6 animate-page-enter">
+      <div className="w-full max-w-lg glass-panel rounded-[30px] overflow-hidden p-6 sm:p-8 space-y-6 animate-slide-up my-auto">
         {/* Header */}
         <div className="text-center space-y-2">
           <div className="w-14 h-14 rounded-2xl hero-edunova text-white flex items-center justify-center mx-auto mb-3">

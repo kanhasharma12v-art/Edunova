@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { getSafeHref } from '../lib/safeUrl';
 import { createPortal } from 'react-dom';
 import {
   X,
@@ -514,35 +515,33 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
   if (typeof document === 'undefined') return null;
 
   return createPortal(
-    <div className="fixed inset-0 z-[110] flex items-center justify-center p-2.5 sm:p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in">
-      <div className="bg-white dark:bg-slate-900 w-full max-w-4xl rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[90dvh]">
-        {/* Header */}
-        <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50/50 dark:bg-slate-900/50 shrink-0">
+    <div className="fixed inset-0 z-[110] edunova-canvas text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden animate-page-enter">
+      {/* Sticky Dedicated Page Header */}
+      <header className="glass-bar pt-safe shrink-0">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-2xl bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
-              <Sparkles className="w-5 h-5" />
-            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Back"
+              className="w-10 h-10 rounded-2xl bg-white/95 dark:bg-[#171336]/85 border border-white dark:border-violet-400/20 shadow-[0_6px_16px_-8px_rgba(76,29,149,0.24)] flex items-center justify-center text-slate-700 dark:text-violet-100 hover:text-[#5b18e8] transition cursor-pointer shrink-0 press-spring"
+            >
+              <X className="w-5 h-5" />
+            </button>
             <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-[11px] sm:text-xs font-bold tracking-wider uppercase text-blue-600 dark:text-blue-400">
-                  EduNova Post-Class Hub
-                </span>
-                <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full uppercase bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
-                  {currentClass.status}
-                </span>
-              </div>
-              <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
+              <p className="text-[11px] font-semibold text-[#5b18e8] dark:text-violet-300 truncate">
+                Post-Class Hub · <span className="capitalize">{currentClass.status.toLowerCase()}</span>
+              </p>
+              <h1 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white truncate">
                 {currentClass.title}
-              </h2>
+              </h1>
             </div>
           </div>
-          <button
-            onClick={onClose}
-            className="p-2 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
-          >
-            <X className="w-5 h-5" />
-          </button>
         </div>
+      </header>
+
+      <div className="flex-1 flex flex-col min-h-0 max-w-6xl w-full mx-auto px-3 sm:px-6 pt-3 pb-4">
+      <div className="glass-panel flex-1 rounded-[26px] overflow-hidden flex flex-col min-h-0">
 
         {/* Tab Navigation */}
         <div className="px-3 sm:px-6 border-b border-slate-100 dark:border-slate-800 flex items-center gap-4 sm:gap-5 overflow-x-auto flex-nowrap text-xs font-bold text-slate-500 shrink-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -767,7 +766,7 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
                           Written Board Notes
                         </h4>
                         <a
-                          href={(lectureNotes as any).boardSnapshotUrl}
+                          href={getSafeHref((lectureNotes as any).boardSnapshotUrl)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="text-xs font-semibold text-blue-600 hover:underline"
@@ -893,7 +892,7 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
                             Retry Playback
                           </button>
                           <a
-                            href={currentClass.recordingUrl}
+                            href={getSafeHref(currentClass.recordingUrl)}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold inline-flex items-center gap-1"
@@ -1064,7 +1063,7 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
                               <div className="min-w-0 flex-1">
                                 <p className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate">{res.name}</p>
                                 <a
-                                  href={res.fileUrl}
+                                  href={getSafeHref(res.fileUrl)}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1"
@@ -1238,7 +1237,7 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             <a
-                              href={res.fileUrl}
+                              href={getSafeHref(res.fileUrl)}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm"
@@ -1433,6 +1432,7 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
             </div>
           )}
         </div>
+      </div>
       </div>
     </div>,
     document.body

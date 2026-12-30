@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { getSafeHref } from '../lib/safeUrl';
 import {
   Play,
   RotateCcw,
@@ -416,7 +417,7 @@ export const NotesAndMoreSheet: React.FC<NotesAndMoreSheetProps> = ({
                     </button>
                   ) : item.url ? (
                     <a
-                      href={item.url}
+                      href={getSafeHref(item.url)}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1"
@@ -427,7 +428,7 @@ export const NotesAndMoreSheet: React.FC<NotesAndMoreSheetProps> = ({
                   ) : null}
                   {item.url && (
                     <a
-                      href={item.url}
+                      href={getSafeHref(item.url)}
                       download={item.fileName || item.title}
                       className="h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 inline-flex items-center justify-center"
                       title="Download file"
