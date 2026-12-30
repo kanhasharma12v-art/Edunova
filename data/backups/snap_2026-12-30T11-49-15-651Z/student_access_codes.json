@@ -1,0 +1,26 @@
+{
+  "students": [
+    {
+      "id": "stu_code_1798615248490_f80517",
+      "studentId": "stu_e3ca99b0d901",
+      "studentName": "Rishit",
+      "classLevel": "Class 11",
+      "stream": "PCM",
+      "batchId": "Class 11 - PCM",
+      "codeMask": "••••-SHIT",
+      "status": "active",
+      "expiresAt": null,
+      "singleUse": false,
+      "isUsed": true,
+      "usedAt": "2026-12-30T07:21:00.164Z",
+      "lastActiveAt": "2026-12-30T10:30:53.146Z",
+      "createdAt": "2026-12-30T07:20:48.490Z",
+      "updatedAt": "2026-12-30T10:30:53.146Z",
+      "createdBy": "admin@edunova.edu",
+      "codeSalt": "ad90d9d7706bd17e232576e616770824",
+      "codeHash": "f7dbc90ebdd5b57842e51caa3dc265798db5d85a4966b253d70d90e3944e150386d53e2abd0c6e1dc0e4a08e12795de6ecb03aa0d0a05abeb2793b129f865506",
+      "codeLookup": "db71f84705af6498ce608c87a5847339c584331305ff5dd40ff22d4ec6adb70f"
+    }
+  ],
+  "updatedAt": "2026-12-30T10:30:53.146Z"
+}

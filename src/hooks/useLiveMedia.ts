@@ -361,30 +361,40 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   }, []);
 
   const attachLkAudioTrack = useCallback(
-    (track: RemoteTrack, trackSid: string) => {
+    (track: RemoteTrack, trackSid: string, roomOverride?: Room | null) => {
       if (track.kind !== Track.Kind.Audio) return;
       const container = ensureLkAudioContainer();
       if (!container) return;
+      const mst = track.mediaStreamTrack;
       let el = lkAudioElementsRef.current.get(trackSid);
+      const isNewEl = !el;
       if (!el) {
         el = document.createElement('audio');
         el.autoplay = true;
         el.setAttribute('playsinline', '');
         el.setAttribute('webkit-playsinline', '');
         el.setAttribute('data-lk-track-sid', trackSid);
+        container.appendChild(el);
+        lkAudioElementsRef.current.set(trackSid, el);
+      }
+
+      const currentStream = el.srcObject as MediaStream | null;
+      const currentAudioTrack = currentStream?.getAudioTracks?.()?.[0] || null;
+      const needsReattach =
+        isNewEl ||
+        !currentAudioTrack ||
+        currentAudioTrack.readyState === 'ended' ||
+        (mst && currentAudioTrack.id !== mst.id);
+
+      if (needsReattach) {
         try {
           track.attach(el);
         } catch {
           // ignore and bind MediaStream directly below
         }
-        container.appendChild(el);
-        lkAudioElementsRef.current.set(trackSid, el);
-      }
-
-      // Only assign fallback srcObject if track.attach() left it empty (never interrupt live playback!)
-      const mst = track.mediaStreamTrack;
-      if (mst && !el.srcObject) {
-        el.srcObject = new MediaStream([mst]);
+        if (mst && (!el.srcObject || (el.srcObject as MediaStream).getAudioTracks().length === 0)) {
+          el.srcObject = new MediaStream([mst]);
+        }
       }
 
       const sinkId = audioOutputDeviceRef.current;
@@ -397,7 +407,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
 
       const tryPlay = () => {
         if (!el || el.muted || !el.srcObject) return;
-        const lk = livekitRoomRef.current;
+        const lk = roomOverride || livekitRoomRef.current;
         el.play()
           .then(() => {
             if (mountedRef.current) {
@@ -405,11 +415,27 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
             }
           })
           .catch((err: any) => {
+            console.warn('[LiveKit][AudioPlayBlocked]', {
+              trackSid,
+              name: err?.name,
+              message: err?.message,
+              canPlaybackAudio: lk?.canPlaybackAudio,
+            });
             if (mountedRef.current && err?.name === 'NotAllowedError') {
               setAudioPlaybackBlocked(true);
             }
           });
       };
+
+      const prevCleanup = lkAudioCleanupsRef.current.get(trackSid);
+      if (needsReattach && prevCleanup) {
+        try {
+          prevCleanup();
+        } catch {
+          // ignore
+        }
+        lkAudioCleanupsRef.current.delete(trackSid);
+      }
 
       if (!lkAudioCleanupsRef.current.has(trackSid) && mst) {
         const onUnmute = () => tryPlay();
@@ -458,7 +484,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
               tracks.push(aTrack);
               activeAudioTrackSids.add(pub.trackSid);
               foundAnyAudioTrack = true;
-              attachLkAudioTrack(pub.track as RemoteTrack, pub.trackSid);
+              attachLkAudioTrack(pub.track as RemoteTrack, pub.trackSid, room);
               if (!pub.isMuted && (metaRole === 'teacher' || room.remoteParticipants.size === 1)) {
                 foundLiveTeacherAudio = true;
               }
@@ -515,6 +541,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       });
       setHasRemoteAudioTrack(foundAnyAudioTrack);
       setTeacherAudioLive(foundLiveTeacherAudio);
+      if (roleRef.current === 'student' && foundAnyAudioTrack && room.canPlaybackAudio === false) {
+        setAudioPlaybackBlocked(true);
+      }
       setRemotePeers(nextPeers);
     },
     [attachLkAudioTrack, detachLkAudioTrack]
@@ -671,10 +700,21 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
           const track = pub?.track?.mediaStreamTrack;
           if (isLiveTrack(track)) {
             track.enabled = true;
+            console.log('[LiveKit][MicPublished]', {
+              trackSid: pub?.trackSid,
+              isMuted: pub?.isMuted,
+              readyState: track.readyState,
+              label: track.label,
+              settings: track.getSettings?.(),
+            });
             syncLiveKitLocalTracks(room);
             return true;
           }
-        } catch (err) {
+        } catch (err: any) {
+          console.error('[LiveKit][MediaDevicesError][setMicrophoneEnabled]', {
+            name: err?.name,
+            message: err?.message,
+          });
           lastErr = err;
         }
       }
@@ -1632,11 +1672,31 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
           });
           room.on(
             RoomEvent.TrackSubscribed,
-            (track: RemoteTrack, publication: RemoteTrackPublication) => {
+            (track: RemoteTrack, publication: RemoteTrackPublication, participant: RemoteParticipant) => {
+              console.log('[LiveKit][TrackSubscribed]', {
+                participant: participant?.identity,
+                role: participant?.metadata,
+                kind: track.kind,
+                source: publication.source,
+                trackSid: publication.trackSid,
+                isMuted: publication.isMuted,
+                readyState: track.mediaStreamTrack?.readyState,
+                canPlaybackAudio: room.canPlaybackAudio,
+              });
               if (track.kind === Track.Kind.Audio) {
-                attachLkAudioTrack(track, publication.trackSid);
+                attachLkAudioTrack(track, publication.trackSid, room);
               }
               syncLiveKitParticipants(room);
+            }
+          );
+          room.on(
+            RoomEvent.TrackSubscriptionFailed,
+            (trackSid: string, participant: RemoteParticipant, reason?: any) => {
+              console.error('[LiveKit][TrackSubscriptionFailed]', {
+                trackSid,
+                participant: participant?.identity,
+                reason,
+              });
             }
           );
           room.on(
@@ -1660,9 +1720,22 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
               syncLiveKitLocalTracks(room);
             }
           });
-          room.on(RoomEvent.LocalTrackPublished, () => syncLiveKitLocalTracks(room));
+          room.on(RoomEvent.LocalTrackPublished, (publication) => {
+            console.log('[LiveKit][LocalTrackPublished]', {
+              kind: publication.kind,
+              source: publication.source,
+              trackSid: publication.trackSid,
+              isMuted: publication.isMuted,
+            });
+            syncLiveKitLocalTracks(room);
+          });
           room.on(RoomEvent.LocalTrackUnpublished, () => syncLiveKitLocalTracks(room));
           room.on(RoomEvent.MediaDevicesError, (err: Error) => {
+            console.error('[LiveKit][MediaDevicesError]', {
+              name: err?.name,
+              message: err?.message,
+              error: err,
+            });
             if (isStale()) return;
             setMediaError(formatMediaError(err, 'microphone'));
           });
@@ -1709,6 +1782,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
             setConnectionStats((prev) => ({ ...prev, state: 'DISCONNECTED', activePeers: 0 }));
           });
           room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
+            console.log('[LiveKit][AudioPlaybackStatusChanged]', {
+              canPlaybackAudio: room.canPlaybackAudio,
+            });
             if (isStale()) return;
             setAudioPlaybackBlocked(!room.canPlaybackAudio);
           });

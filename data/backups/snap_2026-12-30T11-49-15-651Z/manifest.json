@@ -1,0 +1,21 @@
+{
+  "id": "snap_2026-12-30T11-49-15-651Z",
+  "createdAt": "2026-12-30T11:49:15.652Z",
+  "files": [
+    "community_store.json",
+    "deleted_live_classes.json",
+    "lecture_quiz_state.json",
+    "lifecycle_store.json",
+    "live_classes_store.json",
+    "playback_progress.json",
+    "replay_comments.json",
+    "sessions_store.json",
+    "student_access_codes.json",
+    "subjects_store.json",
+    "teacher_assignments_store.json",
+    "watch_progress.json"
+  ],
+  "totalBytes": 31150,
+  "reason": "startup",
+  "version": "0.1.0"
+}

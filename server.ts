@@ -5,7 +5,7 @@ import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
+import { AccessToken, RoomServiceClient, TrackSource } from 'livekit-server-sdk';
 import { GoogleGenAI } from '@google/genai';
 import { humanizeAIText, humanizeAIRichText } from './src/lib/humanizeText.ts';
 import {
@@ -2356,6 +2356,14 @@ app.post('/api/live/token', async (req: Request, res: Response) => {
         room: safeRoomId,
         roomJoin: true,
         canPublish: isTeacher,
+        canPublishSources: isTeacher
+          ? [
+              TrackSource.CAMERA,
+              TrackSource.MICROPHONE,
+              TrackSource.SCREEN_SHARE,
+              TrackSource.SCREEN_SHARE_AUDIO,
+            ]
+          : [],
         canSubscribe: true,
         canPublishData: true,
         roomAdmin: isTeacher,

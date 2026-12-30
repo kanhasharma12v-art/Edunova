@@ -6817,7 +6817,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 className="absolute top-14 left-1/2 -translate-x-1/2 z-[45] px-4 py-2 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-xs font-extrabold shadow-[0_10px_30px_rgba(37,99,235,0.55)] border border-white/30 flex items-center gap-2 cursor-pointer animate-pulse"
               >
                 <Volume2 className="w-4 h-4" />
-                Tap to hear
+                Click to join Edunova Class Audio
               </button>
             ) : !isTeacher && !dvrBehindLive && media.transportMode === 'livekit' && remoteTeacherPeer && !media.teacherAudioLive && remoteTeacherPeer.isMuted ? (
               <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-[44] px-3 py-1 rounded-full bg-[#091224]/90 border border-white/15 text-slate-200 text-[11px] font-semibold flex items-center gap-1.5 shadow-lg">
