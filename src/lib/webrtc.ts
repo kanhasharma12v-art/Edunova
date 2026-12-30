@@ -21,7 +21,10 @@ export type LiveSignalType =
   | 'question_updated'
   | 'reactions_cleared'
   | 'chat_message'
-  | 'class_state_changed';
+  | 'class_state_changed'
+  | 'poll_updated'
+  | 'poll_deleted'
+  | 'poll_voted';
 
 export interface MediaDeviceCheckResult {
   hasCamera: boolean;

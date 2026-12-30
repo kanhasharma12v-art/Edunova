@@ -661,16 +661,15 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   const enableLiveKitMicrophone = useCallback(
     async (room: Room, preferredDeviceId?: string): Promise<boolean> => {
       const publishOpts = {
-        audioPreset: { maxBitrate: 48_000 },
-        dtx: false,
-        red: true,
+        audioPreset: { maxBitrate: 64_000 },
+        dtx: true,
+        red: false,
       };
       const baseCaptureOpts = {
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
         channelCount: { ideal: 1 },
-        sampleRate: { ideal: 48_000 },
       };
 
       const attempts: Array<() => Promise<any>> = [];
@@ -1639,9 +1638,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
             },
             publishDefaults: {
               simulcast: true,
-              dtx: false,
-              red: true,
-              audioPreset: { maxBitrate: 48_000 },
+              dtx: true,
+              red: false,
+              audioPreset: { maxBitrate: 64_000 },
               videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360, VideoPresets.h720],
             },
           });
@@ -1787,6 +1786,27 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
             });
             if (isStale()) return;
             setAudioPlaybackBlocked(!room.canPlaybackAudio);
+          });
+          room.on(RoomEvent.DataReceived, (payload: Uint8Array, participant?: RemoteParticipant) => {
+            if (isStale()) return;
+            try {
+              const decoded = JSON.parse(new TextDecoder().decode(payload));
+              if (!decoded || typeof decoded.type !== 'string') return;
+              if (decoded.fromId && decoded.fromId === userId) return;
+              if (decoded.targetUserId && decoded.targetUserId !== userId) return;
+              onSignalEventRef.current?.({
+                id: decoded.id || `lk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                roomId: decoded.roomId || roomId,
+                type: decoded.type,
+                fromUserId: decoded.fromId || participant?.identity || '',
+                fromUserName: decoded.fromName || participant?.name || '',
+                targetUserId: decoded.targetUserId,
+                payload: decoded.payload ?? {},
+                timestamp: decoded.ts || Date.now(),
+              });
+            } catch {
+              // ignore malformed data packets
+            }
           });
 
           await room.connect(tokenData.livekitUrl, tokenData.token);
@@ -2581,10 +2601,34 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
 
   const sendSignal = useCallback(
     async (type: LiveSignalType, payload: any, targetUserId?: string) => {
-      if (!signalingRef.current) return { ok: false, error: 'Not connected to classroom signaling.' };
-      return await signalingRef.current.sendSignal(type, payload, targetUserId);
+      const lk = livekitRoomRef.current;
+      let lkSent = false;
+      if (lk && lk.state === 'connected') {
+        try {
+          const encoded = new TextEncoder().encode(
+            JSON.stringify({
+              id: `lk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              type,
+              fromId: userId,
+              fromName: userName,
+              targetUserId,
+              payload,
+              ts: Date.now(),
+            })
+          );
+          await lk.localParticipant.publishData(encoded, { reliable: true });
+          lkSent = true;
+        } catch {
+          // Fall through to HTTP signaling
+        }
+      }
+      if (!signalingRef.current) {
+        return lkSent ? { ok: true } : { ok: false, error: 'Not connected to classroom signaling.' };
+      }
+      const res = await signalingRef.current.sendSignal(type, payload, targetUserId);
+      return res?.ok ? res : lkSent ? { ok: true } : res;
     },
-    []
+    [userId, userName]
   );
 
   const clearMediaError = useCallback(() => setMediaError(null), []);

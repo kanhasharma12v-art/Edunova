@@ -430,42 +430,82 @@ export const FloatingCalculatorWidget: React.FC<FloatingCalculatorWidgetProps> =
     });
   }, [readOnly, onSyncChange, tab, expr, display, angleMode, resultForBoard, pos.x, pos.y, forceRotated]);
 
-  // Compact read-only replica shown to students when teacher opens Calculator
+  // Full 1:1 compact read-only replica shown to students when teacher opens Calculator
   if (readOnly && state) {
-    const modeLabel =
-      state.tab === 'sci' ? 'Scientific' :
-      state.tab === 'frac' ? 'Fraction' :
-      state.tab === 'graph' ? 'Graph' :
-      state.tab === 'solve' ? 'Solver' :
-      state.tab === 'matrix' ? 'Matrix' :
-      state.tab === 'unit' ? 'Unit' : 'Basic';
     return (
       <div
         style={{
           position: 'absolute',
-          left: `clamp(8px, ${state.xPct ?? 4}%, calc(100% - 216px))`,
-          top: `clamp(50px, ${state.yPct ?? 14}%, calc(100% - 130px))`,
+          left: `clamp(8px, ${state.xPct ?? 4}%, calc(100% - 252px))`,
+          top: `clamp(50px, ${state.yPct ?? 14}%, calc(100% - 76px))`,
+          maxHeight: 'calc(100% - 76px)',
         }}
-        className="pointer-events-none z-30 w-[min(212px,calc(100vw-24px))] rounded-2xl bg-slate-950/90 backdrop-blur-xl border border-cyan-400/40 shadow-2xl p-2.5 text-white select-none"
+        className="pointer-events-none z-30 w-[min(244px,calc(100vw-20px))] flex flex-col rounded-2xl bg-slate-900/[0.96] backdrop-blur-xl border border-cyan-400/45 shadow-2xl p-2 text-white select-none overflow-hidden"
       >
-        <div className="flex items-center justify-between gap-2 pb-1 border-b border-white/10">
-          <span className="flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider text-cyan-300">
-            <Calculator className="w-3 h-3" /> Calc · {modeLabel}
+        <div className="flex shrink-0 items-center justify-between gap-1.5 pb-1 border-b border-white/10">
+          <span className="flex items-center gap-1 text-[9.5px] font-bold uppercase tracking-wider text-cyan-300">
+            <Calculator className="w-3 h-3" /> Calc (Live)
           </span>
-          <span className="px-1.5 py-0.5 rounded bg-indigo-500/30 text-[8px] font-bold text-indigo-200">
+          <span className="px-1.5 py-0.5 rounded bg-indigo-500/30 border border-indigo-400/40 text-[8px] font-bold text-indigo-200">
             {state.angleMode || 'DEG'}
           </span>
         </div>
-        <div className="mt-1.5 px-2 py-1.5 rounded-xl bg-slate-900 border border-white/10 text-right font-mono overflow-hidden">
+        <div className="grid shrink-0 grid-cols-7 gap-0.5 my-1 p-0.5 rounded-xl bg-slate-950 border border-white/10">
+          {([
+            ['basic', 'Std'],
+            ['sci', 'Sci'],
+            ['frac', 'a/b'],
+            ['graph', 'f(x)'],
+            ['solve', 'Sol'],
+            ['matrix', 'Mat'],
+            ['unit', 'Unit'],
+          ] as const).map(([id, label]) => (
+            <span
+              key={id}
+              className={`py-0.5 rounded-lg text-[8px] font-bold text-center ${
+                state.tab === id ? 'bg-blue-600 text-white' : 'text-slate-500'
+              }`}
+            >
+              {label}
+            </span>
+          ))}
+        </div>
+        <div className="px-2 py-1 rounded-xl bg-slate-950 border border-white/10 text-right font-mono overflow-hidden mb-1">
           {state.expr && state.expr !== state.display && (
-            <div className="text-[9.5px] text-slate-400 truncate">{state.expr}</div>
+            <div className="text-[9px] text-slate-400 truncate">{state.expr}</div>
           )}
-          <div className="text-base sm:text-lg font-black text-white truncate tabular-nums">
+          <div className="text-base font-black text-white truncate tabular-nums">
             {state.tab === 'basic' || state.tab === 'sci'
               ? state.display || '0'
               : state.resultText || state.display || '0'}
           </div>
         </div>
+        {(state.tab === 'basic' || state.tab === 'sci') ? (
+          <div className="grid grid-cols-4 gap-0.5">
+            {basicKeys.slice(0, 24).map((k) => {
+              const isEq = k === '=';
+              const isOp = ['÷', '×', '−', '+', '√', 'x²', 'π'].includes(k);
+              const isClr = k === 'C' || k === 'DEL';
+              return (
+                <span
+                  key={k}
+                  className={`h-5.5 rounded-md text-[9.5px] font-bold flex items-center justify-center ${
+                    isEq ? 'bg-blue-600 text-white' :
+                    isClr ? 'bg-rose-500/20 text-rose-200' :
+                    isOp ? 'bg-indigo-500/25 text-indigo-200' :
+                    'bg-white/10 text-white/90'
+                  }`}
+                >
+                  {k === 'DEL' ? <Delete className="w-2.5 h-2.5" /> : k}
+                </span>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="p-2 rounded-xl bg-slate-950 border border-white/10 text-center font-mono text-[10px] text-emerald-300 font-bold break-words">
+            {state.resultText || state.display || '0'}
+          </div>
+        )}
       </div>
     );
   }

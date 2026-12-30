@@ -171,11 +171,20 @@ export interface TeacherPresencePayload {
   activeToolLabel?: string;
   activeColor?: string;
   activeWidth?: number;
+  activeOpacity?: number;
+  strokeStyle?: StrokeStyleType;
+  fillStyle?: FillStyleType;
   eraserMode?: 'stroke' | 'pixel';
   eraserWidth?: number;
   activePanel?: string | null;
   activePageIndex?: number;
   totalPages?: number;
+  hasUndo?: boolean;
+  hasRedo?: boolean;
+  saveState?: 'saved' | 'saving' | 'error';
+  showSendNotes?: boolean;
+  toolbarOrder?: ToolbarCategoryId[];
+  toolbarHidden?: ToolbarCategoryId[];
   zoom?: number;
   panX?: number;
   panY?: number;
@@ -1740,6 +1749,14 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
 
   const resolvedTeacherPanel = externalActivePanel
     ? externalActivePanel
+    : toolSearchOpen
+    ? 'search'
+    : activePanel === 'geometry'
+    ? 'shapes'
+    : activePanel
+    ? activePanel
+    : openMenu
+    ? openMenu
     : showCalculator
     ? 'calculator'
     : showFunctionPlotter
@@ -1760,9 +1777,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     ? 'table'
     : showStickersModal
     ? 'stickers'
-    : activePanel === 'geometry'
-    ? 'shapes'
-    : activePanel || openMenu || null;
+    : null;
 
   const currentOverlays: TeacherPresenceOverlays = useMemo(
     () => ({
@@ -1842,11 +1857,20 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         activeToolLabel: getActiveToolLabel(tool, normalizedEraserMode),
         activeColor: activeSt.color || '#2563eb',
         activeWidth: activeSt.width || 3,
+        activeOpacity: typeof activeSt.opacity === 'number' ? activeSt.opacity : 1,
+        strokeStyle,
+        fillStyle,
         eraserMode: normalizedEraserMode,
         eraserWidth: toolStyles.eraser?.width || 24,
         activePanel: resolvedTeacherPanel,
         activePageIndex: safePageIndex,
         totalPages: pages.length,
+        hasUndo: (activePage?.elements?.length || 0) > 0,
+        hasRedo: (redoStack[activePage?.id || ''] || []).length > 0,
+        saveState,
+        showSendNotes: Boolean(onSendBoardNotes),
+        toolbarOrder: toolbarPrefs.order,
+        toolbarHidden: toolbarPrefs.hidden,
         zoom: Math.round(viewStateRef.current.zoom * 100) / 100,
         panX: Math.round(viewStateRef.current.panX),
         panY: Math.round(viewStateRef.current.panY),
@@ -1878,10 +1902,19 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       tool,
       toolStyles,
       styleKey,
+      strokeStyle,
+      fillStyle,
       eraserMode,
       resolvedTeacherPanel,
       safePageIndex,
       pages.length,
+      activePage?.elements?.length,
+      activePage?.id,
+      redoStack,
+      saveState,
+      onSendBoardNotes,
+      toolbarPrefs.order,
+      toolbarPrefs.hidden,
       focusZenMode,
       viewMode,
       activePage?.background,
@@ -1901,10 +1934,16 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     isTeacher,
     tool,
     styleKey,
+    strokeStyle,
+    fillStyle,
     eraserMode,
     resolvedTeacherPanel,
     safePageIndex,
     pages.length,
+    activePage?.elements?.length,
+    saveState,
+    toolbarPrefs.order,
+    toolbarPrefs.hidden,
     zoom,
     pan.x,
     pan.y,
@@ -4755,185 +4794,183 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
             </>
           )}
 
-          {/* EXACT 1:1 READ-ONLY MIRROR OF TEACHER'S ICON TOOLBAR (always visible from frame 1) */}
-          {!teacherPresence?.focusZenMode && !teacherPresence?.viewMode && (
-            <div
-              data-no-autohide
-              className={`pointer-events-none absolute ${chromeVisible ? 'bottom-[68px]' : 'bottom-3'} left-1/2 -translate-x-1/2 z-30 max-w-[97vw]`}
-              aria-label="Teacher live toolbar mirror"
-            >
-              <div className="flex items-center gap-1 px-2 py-1.5 rounded-2xl bg-slate-900/[0.97] text-white border border-white/15 shadow-2xl overflow-x-auto no-scrollbar">
-                {(() => {
-                  const tRaw = (teacherPresence?.activeTool || 'pen').toLowerCase();
-                  const pRaw = (teacherPresence?.activePanel || '').toLowerCase();
-                  const ov = teacherPresence?.overlays;
-                  const activeCol = teacherPresence?.activeColor || '#2563eb';
-                  const btnBase =
-                    'h-9 px-2 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 whitespace-nowrap transition-colors';
-                  return DEFAULT_TOOLBAR_ORDER.map((id) => {
-                      const meta = TOOLBAR_META[id];
-                      if (id === 'select') {
-                        return (
-                          <span key={id} className={`${btnBase} ${tRaw === 'select' ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
-                            <MousePointer2 className="w-4 h-4 shrink-0" />
-                            <span>{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'drawing') {
-                        const active =
-                          pRaw === 'drawing' ||
-                          ['pen', 'pencil', 'calligraphy', 'marker', 'brush', 'finepen', 'thickpen', 'highlighter', 'laser'].includes(tRaw);
-                        return (
-                          <span key={id} className={`${btnBase} relative ${active ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
-                            <Pen className="w-4 h-4 shrink-0" />
-                            <span>{meta.shortLabel}</span>
-                            <span
-                              className="absolute bottom-1 right-1 w-1.5 h-1.5 rounded-full border border-white/80"
-                              style={{ backgroundColor: activeCol }}
-                            />
-                          </span>
-                        );
-                      }
-                      if (id === 'eraser') {
-                        const active = pRaw === 'eraser' || tRaw === 'eraser' || tRaw === 'areaeraser';
-                        return (
-                          <span key={id} className={`${btnBase} ${active ? 'bg-rose-600 text-white' : 'text-slate-200'}`}>
-                            <Eraser className="w-4 h-4 shrink-0" />
-                            <span>{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'undo') {
-                        return (
-                          <span key={id} className={`${btnBase} text-slate-200/75`}>
-                            <Undo2 className="w-4 h-4 shrink-0" />
-                            <span className="hidden sm:inline">{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'redo') {
-                        return (
-                          <React.Fragment key={id}>
-                            <span className={`${btnBase} text-slate-200/50`}>
-                              <Redo2 className="w-4 h-4 shrink-0" />
-                              <span className="hidden sm:inline">{meta.shortLabel}</span>
-                            </span>
-                            <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
-                          </React.Fragment>
-                        );
-                      }
-                      if (id === 'geometry') {
-                        const active =
-                          pRaw === 'geometry' ||
-                          pRaw === 'shapes' ||
-                          ['line', 'dashedline', 'arrow', 'doublearrow', 'rect', 'circle', 'triangle', 'ellipse', 'polygon', 'compass'].includes(tRaw) ||
-                          Boolean(ov?.ruler || ov?.protractor || ov?.setSquare);
-                        return (
-                          <span key={id} className={`${btnBase} ${active ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
-                            <Shapes className="w-4 h-4 shrink-0" />
-                            <span>{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'math') {
-                        const active = pRaw === 'math' || pRaw === 'equation' || Boolean(ov?.tableOpen);
-                        return (
-                          <span key={id} className={`${btnBase} ${active ? 'bg-indigo-600 text-white' : 'text-amber-300'}`}>
-                            <Sigma className="w-4 h-4 shrink-0" />
-                            <span>{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'calculator') {
-                        const active = Boolean(ov?.calculatorOpen || pRaw.includes('calc'));
-                        return (
-                          <span key={id} className={`${btnBase} ${active ? 'bg-cyan-600 text-white' : 'text-cyan-300'}`}>
-                            <Calculator className="w-4 h-4 shrink-0" />
-                            <span>{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'timer') {
-                        const active = Boolean(ov?.timer || pRaw === 'timer');
-                        return (
-                          <span key={id} className={`${btnBase} ${active ? 'bg-emerald-600 text-white' : 'text-emerald-300'}`}>
-                            <Timer className="w-4 h-4 shrink-0" />
-                            <span>{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'text') {
-                        return (
-                          <span key={id} className={`${btnBase} ${tRaw === 'text' ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
-                            <Type className="w-4 h-4 shrink-0" />
-                            <span>{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'insert') {
-                        return (
-                          <span key={id} className={`${btnBase} ${pRaw === 'insert' ? 'bg-teal-600 text-white' : 'text-teal-300'}`}>
-                            <Plus className="w-4 h-4 shrink-0" />
-                            <span>{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'pages') {
-                        return (
-                          <span key={id} className={`${btnBase} ${pRaw === 'pages' ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
-                            <Layers className="w-4 h-4 shrink-0" />
-                            <span>{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'addPage') {
-                        return (
-                          <span key={id} className={`${btnBase} bg-blue-600/80 text-white/95`}>
-                            <Plus className="w-4 h-4 shrink-0 stroke-[2.5]" />
-                            <span>{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'enhancer') {
-                        return (
-                          <span key={id} className={`${btnBase} ${pRaw === 'enhancer' ? 'bg-indigo-600 text-white' : 'text-indigo-300'}`}>
-                            <Wand2 className="w-4 h-4 shrink-0" />
-                            <span>{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'viewMode') {
-                        return (
-                          <span key={id} className={`${btnBase} text-slate-200`}>
-                            <Eye className="w-4 h-4 shrink-0" />
-                            <span className="hidden sm:inline">{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'more') {
-                        return (
-                          <span key={id} className={`${btnBase} ${pRaw === 'more' ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
-                            <SlidersHorizontal className="w-4 h-4 shrink-0" />
-                            <span>{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      return null;
-                    });
-                })()}
-                <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
-                <span className={`h-9 px-2 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 whitespace-nowrap ${(teacherPresence?.activePanel || '').toLowerCase() === 'layers' ? 'bg-purple-600 text-white' : 'text-slate-200'}`}>
-                  <Layers className="w-4 h-4 shrink-0" />
-                  <span className="hidden sm:inline">Layers</span>
-                </span>
-                <span className="h-9 px-2 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 whitespace-nowrap text-sky-300">
-                  <SearchIcon className="w-4 h-4 shrink-0" />
-                  <span className="hidden sm:inline">Search</span>
-                </span>
-              </div>
-            </div>
-          )}
+          {/* EXACT 1:1 READ-ONLY MIRROR OF WHATEVER TOOL PANEL / MENU THE TEACHER CURRENTLY HAS OPEN */}
+          {!teacherPresence?.viewMode && (() => {
+            const pRaw = (teacherPresence?.activePanel || '').toLowerCase();
+            const tTool = (teacherPresence?.activeTool || 'pen') as WhiteboardTool;
+            const noop = () => {};
+            if (pRaw === 'drawing' || pRaw === 'eraser') {
+              return (
+                <div className="pointer-events-none select-none" aria-hidden="true">
+                  <FloatingToolPanel
+                    panelId={pRaw === 'eraser' ? 'eraser' : 'drawing'}
+                    title={pRaw === 'eraser' ? 'Eraser & Clear' : 'Drawing Tools'}
+                    icon={pRaw === 'eraser' ? <Eraser className="w-3.5 h-3.5" /> : <Pen className="w-3.5 h-3.5" />}
+                    defaultPos={{ x: 12, y: 64 }}
+                    defaultSize={{ w: 280, h: 420 }}
+                    pinned={false}
+                    onTogglePin={noop}
+                    onClose={noop}
+                    forceRotated={forceRotated}
+                  >
+                    <DrawingToolsPanel
+                      mode={pRaw === 'eraser' ? 'eraser' : 'draw'}
+                      onSwitchMode={noop}
+                      activeTool={tTool}
+                      onSelectTool={noop}
+                      color={teacherPresence?.activeColor || '#2563eb'}
+                      onChangeColor={noop}
+                      strokeWidth={teacherPresence?.activeWidth || 3}
+                      onChangeStrokeWidth={noop}
+                      opacity={teacherPresence?.activeOpacity ?? 1}
+                      onChangeOpacity={noop}
+                      strokeStyle={teacherPresence?.strokeStyle || 'solid'}
+                      onChangeStrokeStyle={noop}
+                      gradientColor={gradientColor}
+                      onChangeGradientColor={noop}
+                      smoothness={strokeSmoothness}
+                      onChangeSmoothness={noop}
+                      pressureSensitive={pressureSensitive}
+                      onTogglePressure={noop}
+                      eraserMode={teacherPresence?.eraserMode === 'pixel' ? 'partial' : 'stroke'}
+                      onChangeEraserMode={noop}
+                      eraserSize={teacherPresence?.eraserWidth || 24}
+                      onChangeEraserSize={noop}
+                      selectedCount={0}
+                      onClearSelected={noop}
+                      onClearPage={noop}
+                      onClearBoard={noop}
+                      customPresets={[]}
+                      onSavePreset={noop}
+                      onApplyPreset={noop}
+                    />
+                  </FloatingToolPanel>
+                </div>
+              );
+            }
+            if (pRaw === 'geometry' || pRaw === 'shapes') {
+              return (
+                <div className="pointer-events-none select-none" aria-hidden="true">
+                  <FloatingToolPanel
+                    panelId="geometry"
+                    title="Geometry & 55+ Shapes"
+                    icon={<Shapes className="w-3.5 h-3.5" />}
+                    defaultPos={{ x: 16, y: 64 }}
+                    defaultSize={{ w: 292, h: 420 }}
+                    pinned={false}
+                    onTogglePin={noop}
+                    onClose={noop}
+                    forceRotated={forceRotated}
+                  >
+                    <GeometryPanel
+                      activeTool={tTool}
+                      onSelectTool={noop}
+                      showRuler={Boolean(teacherPresence?.overlays?.ruler)}
+                      onToggleRuler={noop}
+                      showProtractor={Boolean(teacherPresence?.overlays?.protractor)}
+                      onToggleProtractor={noop}
+                      showSetSquare={Boolean(teacherPresence?.overlays?.setSquare)}
+                      onToggleSetSquare={noop}
+                      showMeasurementsDefault={false}
+                      onToggleMeasurementsDefault={noop}
+                      fillStyle={teacherPresence?.fillStyle || 'none'}
+                      onChangeFillStyle={noop}
+                    />
+                  </FloatingToolPanel>
+                </div>
+              );
+            }
+            if (pRaw === 'math') {
+              return (
+                <div className="pointer-events-none select-none" aria-hidden="true">
+                  <FloatingToolPanel
+                    panelId="math"
+                    title="Math, Equations & Science"
+                    icon={<Sigma className="w-3.5 h-3.5" />}
+                    defaultPos={{ x: 18, y: 64 }}
+                    defaultSize={{ w: 300, h: 420 }}
+                    pinned={false}
+                    onTogglePin={noop}
+                    onClose={noop}
+                    forceRotated={forceRotated}
+                  >
+                    <MathAndEquationPanel onInsertText={noop} onInsertImage={noop} />
+                  </FloatingToolPanel>
+                </div>
+              );
+            }
+            if (pRaw === 'insert') {
+              return (
+                <div className="pointer-events-none select-none" aria-hidden="true">
+                  <FloatingToolPanel
+                    panelId="insert"
+                    title="Insert Content & Templates"
+                    icon={<Plus className="w-3.5 h-3.5" />}
+                    defaultPos={{ x: 20, y: 64 }}
+                    defaultSize={{ w: 292, h: 410 }}
+                    pinned={false}
+                    onTogglePin={noop}
+                    onClose={noop}
+                    forceRotated={forceRotated}
+                  >
+                    <InsertPanel
+                      onSelectTool={noop}
+                      onTriggerImageUpload={noop}
+                      onTriggerPdfUpload={noop}
+                      onOpenTableModal={noop}
+                      onOpenPlotterModal={noop}
+                      onOpenStickersModal={noop}
+                      onInsertImage={noop}
+                      onInsertRichText={noop}
+                    />
+                  </FloatingToolPanel>
+                </div>
+              );
+            }
+            if (pRaw === 'pages') {
+              const total = Math.max(1, teacherPresence?.totalPages || pages.length);
+              const activeIdx = Math.max(0, Math.min(total - 1, teacherPresence?.activePageIndex ?? safePageIndex));
+              return (
+                <div
+                  className="pointer-events-none select-none absolute left-2 top-14 z-30 w-56 rounded-2xl bg-slate-900/95 text-white border border-white/15 shadow-2xl p-2 space-y-1.5"
+                  aria-hidden="true"
+                >
+                  <div className="flex items-center justify-between px-1.5 pb-1 border-b border-white/10">
+                    <span className="text-[11px] font-bold">Pages ({total})</span>
+                    <span className="text-[10px] text-sky-300 font-semibold">Live</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5 max-h-48 overflow-hidden">
+                    {Array.from({ length: Math.min(12, total) }).map((_, idx) => (
+                      <div
+                        key={idx}
+                        className={`h-10 rounded-xl flex items-center justify-center text-[11px] font-bold border ${
+                          idx === activeIdx
+                            ? 'bg-blue-600 border-blue-300 text-white shadow'
+                            : 'bg-white/5 border-white/10 text-slate-300'
+                        }`}
+                      >
+                        P{idx + 1}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            }
+            if (pRaw === 'search') {
+              return (
+                <div
+                  className={`pointer-events-none select-none absolute ${chromeVisible ? 'bottom-[120px]' : 'bottom-[64px]'} left-1/2 -translate-x-1/2 z-40 w-[min(90vw,340px)] rounded-2xl bg-slate-900/95 border border-white/15 shadow-2xl p-2.5 text-white`}
+                  aria-hidden="true"
+                >
+                  <div className="flex items-center gap-2 text-xs text-slate-300">
+                    <SearchIcon className="w-3.5 h-3.5 text-sky-300" />
+                    <span>Teacher is searching tools...</span>
+                  </div>
+                </div>
+              );
+            }
+            return null;
+          })()}
         </>
       )}
 
@@ -5151,187 +5188,186 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         data-no-autohide
         className={`absolute ${topBarOffsetClass} left-2 right-2 z-20 flex items-center justify-between gap-2 pointer-events-none transition-all duration-200`}
       >
-        {/* LEFT: Page Navigation */}
-        <div className="pointer-events-auto flex items-center gap-1.5 min-w-0">
+        {/* LEFT: Page Navigation (1:1 identical for teacher & read-only student) */}
+        <div className={`${isTeacher ? 'pointer-events-auto' : 'pointer-events-none select-none'} flex items-center gap-1.5 min-w-0`}>
           <div className="flex items-center gap-0.5 h-9 px-1 rounded-2xl bg-slate-900/95 text-white shadow-xl border border-white/15">
-            <button
-              type="button"
-              onClick={() => handleSwitchPage(safePageIndex - 1)}
-              disabled={safePageIndex === 0}
-              className="w-7 h-7 rounded-xl flex items-center justify-center hover:bg-white/15 disabled:opacity-25 cursor-pointer"
-              aria-label="Previous page"
-              title="Previous page (Left Arrow)"
-            >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setOpenMenu((m) => (m === 'pages' ? null : 'pages'))}
-              className={`h-7 px-2.5 rounded-xl flex items-center gap-1.5 text-[11px] font-bold tabular-nums cursor-pointer whitespace-nowrap ${
-                openMenu === 'pages' ? 'bg-blue-600 text-white' : 'hover:bg-white/12 text-white'
-              }`}
-              title="All pages overview & reorder"
-            >
-              <Layers className="w-3.5 h-3.5 text-sky-300" />
-              <span>Page {safePageIndex + 1} / {pages.length}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSwitchPage(safePageIndex + 1)}
-              disabled={safePageIndex >= pages.length - 1}
-              className="w-7 h-7 rounded-xl flex items-center justify-center hover:bg-white/15 disabled:opacity-25 cursor-pointer"
-              aria-label="Next page"
-              title="Next page (Right Arrow)"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
+            {(() => {
+              const displayIdx = isTeacher
+                ? safePageIndex
+                : Math.max(0, Math.min((teacherPresence?.totalPages || pages.length) - 1, teacherPresence?.activePageIndex ?? safePageIndex));
+              const displayTotal = isTeacher ? pages.length : Math.max(1, teacherPresence?.totalPages || pages.length);
+              const pagesActive = isTeacher
+                ? openMenu === 'pages'
+                : (teacherPresence?.activePanel || '').toLowerCase() === 'pages';
+              return (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => isTeacher && handleSwitchPage(safePageIndex - 1)}
+                    disabled={displayIdx === 0}
+                    className={`w-7 h-7 rounded-xl flex items-center justify-center hover:bg-white/15 disabled:opacity-25 ${isTeacher ? 'cursor-pointer' : ''}`}
+                    aria-label="Previous page"
+                    title="Previous page (Left Arrow)"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => isTeacher && setOpenMenu((m) => (m === 'pages' ? null : 'pages'))}
+                    className={`h-7 px-2.5 rounded-xl flex items-center gap-1.5 text-[11px] font-bold tabular-nums whitespace-nowrap ${isTeacher ? 'cursor-pointer' : ''} ${
+                      pagesActive ? 'bg-blue-600 text-white' : 'hover:bg-white/12 text-white'
+                    }`}
+                    title="All pages overview & reorder"
+                  >
+                    <Layers className="w-3.5 h-3.5 text-sky-300" />
+                    <span>Page {displayIdx + 1} / {displayTotal}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => isTeacher && handleSwitchPage(safePageIndex + 1)}
+                    disabled={displayIdx >= displayTotal - 1}
+                    className={`w-7 h-7 rounded-xl flex items-center justify-center hover:bg-white/15 disabled:opacity-25 ${isTeacher ? 'cursor-pointer' : ''}`}
+                    aria-label="Next page"
+                    title="Next page (Right Arrow)"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </>
+              );
+            })()}
             <div className="w-px h-5 bg-white/15 mx-0.5" />
-            {isTeacher ? (
-              <button
-                type="button"
-                onClick={handleAddPage}
-                disabled={pages.length >= MAX_PAGES}
-                className="h-7 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                title="Add new page"
-              >
-                <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
-                <span>Add</span>
-              </button>
-            ) : (
-              <span
-                className="pointer-events-none h-7 px-2.5 rounded-xl bg-blue-600/80 text-white/95 text-[11px] font-bold flex items-center gap-1 whitespace-nowrap"
-                aria-hidden="true"
-              >
-                <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
-                <span>Add</span>
-              </span>
-            )}
+            <button
+              type="button"
+              onClick={() => isTeacher && handleAddPage()}
+              disabled={isTeacher ? pages.length >= MAX_PAGES : false}
+              className={`h-7 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1 whitespace-nowrap ${isTeacher ? 'cursor-pointer' : ''}`}
+              title="Add new page"
+            >
+              <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+              <span>Add</span>
+            </button>
           </div>
 
           <div className="hidden md:flex items-center gap-1 h-9 px-2.5 rounded-2xl bg-slate-900/95 text-white text-[10px] font-semibold border border-white/12 whitespace-nowrap">
-            {isTeacher ? (
-              saveState === 'saving' ? (
-                <>
-                  <Loader2 className="w-3 h-3 animate-spin text-sky-300" />
-                  <span>Saving</span>
-                </>
-              ) : saveState === 'error' ? (
-                <button
-                  type="button"
-                  onClick={() => persistBoard(pages, safePageIndex, true)}
-                  className="flex items-center gap-1 text-amber-300 hover:text-amber-200 cursor-pointer"
-                  title="Cloud save failed — draft kept locally. Tap to retry."
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  <span>Retry save</span>
-                </button>
-              ) : (
+            {(() => {
+              const effSaveState = isTeacher ? saveState : teacherPresence?.saveState || 'saved';
+              if (effSaveState === 'saving') {
+                return (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin text-sky-300" />
+                    <span>Saving</span>
+                  </>
+                );
+              }
+              if (effSaveState === 'error' && isTeacher) {
+                return (
+                  <button
+                    type="button"
+                    onClick={() => persistBoard(pages, safePageIndex, true)}
+                    className="flex items-center gap-1 text-amber-300 hover:text-amber-200 cursor-pointer"
+                    title="Cloud save failed — draft kept locally. Tap to retry."
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Retry save</span>
+                  </button>
+                );
+              }
+              return (
                 <>
                   <CloudCheck className="w-3.5 h-3.5 text-emerald-400" />
                   <span>Saved</span>
                 </>
-              )
-            ) : (
-              <span>Live View</span>
-            )}
+              );
+            })()}
           </div>
         </div>
 
-        {/* RIGHT: Teacher-only Zoom Pill + Background + Send Notes + More (Zero Zoom for Students!) */}
-        <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
-          {isTeacher ? (
-            <div className="hidden sm:flex items-center gap-0.5 h-9 px-1 rounded-2xl bg-slate-900/95 text-white border border-white/15 shadow-xl">
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.max(0.5, Math.round((z - 0.15) * 100) / 100))}
-                className="w-7 h-7 rounded-xl hover:bg-white/15 flex items-center justify-center cursor-pointer"
-                title="Zoom out"
-              >
-                <ZoomOut className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }}
-                className="text-[10px] font-bold tabular-nums px-1.5 h-7 rounded-lg hover:bg-white/15 cursor-pointer"
-                title="Reset zoom & pan"
-              >
-                {Math.round(zoom * 100)}%
-              </button>
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.min(3, Math.round((z + 0.15) * 100) / 100))}
-                className="w-7 h-7 rounded-xl hover:bg-white/15 flex items-center justify-center cursor-pointer"
-                title="Zoom in"
-              >
-                <ZoomIn className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ) : (
-            <div className="pointer-events-none hidden sm:flex items-center gap-0.5 h-9 px-1 rounded-2xl bg-slate-900/95 text-white/90 border border-white/15 shadow-xl">
-              <span className="w-7 h-7 rounded-xl flex items-center justify-center opacity-70">
-                <ZoomOut className="w-3.5 h-3.5" />
-              </span>
-              <span className="text-[10px] font-bold tabular-nums px-1.5">
-                {Math.round(zoom * 100)}%
-              </span>
-              <span className="w-7 h-7 rounded-xl flex items-center justify-center opacity-70">
-                <ZoomIn className="w-3.5 h-3.5" />
-              </span>
-            </div>
-          )}
-
-          {isTeacher && (
+        {/* RIGHT: Exact 1:1 mirror of Zoom Pill + View Mode + Send Notes + More */}
+        <div className={`${isTeacher ? 'pointer-events-auto' : 'pointer-events-none select-none'} flex items-center gap-1.5 shrink-0`}>
+          <div className="hidden sm:flex items-center gap-0.5 h-9 px-1 rounded-2xl bg-slate-900/95 text-white border border-white/15 shadow-xl">
             <button
               type="button"
-              onClick={() => setViewMode((v) => !v)}
-              className={`h-9 px-2.5 rounded-2xl text-[11px] font-bold flex items-center gap-1.5 shadow-xl border cursor-pointer whitespace-nowrap ${
-                viewMode
-                  ? 'bg-amber-500 border-amber-300 text-slate-950'
-                  : 'bg-slate-900/95 hover:bg-slate-800 border-white/15 text-white'
-              }`}
-              title={viewMode ? 'View Mode active — tap to resume editing' : 'Switch to View Mode (lock editing)'}
+              onClick={() => isTeacher && setZoom((z) => Math.max(0.5, Math.round((z - 0.15) * 100) / 100))}
+              className={`w-7 h-7 rounded-xl hover:bg-white/15 flex items-center justify-center ${isTeacher ? 'cursor-pointer' : ''}`}
+              title="Zoom out"
             >
-              {viewMode ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5 text-slate-300" />}
-              <span className="hidden lg:inline">{viewMode ? 'View Mode' : 'View'}</span>
+              <ZoomOut className="w-3.5 h-3.5" />
             </button>
-          )}
-
-          {isTeacher && onSendBoardNotes && (
             <button
               type="button"
-              onClick={handleSendWrittenNotes}
-              disabled={sendingNotes}
-              className={`h-9 px-3 rounded-2xl text-[11px] font-bold flex items-center gap-1.5 shadow-xl border cursor-pointer ${
-                sentBadge
+              onClick={() => isTeacher && (setZoom(1), setPan({ x: 0, y: 0 }))}
+              className={`text-[10px] font-bold tabular-nums px-1.5 h-7 rounded-lg hover:bg-white/15 ${isTeacher ? 'cursor-pointer' : ''}`}
+              title="Reset zoom & pan"
+            >
+              {Math.round((isTeacher ? zoom : teacherPresence?.zoom ?? zoom) * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => isTeacher && setZoom((z) => Math.min(3, Math.round((z + 0.15) * 100) / 100))}
+              className={`w-7 h-7 rounded-xl hover:bg-white/15 flex items-center justify-center ${isTeacher ? 'cursor-pointer' : ''}`}
+              title="Zoom in"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {(() => {
+            const effViewMode = isTeacher ? viewMode : Boolean(teacherPresence?.viewMode);
+            return (
+              <button
+                type="button"
+                onClick={() => isTeacher && setViewMode((v) => !v)}
+                className={`h-9 px-2.5 rounded-2xl text-[11px] font-bold flex items-center gap-1.5 shadow-xl border whitespace-nowrap ${isTeacher ? 'cursor-pointer' : ''} ${
+                  effViewMode
+                    ? 'bg-amber-500 border-amber-300 text-slate-950'
+                    : 'bg-slate-900/95 hover:bg-slate-800 border-white/15 text-white'
+                }`}
+                title={effViewMode ? 'View Mode active — tap to resume editing' : 'Switch to View Mode (lock editing)'}
+              >
+                {effViewMode ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5 text-slate-300" />}
+                <span className="hidden lg:inline">{effViewMode ? 'View Mode' : 'View'}</span>
+              </button>
+            );
+          })()}
+
+          {(isTeacher ? Boolean(onSendBoardNotes) : teacherPresence?.showSendNotes !== false) && (
+            <button
+              type="button"
+              onClick={() => isTeacher && handleSendWrittenNotes()}
+              disabled={isTeacher ? sendingNotes : false}
+              className={`h-9 px-3 rounded-2xl text-[11px] font-bold flex items-center gap-1.5 shadow-xl border ${isTeacher ? 'cursor-pointer' : ''} ${
+                isTeacher && sentBadge
                   ? 'bg-emerald-600 border-emerald-400 text-white'
                   : 'bg-blue-600 hover:bg-blue-500 border-blue-400/50 text-white'
               }`}
               title="Send board page to students"
             >
-              {sendingNotes ? (
+              {isTeacher && sendingNotes ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : sentBadge ? (
+              ) : isTeacher && sentBadge ? (
                 <CheckCircle2 className="w-3.5 h-3.5" />
               ) : (
                 <Send className="w-3 h-3" />
               )}
-              <span className="hidden sm:inline">{sentBadge ? 'Sent' : 'Send Notes'}</span>
+              <span className="hidden sm:inline">{isTeacher && sentBadge ? 'Sent' : 'Send Notes'}</span>
             </button>
           )}
 
           <div className="relative">
             <button
               type="button"
-              onClick={() => setOpenMenu((m) => (m === 'more' ? null : 'more'))}
+              onClick={() => isTeacher && setOpenMenu((m) => (m === 'more' ? null : 'more'))}
               aria-label="More board options"
-              className={`h-9 w-9 rounded-2xl text-white flex items-center justify-center shadow-xl border border-white/15 cursor-pointer ${
-                openMenu === 'more' ? 'bg-blue-600' : 'bg-slate-900/90 hover:bg-slate-800'
+              className={`h-9 w-9 rounded-2xl text-white flex items-center justify-center shadow-xl border border-white/15 ${isTeacher ? 'cursor-pointer' : ''} ${
+                (isTeacher ? openMenu === 'more' : (teacherPresence?.activePanel || '').toLowerCase() === 'more')
+                  ? 'bg-blue-600'
+                  : 'bg-slate-900/90 hover:bg-slate-800'
               }`}
             >
               <MoreHorizontal className="w-4 h-4" />
             </button>
 
-            {openMenu === 'more' && (
+            {isTeacher && openMenu === 'more' && (
               <div className="absolute right-0 top-11 w-60 rounded-2xl bg-slate-900 text-white border border-white/15 shadow-2xl p-2 space-y-1.5 z-40">
                 {isTeacher && (
                   <>
@@ -5612,229 +5648,269 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       )}
 
       {/* =====================================================================
-          REORGANIZED MAIN PROFESSIONAL TOOLBAR
+          UNIFIED 1:1 MAIN PROFESSIONAL TOOLBAR (Teacher interactive, Student exact read-only mirror)
           Select | Draw | Eraser | Undo | Redo | Shapes | Math | Calc | Timer | Text | Insert | Pages | Add Page | Enhance | View | More + Layers + Search
          ===================================================================== */}
-      {isTeacher && !focusZenMode && !viewMode && (
-        <div
-          data-no-autohide
-          className={`absolute ${chromeVisible ? "bottom-[68px]" : "bottom-3"} left-1/2 -translate-x-1/2 z-30 max-w-[97vw] pointer-events-auto`}
-        >
-          <div className="flex items-center gap-1 px-2 py-1.5 rounded-2xl bg-slate-900/[0.97] text-white border border-white/15 shadow-2xl overflow-x-auto no-scrollbar">
-            {toolbarPrefs.order
-              .filter((id) => !toolbarPrefs.hidden.includes(id))
-              .map((id) => {
-                const meta = TOOLBAR_META[id];
-                const btnBase = "h-9 px-2.5 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 cursor-pointer transition whitespace-nowrap";
+      {(() => {
+        const effZen = isTeacher ? focusZenMode : Boolean(teacherPresence?.focusZenMode);
+        const effView = isTeacher ? viewMode : Boolean(teacherPresence?.viewMode);
+        if (effZen || effView) return null;
 
-                if (id === "select") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => switchTool("select")} className={`${btnBase} ${tool === "select" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
-                      <MousePointer2 className="w-4 h-4 shrink-0" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "drawing") {
-                  const active = activePanel === "drawing" || (STROKE_TOOLS_SET.has(tool) && tool !== "eraser");
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      title="Tap to draw · Double-tap for pen styles & colors"
-                      onClick={() =>
-                        handleToolButtonTap(
-                          "drawing",
-                          () => {
-                            if (!STROKE_TOOLS_SET.has(tool) || tool === "eraser") {
-                              const restore = lastDrawToolRef.current && STROKE_TOOLS_SET.has(lastDrawToolRef.current) && lastDrawToolRef.current !== "eraser"
-                                ? lastDrawToolRef.current
-                                : "pen";
-                              switchTool(restore);
-                            }
-                            setActivePanel(null);
-                          },
-                          () => openOrTogglePanel("drawing")
-                        )
-                      }
-                      className={`${btnBase} ${active ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}
-                    >
-                      <Pen className="w-4 h-4 shrink-0" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "eraser") {
-                  const active = activePanel === "eraser" || tool === "eraser" || tool === "areaEraser";
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      title="Tap to erase · Double-tap for eraser options"
-                      onClick={() =>
-                        handleToolButtonTap(
-                          "eraser",
-                          () => {
-                            if (tool !== "eraser" && tool !== "areaEraser") switchTool("eraser");
-                            setActivePanel(null);
-                          },
-                          () => openOrTogglePanel("eraser")
-                        )
-                      }
-                      className={`${btnBase} ${active ? "bg-rose-600 text-white" : "text-slate-200 hover:bg-white/10"}`}
-                    >
-                      <Eraser className="w-4 h-4 shrink-0" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "undo") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} disabled={activePage.elements.length === 0} onClick={handleUndo} className={`${btnBase} text-slate-200 hover:bg-white/10 disabled:opacity-30`}>
-                      <Undo2 className="w-4 h-4 shrink-0" />
-                      <span className="hidden sm:inline">{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "redo") {
-                  return (
-                    <React.Fragment key={id}>
-                      <button type="button" title={meta.tooltip} disabled={(redoStack[activePage.id] || []).length === 0} onClick={handleRedo} className={`${btnBase} text-slate-200 hover:bg-white/10 disabled:opacity-30`}>
-                        <Redo2 className="w-4 h-4 shrink-0" />
+        const effTool = (isTeacher ? tool : teacherPresence?.activeTool || 'pen') as WhiteboardTool;
+        const effToolLow = effTool.toLowerCase();
+        const effPanel = (isTeacher ? activePanel || '' : teacherPresence?.activePanel || '').toLowerCase();
+        const effMenu = isTeacher ? openMenu : (teacherPresence?.activePanel === 'pages' ? 'pages' : null);
+        const effCalc = isTeacher ? showCalculator : Boolean(teacherPresence?.overlays?.calculator || teacherPresence?.overlays?.calculatorOpen);
+        const effTimer = isTeacher ? showTimer : Boolean(teacherPresence?.overlays?.timer);
+        const effSearch = isTeacher ? toolSearchOpen : (teacherPresence?.activePanel || '').toLowerCase() === 'search';
+        const effHasUndo = isTeacher ? activePage.elements.length > 0 : Boolean(teacherPresence?.hasUndo);
+        const effHasRedo = isTeacher ? (redoStack[activePage.id] || []).length > 0 : Boolean(teacherPresence?.hasRedo);
+        const effOrder =
+          !isTeacher && Array.isArray(teacherPresence?.toolbarOrder) && teacherPresence.toolbarOrder.length > 0
+            ? teacherPresence.toolbarOrder
+            : toolbarPrefs.order;
+        const effHidden =
+          !isTeacher && Array.isArray(teacherPresence?.toolbarHidden)
+            ? teacherPresence.toolbarHidden
+            : toolbarPrefs.hidden;
+
+        return (
+          <div
+            data-no-autohide
+            className={`absolute ${chromeVisible ? "bottom-[68px]" : "bottom-3"} left-1/2 -translate-x-1/2 z-30 max-w-[98vw] ${
+              isTeacher ? "pointer-events-auto" : "pointer-events-none select-none"
+            }`}
+            aria-label={isTeacher ? "Whiteboard toolbar" : "Teacher live toolbar mirror"}
+          >
+            <div className="flex items-center gap-0.5 sm:gap-1 px-1.5 sm:px-2 py-1.5 rounded-2xl bg-slate-900/[0.97] text-white border border-white/15 shadow-2xl overflow-x-auto no-scrollbar">
+              {effOrder
+                .filter((id) => !effHidden.includes(id))
+                .map((id) => {
+                  const meta = TOOLBAR_META[id];
+                  const btnBase = `h-9 px-2 sm:px-2.5 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 ${
+                    isTeacher ? "cursor-pointer" : ""
+                  } transition whitespace-nowrap`;
+
+                  if (id === "select") {
+                    return (
+                      <button key={id} type="button" title={meta.tooltip} onClick={() => isTeacher && switchTool("select")} className={`${btnBase} ${effToolLow === "select" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                        <MousePointer2 className="w-4 h-4 shrink-0" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "drawing") {
+                    const active =
+                      effPanel === "drawing" ||
+                      (STROKE_TOOLS_SET.has(effTool) && effToolLow !== "eraser" && effToolLow !== "areaeraser") ||
+                      ['pen', 'pencil', 'calligraphy', 'marker', 'brush', 'finepen', 'thickpen', 'highlighter', 'laser'].includes(effToolLow);
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        title="Tap to draw · Double-tap for pen styles & colors"
+                        onClick={() =>
+                          isTeacher &&
+                          handleToolButtonTap(
+                            "drawing",
+                            () => {
+                              if (!STROKE_TOOLS_SET.has(tool) || tool === "eraser") {
+                                const restore = lastDrawToolRef.current && STROKE_TOOLS_SET.has(lastDrawToolRef.current) && lastDrawToolRef.current !== "eraser"
+                                  ? lastDrawToolRef.current
+                                  : "pen";
+                                switchTool(restore);
+                              }
+                              setActivePanel(null);
+                            },
+                            () => openOrTogglePanel("drawing")
+                          )
+                        }
+                        className={`${btnBase} ${active ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}
+                      >
+                        <Pen className="w-4 h-4 shrink-0" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "eraser") {
+                    const active = effPanel === "eraser" || effToolLow === "eraser" || effToolLow === "areaeraser";
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        title="Tap to erase · Double-tap for eraser options"
+                        onClick={() =>
+                          isTeacher &&
+                          handleToolButtonTap(
+                            "eraser",
+                            () => {
+                              if (tool !== "eraser" && tool !== "areaEraser") switchTool("eraser");
+                              setActivePanel(null);
+                            },
+                            () => openOrTogglePanel("eraser")
+                          )
+                        }
+                        className={`${btnBase} ${active ? "bg-rose-600 text-white" : "text-slate-200 hover:bg-white/10"}`}
+                      >
+                        <Eraser className="w-4 h-4 shrink-0" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "undo") {
+                    return (
+                      <button key={id} type="button" title={meta.tooltip} disabled={!effHasUndo} onClick={() => isTeacher && handleUndo()} className={`${btnBase} text-slate-200 hover:bg-white/10 disabled:opacity-30`}>
+                        <Undo2 className="w-4 h-4 shrink-0" />
                         <span className="hidden sm:inline">{meta.shortLabel}</span>
                       </button>
-                      <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
-                    </React.Fragment>
-                  );
-                }
-                if (id === "geometry") {
-                  const active = activePanel === "geometry" || SHAPE_SET.has(tool) || tool === "compass";
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      title="Tap for last shape · Double-tap for all shapes & instruments"
-                      onClick={() =>
-                        handleToolButtonTap(
-                          "geometry",
-                          () => {
-                            switchTool(lastShapeVariant || "rect");
-                            setActivePanel(null);
-                          },
-                          () => openOrTogglePanel("geometry")
-                        )
-                      }
-                      className={`${btnBase} ${active ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}
-                    >
-                      <Shapes className="w-4 h-4 shrink-0" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "math") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("math")} className={`${btnBase} ${activePanel === "math" ? "bg-indigo-600 text-white" : "text-amber-300 hover:bg-white/10"}`}>
-                      <Sigma className="w-4 h-4 shrink-0" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "calculator") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => setShowCalculator((v) => !v)} className={`${btnBase} ${showCalculator ? "bg-cyan-600 text-white" : "text-cyan-300 hover:bg-white/10"}`}>
-                      <Calculator className="w-4 h-4 shrink-0" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "timer") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => setShowTimer((v) => !v)} className={`${btnBase} ${showTimer ? "bg-emerald-600 text-white" : "text-emerald-300 hover:bg-white/10"}`}>
-                      <Timer className="w-4 h-4 shrink-0" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "text") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => switchTool("text")} className={`${btnBase} ${tool === "text" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
-                      <Type className="w-4 h-4 shrink-0" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "insert") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("insert")} className={`${btnBase} ${activePanel === "insert" ? "bg-teal-600 text-white" : "text-teal-300 hover:bg-white/10"}`}>
-                      <Plus className="w-4 h-4 shrink-0" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "pages") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => setOpenMenu((m) => (m === "pages" ? null : "pages"))} className={`${btnBase} ${openMenu === "pages" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
-                      <Layers className="w-4 h-4 shrink-0" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "addPage") {
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      title={meta.tooltip}
-                      disabled={pages.length >= MAX_PAGES}
-                      onClick={handleAddPage}
-                      className={`${btnBase} bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40`}
-                    >
-                      <Plus className="w-4 h-4 shrink-0 stroke-[2.5]" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "enhancer") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("enhancer")} className={`${btnBase} ${activePanel === "enhancer" ? "bg-indigo-600 text-white" : "text-indigo-300 hover:bg-white/10"}`}>
-                      <Wand2 className="w-4 h-4 shrink-0" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "viewMode") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => setViewMode(true)} className={`${btnBase} text-slate-200 hover:bg-amber-500/20 hover:text-amber-200`}>
-                      <Eye className="w-4 h-4 shrink-0" />
-                      <span className="hidden sm:inline">{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "more") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("more")} className={`${btnBase} ${activePanel === "more" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
-                      <SlidersHorizontal className="w-4 h-4 shrink-0" />
-                      <span>{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                return null;
-              })}
+                    );
+                  }
+                  if (id === "redo") {
+                    return (
+                      <React.Fragment key={id}>
+                        <button type="button" title={meta.tooltip} disabled={!effHasRedo} onClick={() => isTeacher && handleRedo()} className={`${btnBase} text-slate-200 hover:bg-white/10 disabled:opacity-30`}>
+                          <Redo2 className="w-4 h-4 shrink-0" />
+                          <span className="hidden sm:inline">{meta.shortLabel}</span>
+                        </button>
+                        <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
+                      </React.Fragment>
+                    );
+                  }
+                  if (id === "geometry") {
+                    const active =
+                      effPanel === "geometry" ||
+                      effPanel === "shapes" ||
+                      SHAPE_SET.has(effTool) ||
+                      effToolLow === "compass" ||
+                      (!isTeacher && Boolean(teacherPresence?.overlays?.ruler || teacherPresence?.overlays?.protractor || teacherPresence?.overlays?.setSquare));
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        title="Tap for last shape · Double-tap for all shapes & instruments"
+                        onClick={() =>
+                          isTeacher &&
+                          handleToolButtonTap(
+                            "geometry",
+                            () => {
+                              switchTool(lastShapeVariant || "rect");
+                              setActivePanel(null);
+                            },
+                            () => openOrTogglePanel("geometry")
+                          )
+                        }
+                        className={`${btnBase} ${active ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}
+                      >
+                        <Shapes className="w-4 h-4 shrink-0" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "math") {
+                    return (
+                      <button key={id} type="button" title={meta.tooltip} onClick={() => isTeacher && openOrTogglePanel("math")} className={`${btnBase} ${effPanel === "math" ? "bg-indigo-600 text-white" : "text-amber-300 hover:bg-white/10"}`}>
+                        <Sigma className="w-4 h-4 shrink-0" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "calculator") {
+                    return (
+                      <button key={id} type="button" title={meta.tooltip} onClick={() => isTeacher && setShowCalculator((v) => !v)} className={`${btnBase} ${effCalc ? "bg-cyan-600 text-white" : "text-cyan-300 hover:bg-white/10"}`}>
+                        <Calculator className="w-4 h-4 shrink-0" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "timer") {
+                    return (
+                      <button key={id} type="button" title={meta.tooltip} onClick={() => isTeacher && setShowTimer((v) => !v)} className={`${btnBase} ${effTimer ? "bg-emerald-600 text-white" : "text-emerald-300 hover:bg-white/10"}`}>
+                        <Timer className="w-4 h-4 shrink-0" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "text") {
+                    return (
+                      <button key={id} type="button" title={meta.tooltip} onClick={() => isTeacher && switchTool("text")} className={`${btnBase} ${effToolLow === "text" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                        <Type className="w-4 h-4 shrink-0" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "insert") {
+                    return (
+                      <button key={id} type="button" title={meta.tooltip} onClick={() => isTeacher && openOrTogglePanel("insert")} className={`${btnBase} ${effPanel === "insert" ? "bg-teal-600 text-white" : "text-teal-300 hover:bg-white/10"}`}>
+                        <Plus className="w-4 h-4 shrink-0" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "pages") {
+                    return (
+                      <button key={id} type="button" title={meta.tooltip} onClick={() => isTeacher && setOpenMenu((m) => (m === "pages" ? null : "pages"))} className={`${btnBase} ${effMenu === "pages" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                        <Layers className="w-4 h-4 shrink-0" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "addPage") {
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        title={meta.tooltip}
+                        disabled={isTeacher ? pages.length >= MAX_PAGES : false}
+                        onClick={() => isTeacher && handleAddPage()}
+                        className={`${btnBase} bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40`}
+                      >
+                        <Plus className="w-4 h-4 shrink-0 stroke-[2.5]" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "enhancer") {
+                    return (
+                      <button key={id} type="button" title={meta.tooltip} onClick={() => isTeacher && openOrTogglePanel("enhancer")} className={`${btnBase} ${effPanel === "enhancer" ? "bg-indigo-600 text-white" : "text-indigo-300 hover:bg-white/10"}`}>
+                        <Wand2 className="w-4 h-4 shrink-0" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "viewMode") {
+                    return (
+                      <button key={id} type="button" title={meta.tooltip} onClick={() => isTeacher && setViewMode(true)} className={`${btnBase} text-slate-200 hover:bg-amber-500/20 hover:text-amber-200`}>
+                        <Eye className="w-4 h-4 shrink-0" />
+                        <span className="hidden sm:inline">{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  if (id === "more") {
+                    return (
+                      <button key={id} type="button" title={meta.tooltip} onClick={() => isTeacher && openOrTogglePanel("more")} className={`${btnBase} ${effPanel === "more" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                        <SlidersHorizontal className="w-4 h-4 shrink-0" />
+                        <span>{meta.shortLabel}</span>
+                      </button>
+                    );
+                  }
+                  return null;
+                })}
 
-            <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
+              <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
 
-            <button type="button" title="Layers & Object Properties" onClick={() => openOrTogglePanel("layers")} className={`h-9 px-2.5 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 cursor-pointer whitespace-nowrap ${activePanel === "layers" ? "bg-purple-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
-              <Layers className="w-4 h-4 shrink-0" />
-              <span className="hidden sm:inline">Layers</span>
-            </button>
+              <button type="button" title="Layers & Object Properties" onClick={() => isTeacher && openOrTogglePanel("layers")} className={`h-9 px-2 sm:px-2.5 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 ${isTeacher ? "cursor-pointer" : ""} whitespace-nowrap ${effPanel === "layers" ? "bg-purple-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+                <Layers className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">Layers</span>
+              </button>
 
-            <button type="button" title="Search any tool, shape, formula or command" onClick={() => { setToolSearchOpen((v) => !v); setToolSearchQuery(""); }} className={`h-9 px-2.5 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 cursor-pointer whitespace-nowrap ${toolSearchOpen ? "bg-sky-600 text-white" : "text-sky-300 hover:bg-white/10"}`}>
-              <SearchIcon className="w-4 h-4 shrink-0" />
-              <span className="hidden sm:inline">Search</span>
-            </button>
+              <button type="button" title="Search any tool, shape, formula or command" onClick={() => isTeacher && (setToolSearchOpen((v) => !v), setToolSearchQuery(""))} className={`h-9 px-2 sm:px-2.5 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 ${isTeacher ? "cursor-pointer" : ""} whitespace-nowrap ${effSearch ? "bg-sky-600 text-white" : "text-sky-300 hover:bg-white/10"}`}>
+                <SearchIcon className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">Search</span>
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Universal Tool Search Popover */}
       {isTeacher && toolSearchOpen && !viewMode && (

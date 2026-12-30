@@ -496,6 +496,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const dvrFetchSeqRef = useRef<number>(0);
   const dvrAbortRef = useRef<AbortController | null>(null);
   const dvrLastWbTsRef = useRef<number>(-1);
+  const dvrSeekDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dvrLastSeekSaveRef = useRef<number>(0);
   const mainStageRef = useRef<HTMLDivElement | null>(null);
 
   // Exit notices (replaces window.alert)
@@ -833,6 +835,39 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           }
         }
         setClassroomData((prev) => ({ ...prev, ...signal.payload }));
+      } else if (signal.type === 'poll_updated' && signal.payload?.poll?.id) {
+        const incoming = signal.payload.poll as LivePoll;
+        setPolls((prev) => {
+          const rest = prev.filter((p) => p.id !== incoming.id);
+          return [incoming, ...rest].sort(
+            (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+          );
+        });
+      } else if (signal.type === 'poll_deleted' && signal.payload?.pollId) {
+        const pid = String(signal.payload.pollId);
+        setPolls((prev) => prev.filter((p) => p.id !== pid));
+      } else if (signal.type === 'poll_voted' && signal.payload?.pollId && signal.payload?.userId) {
+        const { pollId, userId, value, meta } = signal.payload as {
+          pollId: string;
+          userId: string;
+          value: string;
+          meta?: { name: string; timeMs: number; answeredAt: string };
+        };
+        setPolls((prev) =>
+          prev.map((p) => {
+            if (p.id !== pollId) return p;
+            const nextResponses = { ...(p.responses || {}) };
+            const nextMeta = { ...(p.responseMeta || {}) };
+            if (!value) {
+              delete nextResponses[userId];
+              delete nextMeta[userId];
+            } else {
+              nextResponses[userId] = value;
+              if (meta) nextMeta[userId] = meta;
+            }
+            return { ...p, responses: nextResponses, responseMeta: nextMeta };
+          })
+        );
       } else if (signal.type === 'remove_participant' && signal.targetUserId === currentUid && !isTeacher) {
         setExitNotice({
           title: 'Removed from Classroom',
@@ -1183,13 +1218,97 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     const unsubPolls = onSnapshot(
       query(collection(db, 'liveClasses', liveClass.id, 'polls'), limit(60)),
       (snap) => {
-        const list = snap.docs
+        const fsList = snap.docs
           .map((d) => ({ id: d.id, ...d.data() } as LivePoll))
           .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-        setPolls(list);
+        if (fsList.length === 0) return;
+        setPolls((prev) => {
+          const merged = new Map<string, LivePoll>();
+          for (const p of prev) merged.set(p.id, p);
+          for (const p of fsList) {
+            const existing = merged.get(p.id);
+            if (!existing) {
+              merged.set(p.id, p);
+            } else {
+              merged.set(p.id, {
+                ...existing,
+                ...p,
+                responses: { ...(existing.responses || {}), ...(p.responses || {}) },
+                responseMeta: { ...(existing.responseMeta || {}), ...(p.responseMeta || {}) },
+              });
+            }
+          }
+          return Array.from(merged.values()).sort(
+            (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+          );
+        });
       },
       () => {}
     );
+
+    // Server-backed hydration for teachingMode & polls (guarantees sync for access-code sessions too)
+    const hydrateClassAndPolls = () => {
+      const token = localStorage.getItem('edunova_session_token') || '';
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      };
+      void fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/polls`, { headers })
+        .then((res) => {
+          const ct = res.headers.get('content-type') || '';
+          return res.ok && ct.includes('application/json') ? res.json() : null;
+        })
+        .then((data) => {
+          if (!data?.polls || !Array.isArray(data.polls)) return;
+          const srvPolls = data.polls as LivePoll[];
+          if (srvPolls.length === 0) return;
+          setPolls((prev) => {
+            const merged = new Map<string, LivePoll>();
+            for (const p of prev) merged.set(p.id, p);
+            for (const p of srvPolls) {
+              const existing = merged.get(p.id);
+              merged.set(
+                p.id,
+                existing
+                  ? {
+                      ...existing,
+                      ...p,
+                      responses: { ...(existing.responses || {}), ...(p.responses || {}) },
+                      responseMeta: { ...(existing.responseMeta || {}), ...(p.responseMeta || {}) },
+                    }
+                  : p
+              );
+            }
+            return Array.from(merged.values()).sort(
+              (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+            );
+          });
+        })
+        .catch(() => {});
+
+      void fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}`, { headers })
+        .then((res) => {
+          const ct = res.headers.get('content-type') || '';
+          return res.ok && ct.includes('application/json') ? res.json() : null;
+        })
+        .then((data) => {
+          const remoteMode = data?.liveClass?.teachingMode;
+          if (
+            typeof remoteMode === 'string' &&
+            ['camera', 'whiteboard', 'screen', 'presentation', 'audio-only'].includes(remoteMode)
+          ) {
+            setClassroomData((prev) =>
+              (prev as { teachingMode?: TeachingMode }).teachingMode === remoteMode
+                ? prev
+                : ({ ...prev, teachingMode: remoteMode as TeachingMode } as LiveClass)
+            );
+          }
+        })
+        .catch(() => {});
+    };
+
+    hydrateClassAndPolls();
+    const pollSyncTimer = setInterval(hydrateClassAndPolls, 6000);
 
     const unsubRes = onSnapshot(
       query(collection(db, 'liveClasses', liveClass.id, 'resources'), limit(60)),
@@ -1257,6 +1376,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         );
 
     return () => {
+      clearInterval(pollSyncTimer);
       unsubClass();
       unsubMsgs();
       unsubQs();
@@ -2358,22 +2478,54 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         ...(replyMeta?.replyToId ? replyMeta : {}),
       };
 
-      // Write directly to Firestore immediately (ZERO blocking on HTTP server round-trip!)
-      setDoc(doc(db, 'liveClasses', liveClass.id, 'messages', confirmed.id), confirmed, {
-        merge: true,
-      })
-        .then(() => {
-          setPendingMessages((prev) => prev.filter((m) => m.id !== tempId));
-        })
-        .catch(() => {
-          const reason = 'Could not send. Tap Retry.';
+      // Dual-channel send: Firestore + authoritative server API (+ instant LiveKit DataChannel).
+      // Only show "Could not send" if BOTH Firestore AND the server fail!
+      let settledOk = false;
+      let fsDone = false;
+      let srvDone = false;
+      let fsFailed = false;
+      let srvFailed = false;
+      let srvBlockMsg = '';
+      let broadcasted = false;
+
+      const markDelivered = () => {
+        if (settledOk) return;
+        settledOk = true;
+        setChatError(null);
+        setPendingMessages((prev) => prev.filter((m) => m.id !== tempId));
+        setServerMessages((prev) =>
+          prev.some((m) => m.id === confirmed.id) ? prev : [...prev.slice(-299), confirmed]
+        );
+        if (!broadcasted) {
+          broadcasted = true;
+          void media.sendSignal('chat_message', confirmed).catch(() => {});
+        }
+      };
+
+      const checkBothFailed = () => {
+        if (settledOk) return;
+        if (fsDone && srvDone && fsFailed && srvFailed) {
+          const reason = srvBlockMsg || 'Could not send. Tap Retry.';
           setChatError(reason);
           setPendingMessages((prev) =>
             prev.map((m) => (m.id === tempId ? { ...m, status: 'failed', error: reason } : m))
           );
+        }
+      };
+
+      setDoc(doc(db, 'liveClasses', liveClass.id, 'messages', confirmed.id), confirmed, {
+        merge: true,
+      })
+        .then(() => {
+          fsDone = true;
+          markDelivered();
+        })
+        .catch(() => {
+          fsDone = true;
+          fsFailed = true;
+          checkBothFailed();
         });
 
-      // Fire-and-forget server moderation mirror in background so UI never waits!
       const token = localStorage.getItem('edunova_session_token') || '';
       void fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/chat`, {
         method: 'POST',
@@ -2395,7 +2547,31 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           isMutedUser,
           ...(replyMeta?.replyToId ? replyMeta : {}),
         }),
-      }).catch(() => {});
+      })
+        .then(async (res) => {
+          srvDone = true;
+          if (res.ok) {
+            markDelivered();
+          } else {
+            srvFailed = true;
+            if (res.status === 403 || res.status === 429) {
+              try {
+                const body = await res.json();
+                if (body?.error && typeof body.error === 'string') {
+                  srvBlockMsg = body.error;
+                }
+              } catch {
+                // ignore JSON parse error
+              }
+            }
+            checkBothFailed();
+          }
+        })
+        .catch(() => {
+          srvDone = true;
+          srvFailed = true;
+          checkBothFailed();
+        });
     },
     [
       isTeacher,
@@ -2405,6 +2581,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       currentDisplayName,
       liveClass.id,
       relayRoomId,
+      media.sendSignal,
     ]
   );
 
@@ -3060,6 +3237,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   }, [isOpen, dvrBehindLive, dvrCursorTs, persistDvrProgress, stopDvrAudio]);
 
   const handleDvrGoLive = useCallback(() => {
+    if (dvrSeekDebounceRef.current) {
+      clearTimeout(dvrSeekDebounceRef.current);
+      dvrSeekDebounceRef.current = null;
+    }
     stopDvrAudio();
     setDvrBehindLive(false);
     setDvrPaused(false);
@@ -3101,8 +3282,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       setDvrBehindLive(true);
       setDvrBarVisible(true);
       if (dvrServerMode) {
-        void loadServerDvrAtTs(clamped, !dvrPaused, dvrSpeed);
-        void persistDvrProgress(clamped);
+        if (dvrSeekDebounceRef.current) clearTimeout(dvrSeekDebounceRef.current);
+        dvrSeekDebounceRef.current = setTimeout(() => {
+          void loadServerDvrAtTs(clamped, !dvrPaused, dvrSpeed);
+        }, 90);
+        const nowMs = Date.now();
+        if (nowMs - dvrLastSeekSaveRef.current >= 5000) {
+          dvrLastSeekSaveRef.current = nowMs;
+          void persistDvrProgress(clamped);
+        }
       } else {
         setDvrActiveFrame(findDvrFrameAt(clamped));
       }
@@ -3553,31 +3741,56 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         2200
       );
 
-      setDoc(
+      const pollDocPayload = {
+        id: pollId,
+        classId: liveClass.id,
+        question: payload.question,
+        pollType: payload.pollType,
+        options: formattedOptions,
+        correctOptionId,
+        correctOptionIds,
+        timeLimitSeconds: payload.durationSec,
+        expiresAt,
+        status: optimisticPoll.status,
+        responses: optimisticPoll.responses,
+        responseMeta: optimisticPoll.responseMeta || {},
+        createdAt: optimisticPoll.createdAt,
+      };
+
+      // Instant LiveKit DataChannel broadcast to all students
+      void media.sendSignal('poll_updated', { poll: optimisticPoll }).catch(() => {});
+
+      const token = localStorage.getItem('edunova_session_token') || '';
+      const fsPromise = setDoc(
         doc(db, 'liveClasses', liveClass.id, 'polls', pollId),
-        {
-          classId: liveClass.id,
-          question: payload.question,
-          pollType: payload.pollType,
-          options: formattedOptions,
-          correctOptionId,
-          correctOptionIds,
-          timeLimitSeconds: payload.durationSec,
-          expiresAt,
-          status: optimisticPoll.status,
-          responses: optimisticPoll.responses,
-          createdAt: optimisticPoll.createdAt,
-        },
+        pollDocPayload,
         { merge: true }
-      ).catch((err) => {
-        console.warn('Poll sync failed:', err);
-        if (!isEditing) {
-          setPolls((prev) => prev.filter((p) => p.id !== pollId));
+      )
+        .then(() => true)
+        .catch(() => false);
+
+      const srvPromise = fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/polls`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(pollDocPayload),
+      })
+        .then((res) => res.ok)
+        .catch(() => false);
+
+      void Promise.all([fsPromise, srvPromise]).then(([fsOk, srvOk]) => {
+        if (!fsOk && !srvOk) {
+          if (!isEditing) {
+            setPolls((prev) => prev.filter((p) => p.id !== pollId));
+          }
+          showToast('Could not sync poll to server. Check connection.', 'error', 3200);
         }
-        showToast('Could not sync poll to server. Check connection.', 'error', 3200);
       });
     },
-    [isTeacher, liveClass.id, polls, showToast]
+    [isTeacher, liveClass.id, polls, showToast, media.sendSignal]
   );
 
   const handleDeletePoll = useCallback(
@@ -3587,14 +3800,28 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       setPolls((prev) => prev.filter((p) => p.id !== pollId));
       setPendingDeletePollId(null);
       showToast('Poll deleted.', 'info', 2000);
-      try {
-        await deleteDoc(doc(db, 'liveClasses', liveClass.id, 'polls', pollId));
-      } catch {
+      void media.sendSignal('poll_deleted', { pollId }).catch(() => {});
+      const token = localStorage.getItem('edunova_session_token') || '';
+      const [fsOk, srvOk] = await Promise.all([
+        deleteDoc(doc(db, 'liveClasses', liveClass.id, 'polls', pollId))
+          .then(() => true)
+          .catch(() => false),
+        fetch(
+          `/api/live/classes/${encodeURIComponent(liveClass.id)}/polls/${encodeURIComponent(pollId)}`,
+          {
+            method: 'DELETE',
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+          }
+        )
+          .then((res) => res.ok)
+          .catch(() => false),
+      ]);
+      if (!fsOk && !srvOk) {
         setPolls(backup);
         showToast('Could not delete poll.', 'error', 2600);
       }
     },
-    [isTeacher, liveClass.id, polls, showToast]
+    [isTeacher, liveClass.id, polls, showToast, media.sendSignal]
   );
 
   const handleVotePoll = async (poll: LivePoll, optionId: string) => {
@@ -3644,8 +3871,18 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     if (!isTeacher && poll.pollType !== 'multiple') {
       showToast('Vote submitted! Waiting for teacher to reveal result.', 'success', 2000);
     }
-    try {
-      await setDoc(
+    void media
+      .sendSignal('poll_voted', {
+        pollId: poll.id,
+        userId: currentUid,
+        value: nextVal,
+        meta: nextVal ? nextMetaEntry : undefined,
+      })
+      .catch(() => {});
+
+    const token = localStorage.getItem('edunova_session_token') || '';
+    const [fsOk, srvOk] = await Promise.all([
+      setDoc(
         doc(db, 'liveClasses', liveClass.id, 'polls', poll.id),
         nextVal
           ? {
@@ -3657,8 +3894,28 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               responseMeta: { [currentUid]: deleteField() },
             },
         { merge: true }
-      );
-    } catch {
+      )
+        .then(() => true)
+        .catch(() => false),
+      fetch(
+        `/api/live/classes/${encodeURIComponent(liveClass.id)}/polls/${encodeURIComponent(poll.id)}/vote`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            userId: currentUid,
+            value: nextVal,
+            meta: nextVal ? nextMetaEntry : undefined,
+          }),
+        }
+      )
+        .then((res) => res.ok)
+        .catch(() => false),
+    ]);
+    if (!fsOk && !srvOk) {
       setPolls((prev) =>
         prev.map((p) => (p.id === poll.id ? { ...p, responses: prevResponses, responseMeta: prevMeta } : p))
       );
@@ -3669,6 +3926,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const handleEndPoll = async (pollId: string, correctOptionId?: string | null) => {
     if (!isTeacher) return;
     const endedAt = new Date().toISOString();
+    const current = polls.find((p) => p.id === pollId);
+    const updatedPoll: LivePoll | null = current
+      ? { ...current, status: 'ended', correctOptionId: correctOptionId || null, endedAt }
+      : null;
     // Instant optimistic close
     setPolls((prev) =>
       prev.map((p) =>
@@ -3682,19 +3943,46 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       'success',
       2400
     );
-    try {
-      await updateDoc(doc(db, 'liveClasses', liveClass.id, 'polls', pollId), {
+    if (updatedPoll) {
+      void media.sendSignal('poll_updated', { poll: updatedPoll }).catch(() => {});
+    }
+    const token = localStorage.getItem('edunova_session_token') || '';
+    const [fsOk, srvOk] = await Promise.all([
+      updateDoc(doc(db, 'liveClasses', liveClass.id, 'polls', pollId), {
         status: 'ended',
         correctOptionId: correctOptionId || null,
         endedAt,
-      });
-    } catch {
+      })
+        .then(() => true)
+        .catch(() => false),
+      fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/polls`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          ...(updatedPoll || {}),
+          id: pollId,
+          status: 'ended',
+          correctOptionId: correctOptionId || null,
+          endedAt,
+        }),
+      })
+        .then((res) => res.ok)
+        .catch(() => false),
+    ]);
+    if (!fsOk && !srvOk) {
       showToast('Could not update poll.', 'error');
     }
   };
 
   const handleRevealPollAnswer = async (pollId: string, correctOptionId: string) => {
     if (!isTeacher) return;
+    const current = polls.find((p) => p.id === pollId);
+    const updatedPoll: LivePoll | null = current
+      ? { ...current, status: 'ended', correctOptionId }
+      : null;
     // Instant optimistic reveal
     setPolls((prev) =>
       prev.map((p) => (p.id === pollId ? { ...p, status: 'ended', correctOptionId } : p))
@@ -3702,12 +3990,34 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     setEndingPollId(null);
     setEndingPollCorrectId(null);
     showToast('Correct answer revealed to students!', 'success', 2400);
-    try {
-      await updateDoc(doc(db, 'liveClasses', liveClass.id, 'polls', pollId), {
+    if (updatedPoll) {
+      void media.sendSignal('poll_updated', { poll: updatedPoll }).catch(() => {});
+    }
+    const token = localStorage.getItem('edunova_session_token') || '';
+    const [fsOk, srvOk] = await Promise.all([
+      updateDoc(doc(db, 'liveClasses', liveClass.id, 'polls', pollId), {
         correctOptionId,
         status: 'ended',
-      });
-    } catch {
+      })
+        .then(() => true)
+        .catch(() => false),
+      fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/polls`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          ...(updatedPoll || {}),
+          id: pollId,
+          correctOptionId,
+          status: 'ended',
+        }),
+      })
+        .then((res) => res.ok)
+        .catch(() => false),
+    ]);
+    if (!fsOk && !srvOk) {
       showToast('Could not mark correct answer.', 'error');
     }
   };
@@ -4300,15 +4610,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     };
 
     drawLoop();
-    const timer = setInterval(drawLoop, 42); // smooth 24fps capture
+    const timer = setInterval(drawLoop, 50); // smooth 20fps capture across all devices
 
-    const outputStream = canvas.captureStream(24);
+    const outputStream = canvas.captureStream(20);
 
     // Rock-solid recording audio pipeline:
-    // 1) If AudioContext is already 'running', mix mic (+ optional screen audio) seamlessly across mid-class mute/unmute/device swaps.
-    // 2) If AudioContext is 'suspended' (e.g. auto-record before first user gesture on Chrome/Safari/WebView),
-    //    attach a CLONED live mic track DIRECTLY — hardware track clones NEVER suspend under autoplay policies!
-    //    AND hot-swap the clone whenever the teacher enables or switches their microphone mid-recording!
+    // 1) Prefer direct hardware track clone whenever there is NO screen audio to mix:
+    //    zero AudioContext suspension, zero resampling crackle, crystal-clear 1:1 teacher voice!
+    // 2) Only create AudioContext when mixing mic + screen audio OR to hold an audio header while waiting for mic.
     let audioCtx: AudioContext | null = null;
     let audioDest: MediaStreamAudioDestinationNode | null = null;
     let audioGain: GainNode | null = null;
@@ -4332,19 +4641,21 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     const rawScreenAudioTrack =
       liveScreenStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
 
-    const AC = window.AudioContext || (window as any).webkitAudioContext;
-    if (AC) {
-      try {
-        audioCtx = new AC();
-        if (audioCtx.state === 'suspended') {
-          audioCtx.resume().catch(() => {});
+    const useDirectClone = Boolean(rawMicTrack && !rawScreenAudioTrack);
+
+    if (!useDirectClone) {
+      const AC = window.AudioContext || (window as any).webkitAudioContext;
+      if (AC) {
+        try {
+          audioCtx = new AC();
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => {});
+          }
+        } catch {
+          audioCtx = null;
         }
-      } catch {
-        audioCtx = null;
       }
     }
-
-    const useDirectClone = Boolean((rawMicTrack || rawScreenAudioTrack) && (!audioCtx || audioCtx.state !== 'running'));
 
     const attachClonedTrack = (sourceTrack: MediaStreamTrack) => {
       try {
@@ -4424,16 +4735,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       }
     };
 
-    if (useDirectClone) {
-      if (rawMicTrack) {
-        attachClonedTrack(rawMicTrack);
-      } else if (rawScreenAudioTrack) {
-        attachClonedTrack(rawScreenAudioTrack);
-      }
-      if (audioCtx) {
-        audioCtx.close().catch(() => {});
-        audioCtx = null;
-      }
+    if (useDirectClone && rawMicTrack) {
+      attachClonedTrack(rawMicTrack);
     }
 
     if (!hasAudioTrack && audioCtx) {
@@ -4448,6 +4751,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         if (rawMicTrack) {
           try {
             clonedMicTrack = rawMicTrack.clone();
+            clonedMicTrack.enabled = Boolean(liveMicEnabledRef.current);
             outputStream.addTrack(clonedMicTrack);
             hasAudioTrack = true;
           } catch {
@@ -4464,6 +4768,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         // ignore
       }
     }
+
+    console.info('[Recording][Audio]', {
+      mode: useDirectClone ? 'direct-clone' : audioCtx ? `audio-ctx:${audioCtx.state}` : 'none',
+      hasAudioTrack,
+      rawMicLive: Boolean(rawMicTrack),
+      micEnabled: Boolean(liveMicEnabledRef.current),
+      outputAudioTracks: outputStream.getAudioTracks().length,
+    });
 
     window.addEventListener('pointerdown', resumeAudioCtx, { passive: true });
     window.addEventListener('keydown', resumeAudioCtx, { passive: true });
@@ -4741,6 +5053,24 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     if (!isTeacher) return;
     const safeMode: TeachingMode = mode === 'screen' ? 'camera' : mode;
     setTeachingMode(safeMode);
+    setClassroomData((prev) => ({ ...prev, teachingMode: safeMode }));
+
+    // 1. Instant LiveKit DataChannel broadcast (zero latency!)
+    void media.sendSignal('class_state_changed', { teachingMode: safeMode }).catch(() => {});
+
+    // 2. Authoritative server API fallback (for access-code sessions & late joiners!)
+    const token = localStorage.getItem('edunova_session_token') || '';
+    void fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/state`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ teachingMode: safeMode }),
+    }).catch(() => {});
+
+    // 3. Firestore persistence
     setDoc(
       doc(db, 'liveClasses', liveClass.id),
       {
@@ -4749,6 +5079,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       },
       { merge: true }
     ).catch(() => {});
+
     if (safeMode === 'audio-only' && media.cameraEnabled) {
       await media.toggleCamera();
     }

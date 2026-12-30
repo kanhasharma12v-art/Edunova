@@ -1945,6 +1945,65 @@ app.get('/api/library/sync', (_req: Request, res: Response) => {
   });
 });
 
+app.post('/api/library/bulk-sync', (req: Request, res: Response) => {
+  if (!requireLibraryEditor(req, res)) return;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const deletedSet = new Set<string>(libraryStore.deletedIds || []);
+  let changed = false;
+
+  const mergeCollection = (target: any[], incoming: unknown, nameKey?: string) => {
+    if (!Array.isArray(incoming)) return 0;
+    let updated = 0;
+    for (const raw of incoming.slice(0, 500)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = stripUndefinedFields(raw as Record<string, any>);
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      if (!id || !isSafeLibraryId(id) || deletedSet.has(id)) continue;
+      if (nameKey && (typeof item[nameKey] !== 'string' || !item[nameKey].trim())) continue;
+      const idx = target.findIndex((x) => x.id === id);
+      if (idx < 0) {
+        target.push(item);
+        updated++;
+        changed = true;
+      } else {
+        const prevTs = new Date(target[idx]?.updatedAt || target[idx]?.createdAt || 0).getTime();
+        const nextTs = new Date(item.updatedAt || item.createdAt || 0).getTime();
+        if (nextTs > prevTs) {
+          target[idx] = { ...target[idx], ...item };
+          updated++;
+          changed = true;
+        }
+      }
+    }
+    return updated;
+  };
+
+  const addedSubjects = mergeCollection(libraryStore.subjectFolders, body.subjectFolders, 'name');
+  const addedChapters = mergeCollection(libraryStore.chapterFolders, body.chapterFolders, 'name');
+  const addedMaterials = mergeCollection(libraryStore.materials, body.materials, 'title');
+  const addedQuizzes = mergeCollection(libraryStore.quizzes, body.quizzes, 'title');
+
+  if (changed) {
+    savePersistedLibrary();
+  }
+  return res.json({
+    ok: true,
+    changed,
+    synced: {
+      subjectFolders: addedSubjects,
+      chapterFolders: addedChapters,
+      materials: addedMaterials,
+      quizzes: addedQuizzes,
+    },
+    counts: {
+      subjectFolders: libraryStore.subjectFolders.length,
+      chapterFolders: libraryStore.chapterFolders.length,
+      materials: libraryStore.materials.length,
+      quizzes: libraryStore.quizzes.length,
+    },
+  });
+});
+
 app.post('/api/library/materials', (req: Request, res: Response) => {
   if (!requireLibraryEditor(req, res)) return;
   const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -2726,6 +2785,98 @@ app.post('/api/live/classes/:classId/state', (req: Request, res: Response) => {
   savePersistedLiveClasses();
   void cacheService.invalidatePrefix('live:classes:');
   return res.json({ ok: true, state: patch });
+});
+
+// 3a-ii. Real-Time Live Polls Fallback/Sync API (authoritative for access-code teacher & student sessions)
+const classPollsMap = new Map<string, Map<string, any>>();
+
+app.get('/api/live/classes/:classId/polls', (req: Request, res: Response) => {
+  const classId = String(req.params.classId || '').trim();
+  if (!classId || !isSafeLibraryId(classId)) return res.status(400).json({ error: 'Invalid classId.' });
+  const map = classPollsMap.get(classId);
+  const polls = map
+    ? Array.from(map.values()).sort(
+        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+      )
+    : [];
+  return res.json({ polls });
+});
+
+app.post('/api/live/classes/:classId/polls', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'teacher' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Only instructors or admins can manage polls.' });
+  }
+  const classId = String(req.params.classId || '').trim();
+  if (!classId || !isSafeLibraryId(classId)) return res.status(400).json({ error: 'Invalid classId.' });
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const pollId = String(body.id || '').trim();
+  if (!pollId || !isSafeLibraryId(pollId)) return res.status(400).json({ error: 'Invalid pollId.' });
+  let map = classPollsMap.get(classId);
+  if (!map) {
+    map = new Map();
+    classPollsMap.set(classId, map);
+  }
+  const existing = map.get(pollId) || {};
+  const nextPoll = {
+    ...existing,
+    ...body,
+    id: pollId,
+    classId,
+    responses: body.responses || existing.responses || {},
+    responseMeta: body.responseMeta || existing.responseMeta || {},
+  };
+  map.set(pollId, nextPoll);
+  return res.json({ ok: true, poll: nextPoll });
+});
+
+app.post('/api/live/classes/:classId/polls/:pollId/vote', (req: Request, res: Response) => {
+  const classId = String(req.params.classId || '').trim();
+  const pollId = String(req.params.pollId || '').trim();
+  if (!classId || !pollId || !isSafeLibraryId(classId) || !isSafeLibraryId(pollId)) {
+    return res.status(400).json({ error: 'Invalid IDs.' });
+  }
+  const map = classPollsMap.get(classId);
+  const poll = map?.get(pollId);
+  if (!poll) return res.status(404).json({ error: 'Poll not found.' });
+  if (poll.status === 'ended') return res.status(409).json({ error: 'Poll has ended.' });
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(body.userId || '').trim();
+  if (!userId || userId.length > 128) return res.status(400).json({ error: 'Invalid userId.' });
+  const responses = { ...(poll.responses || {}) };
+  const responseMeta = { ...(poll.responseMeta || {}) };
+  if (poll.pollType !== 'multiple' && responses[userId]) {
+    return res.status(409).json({ error: 'Already voted.' });
+  }
+  const value = typeof body.value === 'string' ? body.value.slice(0, 256) : '';
+  if (!value) {
+    delete responses[userId];
+    delete responseMeta[userId];
+  } else {
+    responses[userId] = value;
+    if (body.meta && typeof body.meta === 'object') {
+      responseMeta[userId] = {
+        name: String(body.meta.name || 'Student').slice(0, 80),
+        timeMs: Number(body.meta.timeMs || 0),
+        answeredAt: String(body.meta.answeredAt || new Date().toISOString()).slice(0, 40),
+      };
+    }
+  }
+  const updated = { ...poll, responses, responseMeta };
+  map!.set(pollId, updated);
+  return res.json({ ok: true, poll: updated });
+});
+
+app.delete('/api/live/classes/:classId/polls/:pollId', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'teacher' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Only instructors or admins can delete polls.' });
+  }
+  const classId = String(req.params.classId || '').trim();
+  const pollId = String(req.params.pollId || '').trim();
+  const map = classPollsMap.get(classId);
+  if (map) map.delete(pollId);
+  return res.json({ ok: true });
 });
 
 // 3b. Real-Time Validated Live Class Chat (Anti-spam, rate limit, duplicate check, slow mode, dual-channel broadcast)

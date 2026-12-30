@@ -577,6 +577,8 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     return { pct, sec: dur > 0 ? pct * dur : 0, dur };
   };
 
+  const pendingScrubSecRef = useRef<number | null>(null);
+
   const handleScrubberPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
     const el = e.currentTarget;
@@ -588,7 +590,10 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     const { pct, sec, dur } = computeScrubFromClientX(e.clientX, el);
     setHoverPct(pct * 100);
     setHoverTime(dur > 0 ? sec : null);
-    if (dur > 0) seekTo(sec);
+    if (dur > 0) {
+      pendingScrubSecRef.current = sec;
+      setCurrentTime(sec);
+    }
     revealControls();
   };
 
@@ -598,7 +603,8 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     setHoverPct(pct * 100);
     setHoverTime(dur > 0 ? sec : null);
     if (isDraggingScrubRef.current && dur > 0) {
-      seekTo(sec);
+      pendingScrubSecRef.current = sec;
+      setCurrentTime(sec);
     }
   };
 
@@ -610,6 +616,11 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {}
+      if (pendingScrubSecRef.current !== null) {
+        const target = pendingScrubSecRef.current;
+        pendingScrubSecRef.current = null;
+        seekTo(target);
+      }
       scheduleAutoHide();
     }
   };

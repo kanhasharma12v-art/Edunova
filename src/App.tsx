@@ -728,7 +728,7 @@ function MainApp() {
     void syncLiveClassesFromServer();
 
     const syncTimer = setInterval(syncDoubtsFromServer, 12000);
-    const libSyncTimer = setInterval(syncLibraryFromServer, 15000);
+    const libSyncTimer = setInterval(syncLibraryFromServer, 8000);
     const liveSyncTimer = setInterval(syncLiveClassesFromServer, 20000);
 
     const liveUnsub = onSnapshot(
@@ -754,6 +754,57 @@ function MainApp() {
       liveUnsub();
     };
   }, [currentUser?.uid, role, sessionToken, userProfile?.grade, reconnectTick]);
+
+  // Auto-replicate Firestore/local library data from teacher/admin sessions into the server store
+  // so newly assigned access-code students (without Firebase Auth) ALWAYS see all subjects, chapters, materials & tests.
+  const lastLibraryBulkSyncSigRef = useRef<string>('');
+  useEffect(() => {
+    if (role !== 'admin' && role !== 'teacher') return;
+    const token =
+      sessionToken ||
+      (() => {
+        try {
+          return localStorage.getItem('edunova_session_token') || '';
+        } catch {
+          return '';
+        }
+      })();
+    if (!token) return;
+    const totalCount =
+      subjectFolders.length + chapterFolders.length + materials.length + quizzes.length;
+    if (totalCount === 0) return;
+
+    const sig = [
+      subjectFolders.map((x) => `${x.id}:${x.updatedAt || x.createdAt || ''}`).join(','),
+      chapterFolders.map((x) => `${x.id}:${x.updatedAt || x.createdAt || ''}`).join(','),
+      materials.map((x) => `${x.id}:${(x as { updatedAt?: string }).updatedAt || x.createdAt || ''}`).join(','),
+      quizzes.map((x) => `${x.id}:${(x as any).updatedAt || x.createdAt || ''}`).join(','),
+    ].join('|');
+    if (sig === lastLibraryBulkSyncSigRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      void fetch('/api/library/bulk-sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          subjectFolders,
+          chapterFolders,
+          materials,
+          quizzes,
+        }),
+      })
+        .then((res) => {
+          if (res.ok) lastLibraryBulkSyncSigRef.current = sig;
+        })
+        .catch(() => {});
+    }, 1500);
+
+    return () => window.clearTimeout(timer);
+  }, [role, sessionToken, subjectFolders, chapterFolders, materials, quizzes]);
 
   // Authenticated Firestore Realtime Listeners (ONLY subscribe after Firebase sign-in to prevent permanent PERMISSION_DENIED death for new users)
   useEffect(() => {
