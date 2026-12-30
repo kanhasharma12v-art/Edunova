@@ -60,6 +60,8 @@ export interface TimerSyncState {
   alarmActive?: boolean;
   x?: number;
   y?: number;
+  xPct?: number;
+  yPct?: number;
 }
 
 /** Converts screen pointer delta into local container delta when CSS-rotated 90deg clockwise. */
@@ -1009,15 +1011,36 @@ export const TeachingTimer: React.FC<TeachingTimerProps> = ({
   const [editing, setEditing] = useState(false);
   const [minInput, setMinInput] = useState('2');
   const [secInput, setSecInput] = useState('0');
-  const [pos, setPos] = useState({ x: state?.x ?? 80, y: state?.y ?? 64 });
+  const [pos, setPos] = useState({ x: state?.x ?? 12, y: state?.y ?? 54 });
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const alarmIntervalRef = useRef<number | null>(null);
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
 
-  // Broadcast live timer state from teacher to students/replays
+  const clampTimerPos = useCallback(
+    (nextX: number, nextY: number) => {
+      const el = rootRef.current;
+      const parent = el?.parentElement;
+      if (!el || !parent) return { x: Math.max(8, nextX), y: Math.max(48, nextY) };
+      const pW = forceRotated ? parent.clientHeight : parent.clientWidth;
+      const pH = forceRotated ? parent.clientWidth : parent.clientHeight;
+      const w = el.offsetWidth || 216;
+      const h = el.offsetHeight || 160;
+      return {
+        x: Math.max(8, Math.min(Math.max(8, pW - w - 8), nextX)),
+        y: Math.max(48, Math.min(Math.max(48, pH - h - 56), nextY)),
+      };
+    },
+    [forceRotated]
+  );
+
+  // Broadcast live timer state from teacher to students/replays with responsive percentage position
   useEffect(() => {
     if (readOnly || !onSyncChange) return;
+    const parent = rootRef.current?.parentElement;
+    const pW = Math.max(1, forceRotated ? parent?.clientHeight || window.innerHeight : parent?.clientWidth || window.innerWidth);
+    const pH = Math.max(1, forceRotated ? parent?.clientWidth || window.innerWidth : parent?.clientHeight || window.innerHeight);
     onSyncChange({
       mode,
       secondsVal,
@@ -1026,8 +1049,10 @@ export const TeachingTimer: React.FC<TeachingTimerProps> = ({
       alarmActive,
       x: Math.round(pos.x),
       y: Math.round(pos.y),
+      xPct: Math.max(2, Math.min(82, Math.round((pos.x / pW) * 100))),
+      yPct: Math.max(8, Math.min(78, Math.round((pos.y / pH) * 100))),
     });
-  }, [readOnly, onSyncChange, mode, secondsVal, configuredSeconds, running, alarmActive, pos.x, pos.y]);
+  }, [readOnly, onSyncChange, mode, secondsVal, configuredSeconds, running, alarmActive, pos.x, pos.y, forceRotated]);
 
   const stopAlarm = useCallback(() => {
     setAlarmActive(false);
@@ -1079,7 +1104,7 @@ export const TeachingTimer: React.FC<TeachingTimerProps> = ({
     return () => window.clearInterval(id);
   }, [readOnly, running, mode]);
 
-  // Read-only student/replay view mirrors teacher's exact timer without local controls
+  // Read-only student/replay view mirrors teacher's exact timer safely clamped inside viewport
   if (readOnly && state) {
     const rm = Math.floor(Math.max(0, state.secondsVal || 0) / 60);
     const rs = Math.max(0, state.secondsVal || 0) % 60;
@@ -1092,13 +1117,13 @@ export const TeachingTimer: React.FC<TeachingTimerProps> = ({
       <div
         style={{
           position: 'absolute',
-          left: `${state.x ?? 24}px`,
-          top: `${state.y ?? 56}px`,
+          left: `clamp(8px, ${state.xPct ?? 4}%, calc(100% - 156px))`,
+          top: `clamp(50px, ${state.yPct ?? 12}%, calc(100% - 92px))`,
         }}
-        className={`pointer-events-none z-30 rounded-2xl border backdrop-blur-xl shadow-2xl px-3.5 py-2.5 select-none min-w-[148px] ${
+        className={`pointer-events-none z-30 rounded-2xl border backdrop-blur-xl shadow-2xl px-3 py-2 select-none min-w-[132px] max-w-[152px] ${
           state.alarmActive || rDone
             ? 'bg-rose-950/90 border-rose-400/70'
-            : 'bg-slate-950/80 border-white/15'
+            : 'bg-slate-950/85 border-white/15'
         } text-white`}
       >
         <div className="flex items-center justify-between gap-2 text-[9px] font-bold uppercase tracking-wider text-sky-300/90">
@@ -1107,7 +1132,7 @@ export const TeachingTimer: React.FC<TeachingTimerProps> = ({
             {rDone ? 'Done' : state.running ? 'Live' : 'Paused'}
           </span>
         </div>
-        <div className="text-2xl font-black font-mono tabular-nums tracking-tight leading-tight mt-0.5">
+        <div className="text-xl sm:text-2xl font-black font-mono tabular-nums tracking-tight leading-tight mt-0.5">
           {String(rm).padStart(2, '0')}:{String(rs).padStart(2, '0')}
         </div>
         {state.mode === 'countdown' && (
@@ -1165,8 +1190,9 @@ export const TeachingTimer: React.FC<TeachingTimerProps> = ({
 
   return (
     <div
-      style={{ position: 'absolute', left: `${pos.x}px`, top: `${pos.y}px`, touchAction: 'none' }}
-      className={`z-35 rounded-2xl border shadow-2xl p-2.5 select-none w-[224px] ${
+      ref={rootRef}
+      style={{ position: 'absolute', left: `${pos.x}px`, top: `${pos.y}px`, maxHeight: 'calc(100% - 76px)', touchAction: 'none' }}
+      className={`z-35 overflow-y-auto rounded-2xl border shadow-2xl p-2.5 select-none w-[min(216px,calc(100vw-16px))] ${
         alarmActive || isDone
           ? 'bg-rose-950 border-rose-400'
           : 'bg-slate-900 border-white/15'
@@ -1189,10 +1215,7 @@ export const TeachingTimer: React.FC<TeachingTimerProps> = ({
             e.clientY - dragRef.current.startY,
             forceRotated
           );
-          setPos({
-            x: Math.max(8, dragRef.current.origX + dx),
-            y: Math.max(8, dragRef.current.origY + dy),
-          });
+          setPos(clampTimerPos(dragRef.current.origX + dx, dragRef.current.origY + dy));
         }}
         onPointerUp={() => {
           dragRef.current = null;

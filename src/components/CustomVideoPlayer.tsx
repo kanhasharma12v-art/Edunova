@@ -114,7 +114,10 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
   const scrubberRef = useRef<HTMLDivElement | null>(null);
   const hideTimerRef = useRef<number | null>(null);
   const lastTapRef = useRef<{ time: number; side: 'left' | 'right' }>({ time: 0, side: 'left' });
+  const singleTapTimerRef = useRef<number | null>(null);
   const seekRippleTimerRef = useRef<number | null>(null);
+  const stallTimerRef = useRef<number | null>(null);
+  const pendingRestoreRef = useRef<{ time: number; wasPlaying: boolean; rate: number } | null>(null);
 
   // WebM Infinity duration probe guard (runs at most once per source)
   const probingDurationRef = useRef(false);
@@ -132,6 +135,24 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
   const lastPlayTimeRef = useRef<number>(0);
   const pendingSegmentsRef = useRef<Array<[number, number]>>([]);
   const lastSaveAtRef = useRef<number>(0);
+
+  // Stable refs so flushProgress and keyboard listeners never churn every second
+  const currentTimeRef = useRef<number>(0);
+  const effectiveDurationRef = useRef<number>(0);
+  const userIdRef = useRef<string | undefined>(userId);
+  const classIdRef = useRef<string>(classId);
+  const authContextRef = useRef<ReplayAuthContext | null | undefined>(authContext);
+  const onProgressUpdateRef = useRef(onProgressUpdate);
+  const keyActionsRef = useRef<{
+    togglePlayPause: () => void;
+    seekBy: (delta: number) => void;
+    toggleMute: () => void;
+    toggleFullscreen: () => Promise<void>;
+  } | null>(null);
+  userIdRef.current = userId;
+  classIdRef.current = classId;
+  authContextRef.current = authContext;
+  onProgressUpdateRef.current = onProgressUpdate;
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(true);
@@ -192,6 +213,8 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     const safeFallback = Number.isFinite(fallbackDurationSec) && fallbackDurationSec > 0 ? fallbackDurationSec : 0;
     return Math.max(duration, safeFallback, maxObservedTimeRef.current);
   }, [duration, fallbackDurationSec]);
+  currentTimeRef.current = currentTime;
+  effectiveDurationRef.current = effectiveDuration;
 
   const activeHoverChapter = useMemo(() => {
     if (hoverTime === null || chapters.length === 0) return null;
@@ -229,12 +252,19 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
       probedSrcRef.current = srcKey;
       return;
     }
+    // Never yank playback cursor while the user is actively watching
+    if (!v.paused) return;
+
     probedSrcRef.current = srcKey;
     probingDurationRef.current = true;
     const prevTime = v.currentTime || 0;
-    const wasPaused = v.paused;
+    let settled = false;
+    let fallbackTimeout = 0;
 
     const finishProbe = () => {
+      if (settled) return;
+      settled = true;
+      if (fallbackTimeout) window.clearTimeout(fallbackTimeout);
       v.removeEventListener('timeupdate', onProbeUpdate);
       v.removeEventListener('durationchange', onProbeUpdate);
       v.removeEventListener('seeked', onProbeUpdate);
@@ -244,30 +274,30 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
       try {
         v.currentTime = prevTime;
       } catch {}
-      if (!wasPaused) v.play().catch(() => {});
     };
 
     const onProbeUpdate = () => {
       const found = readFiniteDuration(v);
-      if (found > 0 || v.currentTime > 0) {
-        if (found > 0) setDuration(found);
-        else if (v.currentTime > 0 && Number.isFinite(v.currentTime)) setDuration(v.currentTime);
+      if (found > 0) {
+        setDuration(found);
+        finishProbe();
+      } else if (v.currentTime > 0 && Number.isFinite(v.currentTime) && v.currentTime < 1e9) {
+        setDuration(v.currentTime);
         finishProbe();
       }
     };
 
-    const fallbackTimeout = window.setTimeout(() => {
+    fallbackTimeout = window.setTimeout(() => {
       if (probingDurationRef.current) finishProbe();
-    }, 1800);
+    }, 1500);
 
-    v.addEventListener('durationchange', onProbeUpdate, { once: true });
-    v.addEventListener('timeupdate', onProbeUpdate, { once: true });
-    v.addEventListener('seeked', onProbeUpdate, { once: true });
+    v.addEventListener('durationchange', onProbeUpdate);
+    v.addEventListener('timeupdate', onProbeUpdate);
+    v.addEventListener('seeked', onProbeUpdate);
     try {
       v.currentTime = 1e101;
     } catch {
-      window.clearTimeout(fallbackTimeout);
-      probingDurationRef.current = false;
+      finishProbe();
     }
   }, []);
 
@@ -292,45 +322,48 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     scheduleAutoHide();
   }, [scheduleAutoHide]);
 
-  // Flush real watched segments to server (anti-scrub!)
-  const flushProgress = useCallback(
-    async (force = false) => {
-      if (!userId || !classId) return;
-      const v = videoRef.current;
-      const cur = v ? v.currentTime : currentTime;
-      const dur = v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : effectiveDuration;
+  // Flush real watched segments to server (stable ref identity — never spams every second!)
+  const flushProgress = useCallback(async (force = false) => {
+    const uid = userIdRef.current;
+    const cid = classIdRef.current;
+    if (!uid || !cid) return;
+    const v = videoRef.current;
+    const cur = v ? v.currentTime : currentTimeRef.current;
+    const dur =
+      v && Number.isFinite(v.duration) && v.duration > 0
+        ? v.duration
+        : effectiveDurationRef.current;
 
-      if (playSegmentStartRef.current !== null && cur > playSegmentStartRef.current) {
-        const len = cur - playSegmentStartRef.current;
-        if (len > 0.25 && len <= 30) {
-          pendingSegmentsRef.current.push([playSegmentStartRef.current, cur]);
-        }
-        playSegmentStartRef.current = v && !v.paused ? cur : null;
+    if (playSegmentStartRef.current !== null && cur > playSegmentStartRef.current) {
+      const len = cur - playSegmentStartRef.current;
+      if (len > 0.25 && len <= 30) {
+        pendingSegmentsRef.current.push([playSegmentStartRef.current, cur]);
       }
+      playSegmentStartRef.current = v && !v.paused ? cur : null;
+    }
 
-      const now = Date.now();
-      if (!force && now - lastSaveAtRef.current < 6000) return;
-      if (!force && pendingSegmentsRef.current.length === 0 && cur < 2) return;
-      lastSaveAtRef.current = now;
+    const now = Date.now();
+    if (!force && now - lastSaveAtRef.current < 8000) return;
+    if (!force && pendingSegmentsRef.current.length === 0 && cur < 2) return;
+    if (force && pendingSegmentsRef.current.length === 0 && cur < 1) return;
+    lastSaveAtRef.current = now;
 
-      const segs = pendingSegmentsRef.current.splice(0, pendingSegmentsRef.current.length);
-      const saved = await saveWatchProgress(
-        classId,
-        {
-          userId,
-          positionSec: cur,
-          durationSec: dur,
-          watchedSegments: segs,
-        },
-        authContext
-      );
-      if (saved) {
-        setWatchedStatus(saved.status);
-        onProgressUpdate?.(saved);
-      }
-    },
-    [userId, classId, currentTime, effectiveDuration, authContext, onProgressUpdate]
-  );
+    const segs = pendingSegmentsRef.current.splice(0, pendingSegmentsRef.current.length);
+    const saved = await saveWatchProgress(
+      cid,
+      {
+        userId: uid,
+        positionSec: cur,
+        durationSec: dur,
+        watchedSegments: segs,
+      },
+      authContextRef.current
+    );
+    if (saved) {
+      setWatchedStatus(saved.status);
+      onProgressUpdateRef.current?.(saved);
+    }
+  }, []);
 
   // Load saved student watch progress once on mount / class change
   useEffect(() => {
@@ -382,6 +415,9 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
       window.removeEventListener('beforeunload', onBeforeUnload);
       if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
       if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
+      if (seekRippleTimerRef.current) window.clearTimeout(seekRippleTimerRef.current);
+      if (stallTimerRef.current) window.clearTimeout(stallTimerRef.current);
       void flushProgress(true);
     };
   }, [flushProgress]);
@@ -393,33 +429,34 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     });
   }, []);
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts (registered once via ref so listener never thrashes)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       const v = videoRef.current;
-      if (!v) return;
+      const actions = keyActionsRef.current;
+      if (!v || !actions) return;
       if (e.key === ' ' || e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        togglePlayPause();
+        actions.togglePlayPause();
       } else if (e.key === 'ArrowLeft' || e.key.toLowerCase() === 'j') {
         e.preventDefault();
-        seekBy(-10);
+        actions.seekBy(-10);
       } else if (e.key === 'ArrowRight' || e.key.toLowerCase() === 'l') {
         e.preventDefault();
-        seekBy(10);
+        actions.seekBy(10);
       } else if (e.key.toLowerCase() === 'm') {
         e.preventDefault();
-        toggleMute();
+        actions.toggleMute();
       } else if (e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        void toggleFullscreen();
+        void actions.toggleFullscreen();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, []);
 
   const togglePlayPause = () => {
     const v = videoRef.current;
@@ -518,21 +555,18 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
 
   const handleQualitySelect = (label: string) => {
     const v = videoRef.current;
-    const resumeAt = v?.currentTime || 0;
-    const wasPlaying = Boolean(v && !v.paused);
+    if (v && qualitySources.length > 0) {
+      pendingRestoreRef.current = {
+        time: v.currentTime || 0,
+        wasPlaying: !v.paused,
+        rate: speed,
+      };
+    }
     setSelectedQuality(label);
     try {
       localStorage.setItem('edunova_player_quality_v1', label);
     } catch {}
     setSettingsOpen('none');
-    if (qualitySources.length > 0 && v) {
-      window.setTimeout(() => {
-        if (!videoRef.current) return;
-        videoRef.current.currentTime = resumeAt;
-        videoRef.current.playbackRate = speed;
-        if (wasPlaying) videoRef.current.play().catch(() => {});
-      }, 60);
-    }
     revealControls();
   };
 
@@ -634,7 +668,9 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     }
   };
 
-  // Single tap toggles controls (or play/pause on center zone); double-tap left/right skips -10s/+10s
+  keyActionsRef.current = { togglePlayPause, seekBy, toggleMute, toggleFullscreen };
+
+  // Clean single-tap vs double-tap handling (no accidental play/pause collision with -10s/+10s seek)
   const handleStageTap = (e: React.MouseEvent<HTMLDivElement>) => {
     if (suppressClickAfterHoldRef.current) {
       suppressClickAfterHoldRef.current = false;
@@ -651,21 +687,27 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
     const side: 'left' | 'right' = relX < 0.5 ? 'left' : 'right';
     const now = Date.now();
-    if (now - lastTapRef.current.time < 280 && lastTapRef.current.side === side) {
+    if (now - lastTapRef.current.time < 260 && lastTapRef.current.side === side) {
+      if (singleTapTimerRef.current) {
+        window.clearTimeout(singleTapTimerRef.current);
+        singleTapTimerRef.current = null;
+      }
       seekBy(side === 'left' ? -10 : 10);
       lastTapRef.current = { time: 0, side };
       return;
     }
     lastTapRef.current = { time: now, side };
-    if (relX > 0.3 && relX < 0.7) {
-      togglePlayPause();
-      return;
-    }
-    if (controlsVisible && isPlaying) {
-      setControlsVisible(false);
-    } else {
-      revealControls();
-    }
+    if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
+    singleTapTimerRef.current = window.setTimeout(() => {
+      singleTapTimerRef.current = null;
+      if (relX > 0.32 && relX < 0.68) {
+        togglePlayPause();
+      } else if (controlsVisible && isPlaying) {
+        setControlsVisible(false);
+      } else {
+        revealControls();
+      }
+    }, 220);
   };
 
   const handleResume = () => {
@@ -707,17 +749,35 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
         className="w-full h-full object-contain bg-[#05080f]"
         onLoadedMetadata={(e) => {
           const v = e.currentTarget;
-          v.playbackRate = speed;
+          const restore = pendingRestoreRef.current;
+          pendingRestoreRef.current = null;
+          v.playbackRate = restore ? restore.rate : speed;
           v.volume = volume;
           v.muted = isMuted;
           const finiteDur = syncDurationFromVideo(v);
-          if (finiteDur <= 0 && !Number.isFinite(v.duration)) {
+          if (restore && restore.time > 0) {
+            try {
+              const target = finiteDur > 0 ? Math.min(finiteDur - 0.5, restore.time) : restore.time;
+              v.currentTime = Math.max(0, target);
+              setCurrentTime(Math.max(0, target));
+            } catch {}
+            if (restore.wasPlaying) {
+              v.play().catch(() => {});
+            }
+          } else if (finiteDur <= 0 && !Number.isFinite(v.duration)) {
             runWebmDurationProbe(v, `${activeSrc}-${reloadNonce}`);
           }
           setIsBuffering(false);
           setErrorMsg(null);
           if (v.videoWidth > 0 && v.videoHeight > 0) {
             setSourceResolution(`${v.videoHeight}p`);
+          }
+        }}
+        onVolumeChange={(e) => {
+          const v = e.currentTarget;
+          setIsMuted(v.muted);
+          if (Number.isFinite(v.volume) && v.volume >= 0 && v.volume <= 1) {
+            setVolume(v.volume);
           }
         }}
         onDurationChange={(e) => {
@@ -733,19 +793,64 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
         onPlay={(e) => {
           setIsPlaying(true);
           setIsBuffering(false);
+          if (stallTimerRef.current) {
+            window.clearTimeout(stallTimerRef.current);
+            stallTimerRef.current = null;
+          }
           playSegmentStartRef.current = e.currentTarget.currentTime;
           lastPlayTimeRef.current = e.currentTarget.currentTime;
           scheduleAutoHide();
         }}
         onPause={() => {
           setIsPlaying(false);
+          if (stallTimerRef.current) {
+            window.clearTimeout(stallTimerRef.current);
+            stallTimerRef.current = null;
+          }
           setControlsVisible(true);
           void flushProgress(true);
         }}
-        onWaiting={() => setIsBuffering(true)}
-        onPlaying={() => setIsBuffering(false)}
+        onWaiting={() => {
+          setIsBuffering(true);
+          if (stallTimerRef.current) window.clearTimeout(stallTimerRef.current);
+          stallTimerRef.current = window.setTimeout(() => {
+            const v = videoRef.current;
+            if (v && !v.paused && v.readyState < 3) {
+              v.play().catch(() => {});
+            }
+          }, 5000);
+        }}
+        onStalled={() => {
+          const v = videoRef.current;
+          if (v && !v.paused && v.readyState < 3) {
+            setIsBuffering(true);
+            if (stallTimerRef.current) window.clearTimeout(stallTimerRef.current);
+            stallTimerRef.current = window.setTimeout(() => {
+              const curr = videoRef.current;
+              if (curr && !curr.paused && curr.readyState < 3) {
+                pendingRestoreRef.current = {
+                  time: curr.currentTime || 0,
+                  wasPlaying: true,
+                  rate: speed,
+                };
+                setReloadNonce((n) => n + 1);
+              }
+            }, 6500);
+          }
+        }}
+        onPlaying={() => {
+          setIsBuffering(false);
+          if (stallTimerRef.current) {
+            window.clearTimeout(stallTimerRef.current);
+            stallTimerRef.current = null;
+          }
+        }}
         onCanPlay={(e) => {
           setIsBuffering(false);
+          if (stallTimerRef.current) {
+            window.clearTimeout(stallTimerRef.current);
+            stallTimerRef.current = null;
+          }
           syncDurationFromVideo(e.currentTarget);
         }}
         onTimeUpdate={(e) => {
@@ -1024,7 +1129,7 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
               </div>
             )}
 
-            {/* Track background + buffered + chapter markers + glowing progress */}
+            {/* Track background + buffered + glowing progress */}
             <div className="w-full h-1.5 group-hover/seek:h-2 rounded-full bg-white/20 overflow-hidden transition-[height] duration-150 relative">
               <div
                 className="absolute inset-y-0 left-0 bg-white/35 rounded-full"
@@ -1034,18 +1139,28 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
                 className="absolute inset-y-0 left-0 bg-gradient-to-r from-sky-400 via-blue-500 to-indigo-500 rounded-full"
                 style={{ width: `${progressPct}%` }}
               />
-              {effectiveDuration > 0 &&
-                chapters.map((ch) => {
-                  const pct = Math.max(0, Math.min(100, (ch.timeSec / effectiveDuration) * 100));
-                  return (
-                    <span
-                      key={ch.id}
-                      className="absolute top-0 bottom-0 w-0.5 bg-slate-950/80"
-                      style={{ left: `${pct}%` }}
-                    />
-                  );
-                })}
             </div>
+
+            {/* Unclipped clickable chapter markers */}
+            {effectiveDuration > 0 &&
+              chapters.map((ch) => {
+                const pct = Math.max(0, Math.min(100, (ch.timeSec / effectiveDuration) * 100));
+                return (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    title={`${formatVideoTime(ch.timeSec)} · ${ch.label}`}
+                    aria-label={`Jump to chapter ${ch.label}`}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      seekTo(ch.timeSec);
+                    }}
+                    className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-3.5 rounded-sm bg-amber-300/95 hover:bg-white border border-slate-950/70 z-10 cursor-pointer transition-transform hover:scale-125"
+                    style={{ left: `${pct}%` }}
+                  />
+                );
+              })}
 
             {/* Crisp white-ringed scrub thumb */}
             <div
@@ -1120,7 +1235,7 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
               </span>
 
               {speed !== 1 && (
-                <span className="hidden xs:inline-block ml-1.5 text-[10.5px] font-bold text-sky-300 tabular-nums whitespace-nowrap">
+                <span className="inline-block ml-1.5 text-[10.5px] font-bold text-sky-300 tabular-nums whitespace-nowrap">
                   {speed}x
                 </span>
               )}

@@ -2217,15 +2217,11 @@ type LiveSignalType =
   | 'peer_left'
   | 'stream_state'
   | 'reaction'
-  | 'mute_request'
-  | 'unmute_request'
-  | 'camera_control'
-  | 'stage_invite'
-  | 'mute_all'
   | 'remove_participant'
   | 'hand_raise'
   | 'hand_response'
   | 'question_presented'
+  | 'question_created'
   | 'question_updated'
   | 'reactions_cleared'
   | 'chat_message'
@@ -2504,8 +2500,6 @@ app.post('/api/live/signal/send', (req: Request, res: Response) => {
     'peer_left',
     'stream_state',
     'reaction',
-    'mute_request',
-    'mute_all',
     'remove_participant',
     'hand_raise',
     'hand_response',
@@ -2519,42 +2513,49 @@ app.post('/api/live/signal/send', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Unsupported signal type.' });
   }
 
-  // Server-side rate limiting for reactions (prevents spam)
+  const signalActor = resolveRequesterRole(req);
+  const isPrivilegedSender = signalActor.role === 'teacher' || signalActor.role === 'admin';
+  const effectiveFromUserId =
+    signalActor.uid !== 'anonymous' ? signalActor.uid : String(fromUserId);
+
+  // Server-side rate limiting & teacher reactionsEnabled enforcement (prevents bypass & spam)
   if (type === 'reaction') {
-    const key = `${roomId}:${fromUserId}`;
+    const classRecord = serverLiveClasses.find(
+      (c) => c.id === roomId || c.mediaRoomId === roomId
+    );
+    if (!isPrivilegedSender && classRecord && classRecord.reactionsEnabled === false) {
+      return res.status(403).json({ error: 'Reactions are currently paused by the instructor.' });
+    }
+    const key = `${roomId}:${effectiveFromUserId}`;
     const last = reactionRateLimits.get(key) || 0;
     const now = Date.now();
-    if (now - last < 1200) {
+    if (now - last < 1000) {
       return res.status(429).json({ error: 'Please wait a moment before sending another reaction.' });
     }
     reactionRateLimits.set(key, now);
   }
 
-  // Enforce teacher-only moderation signals when role is explicitly checked
+  // Enforce teacher-only moderation signals authoritatively
   const teacherOnlySignals: LiveSignalType[] = [
-    'mute_request',
-    'mute_all',
     'remove_participant',
     'hand_response',
     'question_presented',
     'question_updated',
     'reactions_cleared',
     'class_state_changed',
-    'camera_control',
-    'unmute_request',
-    'stage_invite',
   ];
-  const signalActor = resolveRequesterRole(req);
-  if (teacherOnlySignals.includes(type) && signalActor.role !== 'teacher' && signalActor.role !== 'admin') {
+  if (teacherOnlySignals.includes(type) && !isPrivilegedSender) {
     return res.status(403).json({ error: 'Only instructors can perform moderation actions.' });
   }
 
   const signal: SignalMessage = {
     id: `sig_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-    roomId: String(roomId),
-    fromUserId: String(fromUserId),
-    fromUserName: String(fromUserName || 'Participant').slice(0, 80),
-    targetUserId: targetUserId ? String(targetUserId) : undefined,
+    roomId: String(roomId).slice(0, 128),
+    fromUserId: effectiveFromUserId.slice(0, 128),
+    fromUserName: String(
+      signalActor.uid !== 'anonymous' && signalActor.name ? signalActor.name : fromUserName || 'Participant'
+    ).slice(0, 80),
+    targetUserId: targetUserId ? String(targetUserId).slice(0, 128) : undefined,
     type,
     payload: payload ?? {},
     timestamp: Date.now(),
@@ -2595,7 +2596,7 @@ app.post('/api/live/signal/send', (req: Request, res: Response) => {
   return res.json({ success: true, signalId: signal.id, timestamp: signal.timestamp });
 });
 
-// 3. WebRTC Signaling: Poll signals for user
+// 3. WebRTC Signaling: Poll signals for user (participant roster strictly restricted to teacher/admin)
 app.get('/api/live/signal/poll', (req: Request, res: Response) => {
   const roomId = String(req.query.roomId || '');
   const userId = String(req.query.userId || '');
@@ -2605,33 +2606,118 @@ app.get('/api/live/signal/poll', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'roomId and userId query params are required.' });
   }
 
+  const pollActor = resolveRequesterRole(req);
+  const canSeeAllPeers = pollActor.role === 'teacher' || pollActor.role === 'admin';
+  const effectiveUserId = pollActor.uid !== 'anonymous' ? pollActor.uid : userId;
+
   const peers = roomPeers.get(roomId);
-  if (peers && peers.has(userId)) {
-    const p = peers.get(userId)!;
+  if (peers && peers.has(effectiveUserId)) {
+    const p = peers.get(effectiveUserId)!;
     p.lastSeen = Date.now();
   }
 
   const queue = roomSignals.get(roomId) || [];
   const incoming = queue.filter(
-    (s) => s.timestamp > since && s.fromUserId !== userId && (!s.targetUserId || s.targetUserId === userId)
+    (s) =>
+      s.timestamp > since &&
+      s.fromUserId !== effectiveUserId &&
+      (!s.targetUserId || s.targetUserId === effectiveUserId) &&
+      // Hide join/leave events of other students from non-privileged peers
+      (canSeeAllPeers ||
+        (s.type !== 'peer_joined' && s.type !== 'peer_left') ||
+        peers?.get(s.fromUserId)?.role === 'teacher' ||
+        peers?.get(s.fromUserId)?.role === 'admin')
   );
 
-  const activePeers = peers
-    ? Array.from(peers.values()).map((p) => ({
-        userId: p.userId,
-        userName: p.userName,
-        role: p.role,
-        isMuted: p.isMuted,
-        hasVideo: p.hasVideo,
-        isScreenSharing: p.isScreenSharing,
-      }))
-    : [];
+  // Students ONLY receive teacher/admin peer info (plus self), never other students' names/IDs/count
+  const nowPoll = Date.now();
+  const dedupPeers = new Map<string, {
+    userId: string;
+    userName: string;
+    role: string;
+    isMuted?: boolean;
+    hasVideo?: boolean;
+    isScreenSharing?: boolean;
+    lastSeen: number;
+  }>();
+  if (peers) {
+    for (const p of peers.values()) {
+      if (nowPoll - p.lastSeen > 35_000 && p.userId !== effectiveUserId) {
+        peers.delete(p.userId);
+        continue;
+      }
+      if (!canSeeAllPeers && p.role !== 'teacher' && p.role !== 'admin' && p.userId !== effectiveUserId) {
+        continue;
+      }
+      const isPriv = p.role === 'teacher' || p.role === 'admin';
+      const dedupKey = isPriv
+        ? `teacher:${(p.userName || '').trim().toLowerCase() || p.userId}`
+        : `user:${p.userId}`;
+      const existing = dedupPeers.get(dedupKey);
+      if (!existing || p.userId === effectiveUserId || (existing.userId !== effectiveUserId && p.lastSeen >= existing.lastSeen)) {
+        dedupPeers.set(dedupKey, {
+          userId: p.userId,
+          userName: p.userName,
+          role: p.role,
+          isMuted: p.isMuted,
+          hasVideo: p.hasVideo,
+          isScreenSharing: p.isScreenSharing,
+          lastSeen: p.lastSeen,
+        });
+      }
+    }
+  }
+  const activePeers = Array.from(dedupPeers.values()).map(({ lastSeen: _ls, ...rest }) => rest);
 
   return res.json({
     signals: incoming,
     activePeers,
     serverTime: Date.now(),
   });
+});
+
+// 3a. Authoritative Live Class Control State Sync (Teacher/Admin ONLY)
+app.post('/api/live/classes/:classId/state', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'teacher' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Only instructors or admins can update classroom controls.' });
+  }
+  const classId = String(req.params.classId || '').trim();
+  if (!classId || !isSafeLibraryId(classId)) {
+    return res.status(400).json({ error: 'Invalid classId.' });
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const patch: Record<string, any> = { updatedAt: new Date().toISOString() };
+  const boolKeys = [
+    'chatDisabled',
+    'reactionsEnabled',
+    'questionsEnabled',
+    'dvrEnabled',
+    'isPaused',
+    'entryLocked',
+    'hideStudentNameInQuestion',
+  ];
+  for (const k of boolKeys) {
+    if (typeof body[k] === 'boolean') patch[k] = body[k];
+  }
+  if (typeof body.slowModeSeconds === 'number' && Number.isFinite(body.slowModeSeconds)) {
+    patch.slowModeSeconds = Math.max(0, Math.min(120, Math.round(body.slowModeSeconds)));
+  }
+  if (Array.isArray(body.chatMutedUserIds)) {
+    patch.chatMutedUserIds = body.chatMutedUserIds
+      .filter((id: unknown) => typeof id === 'string' && id.length > 0 && id.length <= 128)
+      .slice(0, 500);
+  }
+  if (typeof body.teachingMode === 'string' && ['camera', 'whiteboard', 'screen', 'presentation', 'audio-only'].includes(body.teachingMode)) {
+    patch.teachingMode = body.teachingMode;
+  }
+  if (body.mediaRoomId && typeof body.mediaRoomId === 'string') {
+    patch.mediaRoomId = body.mediaRoomId.slice(0, 128);
+  }
+  upsertServerLiveClass(classId, patch);
+  savePersistedLiveClasses();
+  void cacheService.invalidatePrefix('live:classes:');
+  return res.json({ ok: true, state: patch });
 });
 
 // 3b. Real-Time Validated Live Class Chat (Anti-spam, rate limit, duplicate check, slow mode, dual-channel broadcast)
@@ -2676,10 +2762,16 @@ app.post('/api/live/classes/:classId/chat', (req: Request, res: Response) => {
       : String(body.senderName || 'Student').trim().slice(0, 80);
   const rawMessage = typeof body.message === 'string' ? body.message.trim() : '';
   const senderRole: 'teacher' | 'student' | 'moderator' = isPrivileged ? 'teacher' : 'student';
-  const slowModeSeconds = Math.max(0, Math.min(120, Number(body.slowModeSeconds || 0)));
   const serverClassRecord = serverLiveClasses.find((c) => c.id === classId);
-  const chatDisabled = Boolean(serverClassRecord?.chatDisabled ?? body.chatDisabled);
-  const isMutedUser = Boolean(body.isMutedUser);
+  const slowModeSeconds = Math.max(
+    0,
+    Math.min(120, Number(serverClassRecord?.slowModeSeconds ?? body.slowModeSeconds ?? 0))
+  );
+  const chatDisabled = Boolean(serverClassRecord?.chatDisabled);
+  const mutedList: string[] = Array.isArray(serverClassRecord?.chatMutedUserIds)
+    ? serverClassRecord.chatMutedUserIds
+    : [];
+  const isMutedUser = mutedList.includes(senderId);
   const roomId = String(body.roomId || classId);
 
   if (!classId || !senderId) {
@@ -2781,12 +2873,60 @@ app.post('/api/live/classes/:classId/chat', (req: Request, res: Response) => {
   return res.json({ ok: true, message: msg });
 });
 
-// 3c. Smart Live Doubt Classification & Validation
+// 3c. Smart Live Doubt Queue, Persistence, Broadcast & Validation
+const classQuestionHistory = new Map<string, Array<Record<string, any>>>();
+
+app.get('/api/live/classes/:classId/questions', (req: Request, res: Response) => {
+  const classId = String(req.params.classId || '').trim();
+  if (!classId || !isSafeLibraryId(classId)) {
+    return res.status(400).json({ error: 'Invalid classId.' });
+  }
+  const history = classQuestionHistory.get(classId) || [];
+  return res.json({ questions: history.slice(-150) });
+});
+
+app.patch('/api/live/classes/:classId/questions/:questionId', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'teacher' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Only instructors can update doubt status.' });
+  }
+  const classId = String(req.params.classId || '').trim();
+  const questionId = String(req.params.questionId || '').trim();
+  if (!classId || !questionId || !isSafeLibraryId(classId)) {
+    return res.status(400).json({ error: 'Invalid class or question ID.' });
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const list = classQuestionHistory.get(classId) || [];
+  const idx = list.findIndex((q) => q.id === questionId);
+  const allowedStatus = ['SUBMITTED', 'PENDING', 'UNDER_REVIEW', 'ACCEPTED', 'ANSWERED', 'RESOLVED', 'REJECTED'];
+  const nextStatus =
+    typeof body.status === 'string' && allowedStatus.includes(body.status.toUpperCase())
+      ? body.status.toUpperCase()
+      : undefined;
+  const patch: Record<string, any> = {};
+  if (nextStatus) patch.status = nextStatus;
+  if (typeof body.teacherResponse === 'string') patch.teacherResponse = body.teacherResponse.trim().slice(0, 1000);
+  if (typeof body.rejectionReason === 'string') patch.rejectionReason = body.rejectionReason.trim().slice(0, 300);
+  if (typeof body.answeredAt === 'string') patch.answeredAt = body.answeredAt.slice(0, 64);
+
+  if (idx >= 0) {
+    list[idx] = { ...list[idx], ...patch };
+    classQuestionHistory.set(classId, list);
+  }
+  return res.json({ ok: true, question: idx >= 0 ? list[idx] : { id: questionId, ...patch } });
+});
+
 app.post('/api/live/classes/:classId/questions', (req: Request, res: Response) => {
   const classId = String(req.params.classId || '').trim();
   const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const qActor = resolveRequesterRole(req);
+  const isPrivilegedQ = qActor.role === 'teacher' || qActor.role === 'admin';
+  const serverClassQ = serverLiveClasses.find((c) => c.id === classId);
+  if (!isPrivilegedQ && serverClassQ && serverClassQ.questionsEnabled === false) {
+    return res.status(403).json({ error: 'Student doubts are currently paused by the instructor.' });
+  }
   const questionText = typeof body.question === 'string' ? body.question.trim() : '';
-  const studentId = String(body.studentId || '').trim();
+  const studentId = qActor.uid !== 'anonymous' ? qActor.uid : String(body.studentId || '').trim();
   const existingQuestions: Array<{ id: string; question: string; studentId?: string; status?: string }> =
     Array.isArray(body.existingQuestions) ? body.existingQuestions : [];
   const contextText = `${body.subject || ''} ${body.chapter || ''} ${body.classTitle || ''}`.toLowerCase();
@@ -2888,8 +3028,55 @@ app.post('/api/live/classes/:classId/questions', (req: Request, res: Response) =
     relevanceScore = 55;
   }
 
+  const savedQuestion = {
+    id:
+      typeof body.id === 'string' && /^[a-zA-Z0-9_\-:.]{3,80}$/.test(body.id)
+        ? body.id
+        : `q_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    classId,
+    studentId,
+    studentName: String(
+      qActor.uid !== 'anonymous' && qActor.name ? qActor.name : body.studentName || 'Student'
+    ).trim().slice(0, 80),
+    subject: String(body.subject || '').trim().slice(0, 80),
+    classLevel: String(body.classLevel || '').trim().slice(0, 40),
+    chapter: String(body.chapter || '').trim().slice(0, 120),
+    question: questionText,
+    status: 'SUBMITTED',
+    category,
+    relevanceScore,
+    isDuplicate,
+    duplicateOfId: isDuplicate ? duplicateOfId : null,
+    isFlagged: isSpam,
+    upvotes: [studentId],
+    createdAt: typeof body.createdAt === 'string' ? body.createdAt.slice(0, 64) : new Date().toISOString(),
+  };
+
+  if (body.persist !== false) {
+    const qList = classQuestionHistory.get(classId) || [];
+    if (!qList.some((item) => item.id === savedQuestion.id)) {
+      qList.push(savedQuestion);
+      if (qList.length > 200) qList.splice(0, qList.length - 200);
+      classQuestionHistory.set(classId, qList);
+    }
+    const roomId = String(body.roomId || classId);
+    const sigQueue = roomSignals.get(roomId) || [];
+    sigQueue.push({
+      id: `sig_q_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      roomId,
+      fromUserId: studentId,
+      fromUserName: savedQuestion.studentName,
+      type: 'question_created',
+      payload: savedQuestion,
+      timestamp: Date.now(),
+    });
+    if (sigQueue.length > 400) sigQueue.splice(0, sigQueue.length - 400);
+    roomSignals.set(roomId, sigQueue);
+  }
+
   return res.json({
     ok: true,
+    question: savedQuestion,
     classification: {
       category,
       relevanceScore,
@@ -4619,10 +4806,6 @@ app.patch('/api/classes/:id', (req: Request, res: Response) => {
   if (typeof req.body?.recordingStatus === 'string') {
     patch.recordingStatus = req.body.recordingStatus.trim().slice(0, 40);
   }
-  if (typeof req.body?.stageLayout === 'string' && ['teacher', 'split', 'student'].includes(req.body.stageLayout)) {
-    patch.stageLayout = req.body.stageLayout;
-  }
-  if (typeof req.body?.stageLocked === 'boolean') patch.stageLocked = req.body.stageLocked;
   if (typeof req.body?.dvrEnabled === 'boolean') patch.dvrEnabled = req.body.dvrEnabled;
 
   upsertServerLiveClass(classId, patch);

@@ -23,6 +23,8 @@ import {
   VideoPresets,
   type LocalVideoTrack,
   type RemoteParticipant,
+  type RemoteTrack,
+  type RemoteTrackPublication,
 } from 'livekit-client';
 import type { LiveConnectionState, LiveConnectionStats, VideoQualityPreset } from '../types';
 
@@ -45,6 +47,7 @@ export interface UseLiveMediaOptions {
   role: 'teacher' | 'student';
   initialAudioEnabled: boolean;
   initialVideoEnabled: boolean;
+  sessionToken?: string | null;
   onSignalEvent?: (signal: IncomingSignal) => void;
   onMediaStateChange?: (state: {
     isMuted: boolean;
@@ -101,7 +104,11 @@ export interface UseLiveMediaReturn {
   clearMediaError: () => void;
   retryMedia: () => Promise<void>;
   unlockAudio: () => Promise<void>;
+  setRemoteAudioOutput: (muted: boolean, volume: number) => void;
   audioPlaybackBlocked: boolean;
+  hasRemoteAudioTrack: boolean;
+  teacherAudioLive: boolean;
+  canPublishAudio: boolean;
   cleanupAll: () => void;
 }
 
@@ -147,6 +154,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     role,
     initialAudioEnabled,
     initialVideoEnabled,
+    sessionToken,
     onSignalEvent,
     onMediaStateChange,
   } = options;
@@ -154,10 +162,14 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   // Callback refs to keep effects stable
   const onSignalEventRef = useRef(onSignalEvent);
   const onMediaStateChangeRef = useRef(onMediaStateChange);
+  const sessionTokenRef = useRef(sessionToken || '');
   const roleRef = useRef(role);
   useEffect(() => {
     roleRef.current = role;
   }, [role]);
+  useEffect(() => {
+    sessionTokenRef.current = sessionToken || '';
+  }, [sessionToken]);
   useEffect(() => {
     onSignalEventRef.current = onSignalEvent;
   }, [onSignalEvent]);
@@ -197,6 +209,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   const [isInitializing, setIsInitializing] = useState(false);
   const [isSwitchingCamera, setIsSwitchingCamera] = useState(false);
   const [audioPlaybackBlocked, setAudioPlaybackBlocked] = useState(false);
+  const [hasRemoteAudioTrack, setHasRemoteAudioTrack] = useState(false);
+  const [teacherAudioLive, setTeacherAudioLive] = useState(false);
+  const [canPublishAudio, setCanPublishAudio] = useState(role !== 'student');
   const [captionsEnabled, setCaptionsEnabled] = useState(false);
   const [captionsText, setCaptionsText] = useState('');
   const captionsSupported = Boolean(getSpeechRecognitionCtor());
@@ -206,12 +221,15 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   const screenStreamRef = useRef<MediaStream | null>(null);
   const audioTrackRef = useRef<MediaStreamTrack | null>(null);
   const cameraTrackRef = useRef<MediaStreamTrack | null>(null);
+  const meterTrackKeyRef = useRef<string>('');
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const remotePeersMapRef = useRef<Map<string, RemotePeerStream>>(new Map());
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const iceRestartTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const iceRestartAttemptsRef = useRef<Map<string, number>>(new Map());
-  const prevStatsRef = useRef<Map<string, { bytesReceived: number; timestamp: number }>>(new Map());
+  const prevStatsRef = useRef<Map<string, { bytesReceived: number; packetsReceived: number; packetsLost: number; timestamp: number }>>(new Map());
+  const qualityWindowRef = useRef<Array<{ rttMs: number | null; lossPct: number | null; jitterMs: number | null }>>([]);
+  const degradedStreakRef = useRef<number>(0);
   const audioMeterRef = useRef<{ stop: () => void } | null>(null);
   const signalingRef = useRef<WebRTCRoomSignaling | null>(null);
   const speechRecRef = useRef<any>(null);
@@ -219,7 +237,15 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   const adaptiveAppliedRef = useRef<'high' | 'low'>('high');
   const activeSignalStatusRef = useRef<'connected' | 'reconnecting' | 'disconnected'>('connected');
   const livekitRoomRef = useRef<Room | null>(null);
+  const lkAudioElementsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const lkAudioCleanupsRef = useRef<Map<string, () => void>>(new Map());
+  const lkAudioContainerRef = useRef<HTMLDivElement | null>(null);
+  const remoteAudioMutedRef = useRef<boolean>(false);
+  const remoteAudioVolumeRef = useRef<number>(1);
+  const audioOutputDeviceRef = useRef<string>('default');
   const transportModeRef = useRef<'livekit' | 'webrtc_p2p'>('webrtc_p2p');
+  const sessionRunIdRef = useRef<number>(0);
+  const canPublishAudioRef = useRef<boolean>(role !== 'student');
   const mountedRef = useRef(true);
 
   // Mirror state in refs for async methods
@@ -261,82 +287,249 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     setRemotePeers(Array.from(remotePeersMapRef.current.values()));
   }, []);
 
-  const syncLiveKitParticipants = useCallback((room: Room) => {
-    if (!mountedRef.current) return;
-    const nextPeers: RemotePeerStream[] = [];
-    room.remoteParticipants.forEach((p: RemoteParticipant) => {
-      let metaRole = 'student';
-      try {
-        const parsed = JSON.parse(p.metadata || '{}');
-        if (parsed?.role === 'teacher' || parsed?.role === 'admin') metaRole = 'teacher';
-      } catch {
-        // ignore invalid metadata
-      }
-      const tracks: MediaStreamTrack[] = [];
-      let isMuted = true;
-      let hasCameraVideo = false;
-      let isScreenSharing = false;
-
-      const micPub = p.getTrackPublication(Track.Source.Microphone);
-      if (micPub?.track?.mediaStreamTrack && !micPub.isMuted) {
-        tracks.push(micPub.track.mediaStreamTrack);
-        isMuted = false;
-      }
-
-      const screenPub = p.getTrackPublication(Track.Source.ScreenShare);
-      const camPub = p.getTrackPublication(Track.Source.Camera);
-
-      if (screenPub?.track?.mediaStreamTrack && !screenPub.isMuted) {
-        tracks.push(screenPub.track.mediaStreamTrack);
-        isScreenSharing = true;
-        hasCameraVideo = true;
-      } else if (camPub?.track?.mediaStreamTrack && !camPub.isMuted) {
-        tracks.push(camPub.track.mediaStreamTrack);
-        hasCameraVideo = true;
-      }
-
-      const screenAudioPub = p.getTrackPublication(Track.Source.ScreenShareAudio);
-      if (screenAudioPub?.track?.mediaStreamTrack && !screenAudioPub.isMuted) {
-        tracks.push(screenAudioPub.track.mediaStreamTrack);
-      }
-
-      const existingPeer = remotePeersMapRef.current.get(p.identity);
-      const prevTrackIds = existingPeer?.stream
-        ? existingPeer.stream.getTracks().map((t) => t.id).sort().join(',')
-        : '';
-      const nextTrackIds = tracks.map((t) => t.id).sort().join(',');
-      const stream =
-        tracks.length === 0
-          ? null
-          : existingPeer?.stream && prevTrackIds === nextTrackIds
-          ? existingPeer.stream
-          : new MediaStream(tracks);
-      const peerObj: RemotePeerStream = {
-        userId: p.identity,
-        userName: p.name || p.identity,
-        role: metaRole,
-        stream,
-        isMuted,
-        hasVideo: hasCameraVideo,
-        isScreenSharing,
-        connectionState: 'connected',
-      };
-      nextPeers.push(peerObj);
-      remotePeersMapRef.current.set(p.identity, peerObj);
-    });
-
-    // Prune participants that left LiveKit
-    const activeIds = new Set(nextPeers.map((p) => p.userId));
-    Array.from(remotePeersMapRef.current.keys()).forEach((id) => {
-      if (!activeIds.has(id)) remotePeersMapRef.current.delete(id);
-    });
-    setRemotePeers(nextPeers);
+  const ensureLkAudioContainer = useCallback(() => {
+    if (typeof document === 'undefined') return null;
+    if (lkAudioContainerRef.current && document.body.contains(lkAudioContainerRef.current)) {
+      return lkAudioContainerRef.current;
+    }
+    const div = document.createElement('div');
+    div.setAttribute('data-edunova-lk-audio', 'true');
+    // Off-screen but NOT display:none so mobile Safari / Chrome / iframes never throttle audio
+    div.style.cssText =
+      'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden;';
+    div.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(div);
+    lkAudioContainerRef.current = div;
+    return div;
   }, []);
+
+  const detachLkAudioTrack = useCallback((trackSid: string, track?: RemoteTrack) => {
+    const cleanup = lkAudioCleanupsRef.current.get(trackSid);
+    if (cleanup) {
+      try {
+        cleanup();
+      } catch {
+        // ignore
+      }
+      lkAudioCleanupsRef.current.delete(trackSid);
+    }
+    const existing = lkAudioElementsRef.current.get(trackSid);
+    if (existing) {
+      try {
+        track?.detach(existing);
+      } catch {
+        // ignore
+      }
+      try {
+        existing.pause();
+        existing.srcObject = null;
+        existing.remove();
+      } catch {
+        // ignore
+      }
+      lkAudioElementsRef.current.delete(trackSid);
+    }
+  }, []);
+
+  const clearAllLkAudioElements = useCallback(() => {
+    lkAudioCleanupsRef.current.forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    });
+    lkAudioCleanupsRef.current.clear();
+    lkAudioElementsRef.current.forEach((el) => {
+      try {
+        el.pause();
+        el.srcObject = null;
+        el.remove();
+      } catch {
+        // ignore
+      }
+    });
+    lkAudioElementsRef.current.clear();
+    if (lkAudioContainerRef.current) {
+      try {
+        lkAudioContainerRef.current.remove();
+      } catch {
+        // ignore
+      }
+      lkAudioContainerRef.current = null;
+    }
+  }, []);
+
+  const attachLkAudioTrack = useCallback(
+    (track: RemoteTrack, trackSid: string) => {
+      if (track.kind !== Track.Kind.Audio) return;
+      const container = ensureLkAudioContainer();
+      if (!container) return;
+      let el = lkAudioElementsRef.current.get(trackSid);
+      if (!el) {
+        el = document.createElement('audio');
+        el.autoplay = true;
+        el.setAttribute('playsinline', '');
+        el.setAttribute('webkit-playsinline', '');
+        el.setAttribute('data-lk-track-sid', trackSid);
+        try {
+          track.attach(el);
+        } catch {
+          // ignore and bind MediaStream directly below
+        }
+        container.appendChild(el);
+        lkAudioElementsRef.current.set(trackSid, el);
+      }
+
+      // Only assign fallback srcObject if track.attach() left it empty (never interrupt live playback!)
+      const mst = track.mediaStreamTrack;
+      if (mst && !el.srcObject) {
+        el.srcObject = new MediaStream([mst]);
+      }
+
+      const sinkId = audioOutputDeviceRef.current;
+      if (sinkId && sinkId !== 'default' && typeof (el as any).setSinkId === 'function') {
+        void (el as any).setSinkId(sinkId).catch(() => {});
+      }
+
+      el.muted = remoteAudioMutedRef.current;
+      el.volume = Math.max(0, Math.min(1, remoteAudioVolumeRef.current));
+
+      const tryPlay = () => {
+        if (!el || el.muted || !el.srcObject) return;
+        const lk = livekitRoomRef.current;
+        el.play()
+          .then(() => {
+            if (mountedRef.current) {
+              setAudioPlaybackBlocked(Boolean(lk && lk.canPlaybackAudio === false));
+            }
+          })
+          .catch((err: any) => {
+            if (mountedRef.current && err?.name === 'NotAllowedError') {
+              setAudioPlaybackBlocked(true);
+            }
+          });
+      };
+
+      if (!lkAudioCleanupsRef.current.has(trackSid) && mst) {
+        const onUnmute = () => tryPlay();
+        mst.addEventListener('unmute', onUnmute);
+        el.addEventListener('canplay', onUnmute);
+        lkAudioCleanupsRef.current.set(trackSid, () => {
+          mst.removeEventListener('unmute', onUnmute);
+          el?.removeEventListener('canplay', onUnmute);
+        });
+      }
+
+      tryPlay();
+    },
+    [ensureLkAudioContainer]
+  );
+
+  const syncLiveKitParticipants = useCallback(
+    (room: Room) => {
+      if (!mountedRef.current) return;
+      const nextPeers: RemotePeerStream[] = [];
+      const activeAudioTrackSids = new Set<string>();
+      let foundAnyAudioTrack = false;
+      let foundLiveTeacherAudio = false;
+
+      room.remoteParticipants.forEach((p: RemoteParticipant) => {
+        let metaRole = 'student';
+        try {
+          const parsed = JSON.parse(p.metadata || '{}');
+          if (parsed?.role === 'teacher' || parsed?.role === 'admin') metaRole = 'teacher';
+        } catch {
+          // ignore invalid metadata
+        }
+        const tracks: MediaStreamTrack[] = [];
+        let isMuted = true;
+        let hasCameraVideo = false;
+        let isScreenSharing = false;
+
+        const micPub = p.getTrackPublication(Track.Source.Microphone);
+        isMuted = micPub ? Boolean(micPub.isMuted) : true;
+
+        // Attach EVERY subscribed remote audio track regardless of source or metadata timing
+        p.audioTrackPublications.forEach((pub) => {
+          if (pub.track && pub.track.kind === Track.Kind.Audio) {
+            const aTrack = pub.track.mediaStreamTrack;
+            if (aTrack && aTrack.readyState !== 'ended') {
+              tracks.push(aTrack);
+              activeAudioTrackSids.add(pub.trackSid);
+              foundAnyAudioTrack = true;
+              attachLkAudioTrack(pub.track as RemoteTrack, pub.trackSid);
+              if (!pub.isMuted && (metaRole === 'teacher' || room.remoteParticipants.size === 1)) {
+                foundLiveTeacherAudio = true;
+              }
+            }
+          }
+        });
+
+        const screenPub = p.getTrackPublication(Track.Source.ScreenShare);
+        const camPub = p.getTrackPublication(Track.Source.Camera);
+
+        if (screenPub?.track?.mediaStreamTrack && !screenPub.isMuted) {
+          tracks.push(screenPub.track.mediaStreamTrack);
+          isScreenSharing = true;
+          hasCameraVideo = true;
+        } else if (camPub?.track?.mediaStreamTrack && !camPub.isMuted) {
+          tracks.push(camPub.track.mediaStreamTrack);
+          hasCameraVideo = true;
+        }
+
+        const existingPeer = remotePeersMapRef.current.get(p.identity);
+        const prevTrackIds = existingPeer?.stream
+          ? existingPeer.stream.getTracks().map((t) => t.id).sort().join(',')
+          : '';
+        const nextTrackIds = tracks.map((t) => t.id).sort().join(',');
+        const stream =
+          tracks.length === 0
+            ? null
+            : existingPeer?.stream && prevTrackIds === nextTrackIds
+            ? existingPeer.stream
+            : new MediaStream(tracks);
+        const peerObj: RemotePeerStream = {
+          userId: p.identity,
+          userName: p.name || p.identity,
+          role: metaRole,
+          stream,
+          isMuted,
+          hasVideo: hasCameraVideo,
+          isScreenSharing,
+          connectionState: 'connected',
+        };
+        nextPeers.push(peerObj);
+        remotePeersMapRef.current.set(p.identity, peerObj);
+      });
+
+      // Prune detached audio elements whose tracks are gone
+      Array.from(lkAudioElementsRef.current.keys()).forEach((sid) => {
+        if (!activeAudioTrackSids.has(sid)) detachLkAudioTrack(sid);
+      });
+
+      // Prune participants that left LiveKit
+      const activeIds = new Set(nextPeers.map((p) => p.userId));
+      Array.from(remotePeersMapRef.current.keys()).forEach((id) => {
+        if (!activeIds.has(id)) remotePeersMapRef.current.delete(id);
+      });
+      setHasRemoteAudioTrack(foundAnyAudioTrack);
+      setTeacherAudioLive(foundLiveTeacherAudio);
+      setRemotePeers(nextPeers);
+    },
+    [attachLkAudioTrack, detachLkAudioTrack]
+  );
 
   const rebuildLocalStreamState = useCallback(() => {
     const tracks: MediaStreamTrack[] = [];
     if (isLiveTrack(audioTrackRef.current)) tracks.push(audioTrackRef.current);
     if (isLiveTrack(cameraTrackRef.current)) tracks.push(cameraTrackRef.current);
+    const prevStream = localStreamRef.current;
+    const prevIds = prevStream ? prevStream.getTracks().map((t) => t.id).sort().join(',') : '';
+    const nextIds = tracks.map((t) => t.id).sort().join(',');
+    if (prevStream && prevIds === nextIds) {
+      return prevStream;
+    }
     const stream = new MediaStream(tracks);
     localStreamRef.current = stream;
     if (mountedRef.current) {
@@ -346,12 +539,19 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   }, []);
 
   const restartAudioMeter = useCallback(() => {
+    const track = audioTrackRef.current;
+    const shouldRun = Boolean(isLiveTrack(track) && track.enabled && micEnabledRef.current);
+    const nextKey = shouldRun && track ? `${track.id}:on` : 'off';
+    if (meterTrackKeyRef.current === nextKey && (nextKey === 'off' || audioMeterRef.current)) {
+      return;
+    }
+    meterTrackKeyRef.current = nextKey;
+
     if (audioMeterRef.current) {
       audioMeterRef.current.stop();
       audioMeterRef.current = null;
     }
-    const track = audioTrackRef.current;
-    if (!isLiveTrack(track) || !track.enabled || !micEnabledRef.current) {
+    if (!shouldRun || !track) {
       if (mountedRef.current) setLocalAudioLevel(0);
       setActiveSpeakerId((prev) => (prev === userId ? null : prev));
       return;
@@ -360,7 +560,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     audioMeterRef.current = createAudioMeter(meterStream, (vol) => {
       if (!mountedRef.current) return;
       setLocalAudioLevel(vol);
-      if (vol > 18) {
+      if (vol > 12) {
         setActiveSpeakerId(userId);
       } else {
         setActiveSpeakerId((prev) => (prev === userId ? null : prev));
@@ -374,11 +574,28 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       const camPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
       const screenPub = room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
 
-      audioTrackRef.current = micPub?.track?.mediaStreamTrack || null;
-      cameraTrackRef.current = camPub?.track?.mediaStreamTrack || null;
+      const nextAudioTrack = micPub?.track?.mediaStreamTrack || null;
+      const nextCamTrack = camPub?.track?.mediaStreamTrack || null;
+      audioTrackRef.current = nextAudioTrack;
+      cameraTrackRef.current = nextCamTrack;
 
-      const micOn = Boolean(micPub && !micPub.isMuted && isLiveTrack(audioTrackRef.current));
-      const camOn = Boolean(camPub && !camPub.isMuted && isLiveTrack(cameraTrackRef.current));
+      if (nextAudioTrack) {
+        const audioSettings = nextAudioTrack.getSettings?.();
+        if (audioSettings?.deviceId && !selectedAudioIdRef.current) {
+          selectedAudioIdRef.current = audioSettings.deviceId;
+          if (mountedRef.current) setSelectedAudioInputId(audioSettings.deviceId);
+        }
+        nextAudioTrack.onended = () => {
+          if (!mountedRef.current || livekitRoomRef.current !== room) return;
+          micEnabledRef.current = false;
+          setMicrophoneEnabled(false);
+          restartAudioMeter();
+          emitMediaState();
+        };
+      }
+
+      const micOn = Boolean(micPub && !micPub.isMuted && isLiveTrack(nextAudioTrack));
+      const camOn = Boolean(camPub && !camPub.isMuted && isLiveTrack(nextCamTrack));
       const screenOn = Boolean(screenPub && !screenPub.isMuted && screenPub.track?.mediaStreamTrack);
 
       micEnabledRef.current = micOn;
@@ -386,10 +603,15 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       screenEnabledRef.current = screenOn;
 
       if (screenOn && screenPub?.track?.mediaStreamTrack) {
-        const sStream = new MediaStream([screenPub.track.mediaStreamTrack]);
-        screenStreamRef.current = sStream;
-        if (mountedRef.current) setScreenStream(sStream);
-      } else {
+        const prevS = screenStreamRef.current;
+        const prevSid = prevS?.getVideoTracks()?.[0]?.id || '';
+        const nextSid = screenPub.track.mediaStreamTrack.id;
+        if (prevSid !== nextSid) {
+          const sStream = new MediaStream([screenPub.track.mediaStreamTrack]);
+          screenStreamRef.current = sStream;
+          if (mountedRef.current) setScreenStream(sStream);
+        }
+      } else if (screenStreamRef.current) {
         screenStreamRef.current = null;
         if (mountedRef.current) setScreenStream(null);
       }
@@ -404,6 +626,62 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       emitMediaState();
     },
     [emitMediaState, rebuildLocalStreamState, restartAudioMeter]
+  );
+
+  // Guaranteed multi-fallback LiveKit microphone capture & publish helper
+  const enableLiveKitMicrophone = useCallback(
+    async (room: Room, preferredDeviceId?: string): Promise<boolean> => {
+      const publishOpts = {
+        audioPreset: { maxBitrate: 48_000 },
+        dtx: false,
+        red: true,
+      };
+      const baseCaptureOpts = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: { ideal: 1 },
+        sampleRate: { ideal: 48_000 },
+      };
+
+      const attempts: Array<() => Promise<any>> = [];
+      if (preferredDeviceId) {
+        attempts.push(() =>
+          room.localParticipant.setMicrophoneEnabled(
+            true,
+            { ...baseCaptureOpts, deviceId: preferredDeviceId },
+            publishOpts
+          )
+        );
+      }
+      attempts.push(() =>
+        room.localParticipant.setMicrophoneEnabled(true, baseCaptureOpts, publishOpts)
+      );
+      attempts.push(() => room.localParticipant.setMicrophoneEnabled(true));
+
+      let lastErr: any = null;
+      for (const run of attempts) {
+        try {
+          await run();
+          let pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+          if (pub && pub.isMuted && typeof pub.unmute === 'function') {
+            await pub.unmute().catch(() => {});
+          }
+          pub = room.localParticipant.getTrackPublication(Track.Source.Microphone);
+          const track = pub?.track?.mediaStreamTrack;
+          if (isLiveTrack(track)) {
+            track.enabled = true;
+            syncLiveKitLocalTracks(room);
+            return true;
+          }
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (lastErr) throw lastErr;
+      throw new Error('Microphone track could not be published. Check permissions and retry.');
+    },
+    [syncLiveKitLocalTracks]
   );
 
   const refreshDevices = useCallback(async () => {
@@ -692,6 +970,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
         // ignore
       }
     }
+    clearAllLkAudioElements();
     transportModeRef.current = 'webrtc_p2p';
 
     peerConnectionsRef.current.forEach((pc) => {
@@ -752,11 +1031,14 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     micEnabledRef.current = false;
     camEnabledRef.current = false;
     screenEnabledRef.current = false;
+    meterTrackKeyRef.current = 'off';
 
     if (mountedRef.current) {
       setLocalStream(null);
       setScreenStream(null);
       setRemotePeers([]);
+      setHasRemoteAudioTrack(false);
+      setTeacherAudioLive(false);
       setMicrophoneEnabled(false);
       setCameraEnabled(false);
       setScreenShareEnabled(false);
@@ -766,7 +1048,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       setTransportMode('webrtc_p2p');
       setBuiltInTurn(false);
     }
-  }, [stopCaptions]);
+  }, [clearAllLkAudioElements, stopCaptions]);
 
   // Apply adaptive quality helper
   const applyQualityConstraints = useCallback(async (preset: VideoQualityPreset) => {
@@ -786,7 +1068,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
 
   // Poll RTCPeerConnection.getStats() for real connection quality telemetry
   const sampleStats = useCallback(async () => {
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || transportModeRef.current === 'livekit') return;
     const pcs = Array.from(peerConnectionsRef.current.entries());
 
     if (activeSignalStatusRef.current === 'disconnected') {
@@ -803,12 +1085,15 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     }
 
     if (pcs.length === 0) {
+      qualityWindowRef.current = [];
+      degradedStreakRef.current = 0;
       connStateRef.current = 'EXCELLENT';
       setConnectionState('EXCELLENT');
       setConnectionStats({
         state: 'EXCELLENT',
         rttMs: null,
-        packetLossPct: null,
+        packetLossPct: 0,
+        jitterMs: null,
         bitrateKbps: null,
         resolution: isLiveTrack(cameraTrackRef.current)
           ? (() => {
@@ -823,8 +1108,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     }
 
     let maxRttMs: number | null = null;
-    let totalLost = 0;
-    let totalReceived = 0;
+    let maxJitterMs: number | null = null;
+    let deltaLost = 0;
+    let deltaReceived = 0;
     let totalBitrateKbps = 0;
     let hasBitrate = false;
     let resolution: string | null = null;
@@ -838,6 +1124,8 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
         try {
           const report = await pc.getStats();
           let bytesNow = 0;
+          let pktsRecvNow = 0;
+          let pktsLostNow = 0;
           let tsNow = 0;
 
           report.forEach((stat: any) => {
@@ -846,8 +1134,12 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
               maxRttMs = maxRttMs === null ? rtt : Math.max(maxRttMs, rtt);
             }
             if (stat.type === 'inbound-rtp' && !stat.isRemote) {
-              if (typeof stat.packetsLost === 'number') totalLost += Math.max(0, stat.packetsLost);
-              if (typeof stat.packetsReceived === 'number') totalReceived += Math.max(0, stat.packetsReceived);
+              if (typeof stat.packetsLost === 'number') pktsLostNow += Math.max(0, stat.packetsLost);
+              if (typeof stat.packetsReceived === 'number') pktsRecvNow += Math.max(0, stat.packetsReceived);
+              if (typeof stat.jitter === 'number' && Number.isFinite(stat.jitter)) {
+                const jMs = Math.round(stat.jitter * 1000);
+                maxJitterMs = maxJitterMs === null ? jMs : Math.max(maxJitterMs, jMs);
+              }
               if (typeof stat.bytesReceived === 'number') {
                 bytesNow += stat.bytesReceived;
                 tsNow = Math.max(tsNow, stat.timestamp || Date.now());
@@ -858,34 +1150,75 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
             }
           });
 
-          if (bytesNow > 0 && tsNow > 0) {
-            const prev = prevStatsRef.current.get(peerId);
-            if (prev && tsNow > prev.timestamp) {
-              const dtSec = (tsNow - prev.timestamp) / 1000;
-              if (dtSec > 0) {
+          const prev = prevStatsRef.current.get(peerId);
+          if (prev && tsNow > prev.timestamp) {
+            const dtSec = (tsNow - prev.timestamp) / 1000;
+            if (dtSec > 0) {
+              if (bytesNow >= prev.bytesReceived) {
                 totalBitrateKbps += Math.round(((bytesNow - prev.bytesReceived) * 8) / 1000 / dtSec);
                 hasBitrate = true;
               }
+              deltaReceived += Math.max(0, pktsRecvNow - prev.packetsReceived);
+              deltaLost += Math.max(0, pktsLostNow - prev.packetsLost);
             }
-            prevStatsRef.current.set(peerId, { bytesReceived: bytesNow, timestamp: tsNow });
           }
+          prevStatsRef.current.set(peerId, {
+            bytesReceived: bytesNow,
+            packetsReceived: pktsRecvNow,
+            packetsLost: pktsLostNow,
+            timestamp: tsNow || Date.now(),
+          });
         } catch {
           // ignore transient getStats errors
         }
       })
     );
 
-    const lossPct =
-      totalReceived + totalLost > 0
-        ? Math.round((totalLost / (totalReceived + totalLost)) * 1000) / 10
+    const rawLossPct =
+      deltaReceived + deltaLost > 0
+        ? Math.round((deltaLost / (deltaReceived + deltaLost)) * 1000) / 10
         : null;
+
+    // Rolling window smoothing (last 3 samples) prevents false Poor alerts on single spikes
+    const win = qualityWindowRef.current;
+    win.push({ rttMs: maxRttMs, lossPct: rawLossPct, jitterMs: maxJitterMs });
+    if (win.length > 3) win.shift();
+    const avgOf = (vals: Array<number | null>): number | null => {
+      const nums = vals.filter((v): v is number => v !== null && Number.isFinite(v));
+      if (nums.length === 0) return null;
+      return Math.round((nums.reduce((a, b) => a + b, 0) / nums.length) * 10) / 10;
+    };
+    const smoothRtt = avgOf(win.map((w) => w.rttMs));
+    const smoothLoss = avgOf(win.map((w) => w.lossPct));
+    const smoothJitter = avgOf(win.map((w) => w.jitterMs));
+
+    const isSamplePoor =
+      (smoothRtt !== null && smoothRtt >= 350) ||
+      (smoothLoss !== null && smoothLoss >= 6) ||
+      (smoothJitter !== null && smoothJitter >= 60);
+    if (isSamplePoor) {
+      degradedStreakRef.current += 1;
+    } else {
+      degradedStreakRef.current = 0;
+    }
 
     let nextState: LiveConnectionState = 'GOOD';
     if (anyReconnecting && maxRttMs === null) {
       nextState = 'RECONNECTING';
-    } else if ((maxRttMs !== null && maxRttMs > 320) || (lossPct !== null && lossPct > 6)) {
+    } else if (isSamplePoor && degradedStreakRef.current >= 2) {
       nextState = 'POOR';
-    } else if ((maxRttMs !== null && maxRttMs < 110) && (lossPct === null || lossPct < 1.5)) {
+    } else if (
+      (smoothRtt !== null && smoothRtt >= 200) ||
+      (smoothLoss !== null && smoothLoss >= 3) ||
+      (smoothJitter !== null && smoothJitter >= 35) ||
+      isSamplePoor
+    ) {
+      nextState = 'MODERATE';
+    } else if (
+      (smoothRtt === null || smoothRtt < 100) &&
+      (smoothLoss === null || smoothLoss < 1) &&
+      (smoothJitter === null || smoothJitter < 20)
+    ) {
       nextState = 'EXCELLENT';
     } else {
       nextState = 'GOOD';
@@ -901,8 +1234,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       setConnectionState(nextState);
       setConnectionStats({
         state: nextState,
-        rttMs: maxRttMs,
-        packetLossPct: lossPct,
+        rttMs: smoothRtt !== null ? Math.round(smoothRtt) : maxRttMs,
+        packetLossPct: smoothLoss ?? 0,
+        jitterMs: smoothJitter !== null ? Math.round(smoothJitter) : maxJitterMs,
         bitrateKbps: hasBitrate ? Math.max(0, totalBitrateKbps) : null,
         resolution,
         activePeers: pcs.length,
@@ -910,7 +1244,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       });
     }
 
-    // Adaptive quality when set to Auto
+    // Audio-first adaptive video scaling when set to Auto (never drops audio!)
     if (qualityRef.current === 'auto') {
       if (nextState === 'POOR' && adaptiveAppliedRef.current !== 'low') {
         adaptiveAppliedRef.current = 'low';
@@ -1027,6 +1361,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   useEffect(() => {
     mountedRef.current = true;
     if (!isOpen) return;
+    let cancelled = false;
+    const runId = ++sessionRunIdRef.current;
+    const isStale = () => cancelled || sessionRunIdRef.current !== runId || !mountedRef.current;
 
     const handleIncomingSignal = async (signal: IncomingSignal) => {
       if (!mountedRef.current) return;
@@ -1123,7 +1460,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
         }
       }
 
-      // Forward classroom events (reactions, mute_request, mute_all, remove_participant, hand_raise, hand_response)
+      // Forward classroom events (reactions, remove_participant, hand_raise, hand_response)
       onSignalEventRef.current?.(signal);
     };
 
@@ -1194,6 +1531,10 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       (status) => {
         activeSignalStatusRef.current = status;
         if (!mountedRef.current) return;
+        // CRITICAL: Never let auxiliary chat/reaction polling turn a healthy LiveKit stream red!
+        if (transportModeRef.current === 'livekit' && livekitRoomRef.current) {
+          return;
+        }
         if (status === 'disconnected') {
           connStateRef.current = 'DISCONNECTED';
           setConnectionState('DISCONNECTED');
@@ -1209,11 +1550,13 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       // Check server for real LiveKit SFU token (built-in TURN/TLS — no manual TURN needed!)
       let connectedViaLiveKit = false;
       try {
-        let sessionTok = '';
-        try {
-          sessionTok = localStorage.getItem('edunova_session_token') || '';
-        } catch {
-          sessionTok = '';
+        let sessionTok = sessionTokenRef.current || '';
+        if (!sessionTok) {
+          try {
+            sessionTok = localStorage.getItem('edunova_session_token') || '';
+          } catch {
+            sessionTok = '';
+          }
         }
         const tokenRes = await fetch('/api/live/token', {
           method: 'POST',
@@ -1225,8 +1568,15 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
           body: JSON.stringify({ roomId, userId, userName, role }),
         });
         const tokenData = await tokenRes.json().catch(() => null);
+        if (isStale()) return;
+
+        if (tokenRes.ok && tokenData) {
+          const allowedPub = roleRef.current !== 'student' && tokenData?.permissions?.canPublishAudio !== false;
+          canPublishAudioRef.current = allowedPub;
+          setCanPublishAudio(allowedPub);
+        }
+
         if (
-          mountedRef.current &&
           tokenRes.ok &&
           tokenData?.provider === 'livekit' &&
           tokenData?.livekitUrl &&
@@ -1237,14 +1587,21 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
             adaptiveStream: true,
             dynacast: true,
             stopLocalTrackOnUnpublish: true,
+            audioCaptureDefaults: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              channelCount: { ideal: 1 },
+            },
             videoCaptureDefaults: {
               facingMode: facingModeRef.current,
               resolution: VideoPresets.h720.resolution,
             },
             publishDefaults: {
               simulcast: true,
-              dtx: true,
+              dtx: false,
               red: true,
+              audioPreset: { maxBitrate: 48_000 },
               videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360, VideoPresets.h720],
             },
           });
@@ -1253,59 +1610,112 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
             if (q === ConnectionQuality.Excellent) return 'EXCELLENT';
             if (q === ConnectionQuality.Good) return 'GOOD';
             if (q === ConnectionQuality.Poor) return 'POOR';
-            return 'RECONNECTING';
+            if (q === ConnectionQuality.Lost) return 'RECONNECTING';
+            return 'MODERATE';
           };
 
           room.on(RoomEvent.ParticipantConnected, () => syncLiveKitParticipants(room));
           room.on(RoomEvent.ParticipantDisconnected, () => syncLiveKitParticipants(room));
-          room.on(RoomEvent.TrackSubscribed, () => syncLiveKitParticipants(room));
-          room.on(RoomEvent.TrackUnsubscribed, () => syncLiveKitParticipants(room));
-          room.on(RoomEvent.TrackMuted, () => {
+          room.on(RoomEvent.TrackPublished, (publication: RemoteTrackPublication) => {
+            if (
+              publication.kind === Track.Kind.Audio &&
+              !publication.isSubscribed &&
+              typeof publication.setSubscribed === 'function'
+            ) {
+              try {
+                publication.setSubscribed(true);
+              } catch {
+                // ignore
+              }
+            }
             syncLiveKitParticipants(room);
-            syncLiveKitLocalTracks(room);
           });
-          room.on(RoomEvent.TrackUnmuted, () => {
+          room.on(
+            RoomEvent.TrackSubscribed,
+            (track: RemoteTrack, publication: RemoteTrackPublication) => {
+              if (track.kind === Track.Kind.Audio) {
+                attachLkAudioTrack(track, publication.trackSid);
+              }
+              syncLiveKitParticipants(room);
+            }
+          );
+          room.on(
+            RoomEvent.TrackUnsubscribed,
+            (track: RemoteTrack, publication: RemoteTrackPublication) => {
+              if (track.kind === Track.Kind.Audio) {
+                detachLkAudioTrack(publication.trackSid, track);
+              }
+              syncLiveKitParticipants(room);
+            }
+          );
+          room.on(RoomEvent.TrackMuted, (_pub, participant) => {
             syncLiveKitParticipants(room);
-            syncLiveKitLocalTracks(room);
+            if (participant === room.localParticipant) {
+              syncLiveKitLocalTracks(room);
+            }
+          });
+          room.on(RoomEvent.TrackUnmuted, (_pub, participant) => {
+            syncLiveKitParticipants(room);
+            if (participant === room.localParticipant) {
+              syncLiveKitLocalTracks(room);
+            }
           });
           room.on(RoomEvent.LocalTrackPublished, () => syncLiveKitLocalTracks(room));
           room.on(RoomEvent.LocalTrackUnpublished, () => syncLiveKitLocalTracks(room));
+          room.on(RoomEvent.MediaDevicesError, (err: Error) => {
+            if (isStale()) return;
+            setMediaError(formatMediaError(err, 'microphone'));
+          });
           room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
-            if (!mountedRef.current) return;
+            if (isStale()) return;
             setActiveSpeakerId(speakers[0]?.identity || null);
           });
           room.on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
-            if (!mountedRef.current || participant !== room.localParticipant) return;
-            const mapped = mapLkQuality(quality);
-            connStateRef.current = mapped;
-            setConnectionState(mapped);
-            setConnectionStats((prev) => ({ ...prev, state: mapped }));
+            if (isStale() || participant !== room.localParticipant) return;
+            const rawMapped = mapLkQuality(quality);
+            // Debounce transient Poor reports from LiveKit SFU
+            if (rawMapped === 'POOR') {
+              degradedStreakRef.current += 1;
+            } else {
+              degradedStreakRef.current = 0;
+            }
+            const effective = rawMapped === 'POOR' && degradedStreakRef.current < 2 ? 'MODERATE' : rawMapped;
+            connStateRef.current = effective;
+            setConnectionState(effective);
+            setConnectionStats((prev) => ({ ...prev, state: effective }));
           });
           room.on(RoomEvent.Reconnecting, () => {
-            if (!mountedRef.current) return;
+            if (isStale()) return;
             connStateRef.current = 'RECONNECTING';
             setConnectionState('RECONNECTING');
             setConnectionStats((prev) => ({ ...prev, state: 'RECONNECTING' }));
           });
           room.on(RoomEvent.Reconnected, () => {
-            if (!mountedRef.current) return;
+            if (isStale()) return;
             connStateRef.current = 'EXCELLENT';
             setConnectionState('EXCELLENT');
             setConnectionStats((prev) => ({ ...prev, state: 'EXCELLENT' }));
             syncLiveKitParticipants(room);
+            syncLiveKitLocalTracks(room);
+            if (roleRef.current !== 'student' && micEnabledRef.current && !isLiveTrack(audioTrackRef.current)) {
+              void enableLiveKitMicrophone(room, selectedAudioIdRef.current || undefined).catch(() => {});
+            }
           });
           room.on(RoomEvent.Disconnected, () => {
-            if (!mountedRef.current) return;
+            if (isStale()) return;
+            livekitRoomRef.current = null;
             connStateRef.current = 'DISCONNECTED';
             setConnectionState('DISCONNECTED');
+            setConnectionStats((prev) => ({ ...prev, state: 'DISCONNECTED', activePeers: 0 }));
           });
           room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
-            if (!mountedRef.current) return;
+            if (isStale()) return;
             setAudioPlaybackBlocked(!room.canPlaybackAudio);
           });
 
           await room.connect(tokenData.livekitUrl, tokenData.token);
-          if (!mountedRef.current) {
+          if (isStale()) {
+            room.removeAllListeners();
             void room.disconnect();
             return;
           }
@@ -1320,10 +1730,10 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
           if (typeof room.startAudio === 'function') {
             room.startAudio()
               .then(() => {
-                if (mountedRef.current) setAudioPlaybackBlocked(!room.canPlaybackAudio);
+                if (!isStale()) setAudioPlaybackBlocked(!room.canPlaybackAudio);
               })
               .catch(() => {
-                if (mountedRef.current) setAudioPlaybackBlocked(true);
+                if (!isStale()) setAudioPlaybackBlocked(true);
               });
           } else {
             setAudioPlaybackBlocked(!room.canPlaybackAudio);
@@ -1331,24 +1741,29 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
 
           // Strictly only teacher/admin can publish audio/video (server token also enforces canPublish: false for students)
           const canPublishLocal = roleRef.current !== 'student' && tokenData?.permissions?.canPublishAudio !== false;
-          if (canPublishLocal && initialAudioEnabled) {
+          if (roleRef.current !== 'student' && tokenData?.permissions?.canPublishAudio === false) {
+            setMediaError('Audio publishing denied by your session. Please sign in again as Teacher to broadcast voice.');
+          } else if (canPublishLocal && initialAudioEnabled) {
             try {
-              await room.localParticipant.setMicrophoneEnabled(true);
+              await enableLiveKitMicrophone(room, selectedAudioIdRef.current || undefined);
             } catch (err: any) {
-              setMediaError(formatMediaError(err, 'microphone'));
+              if (!isStale()) setMediaError(formatMediaError(err, 'microphone'));
             }
           }
+          if (isStale()) return;
           if (canPublishLocal && initialVideoEnabled && tokenData?.permissions?.canPublishVideo !== false) {
             try {
               await room.localParticipant.setCameraEnabled(true);
             } catch (err: any) {
-              setMediaError(formatMediaError(err, 'camera'));
+              if (!isStale()) setMediaError(formatMediaError(err, 'camera'));
             }
           }
+          if (isStale()) return;
 
           if (roleRef.current !== 'student') {
             await refreshDevices();
           }
+          if (isStale()) return;
           syncLiveKitLocalTracks(room);
           syncLiveKitParticipants(room);
           setConnectionState('EXCELLENT');
@@ -1366,7 +1781,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
 
           // Start lightweight signaling purely for classroom events (chat, reactions, hand raise, polls/doubts)
           sig.start();
-          statsIntervalRef.current = setInterval(() => {
+          statsIntervalRef.current = setInterval(async () => {
             if (!mountedRef.current || !livekitRoomRef.current) return;
             const r = livekitRoomRef.current;
             const camTrack = cameraTrackRef.current;
@@ -1375,9 +1790,93 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
               const s = camTrack.getSettings();
               if (s.width && s.height) res = `${s.width}x${s.height}`;
             }
+            let rttMs: number | null = null;
+            let jitterMs: number | null = null;
+            let bitrateKbps: number | null = null;
+            let lossPct: number | null = null;
+            try {
+              const subPc: RTCPeerConnection | undefined = (r as any).engine?.pcManager?.subscriber?.pc;
+              const pubPc: RTCPeerConnection | undefined = (r as any).engine?.pcManager?.publisher?.pc;
+              const targetPc = roleRef.current === 'student' ? subPc || pubPc : pubPc || subPc;
+              if (targetPc && typeof targetPc.getStats === 'function') {
+                const report = await targetPc.getStats();
+                let bytesNow = 0;
+                let pktsRecv = 0;
+                let pktsLost = 0;
+                let tsNow = 0;
+                const isPublisher = roleRef.current !== 'student';
+                report.forEach((stat: any) => {
+                  if (stat.type === 'candidate-pair' && stat.state === 'succeeded' && typeof stat.currentRoundTripTime === 'number') {
+                    const v = Math.round(stat.currentRoundTripTime * 1000);
+                    rttMs = rttMs === null ? v : Math.max(rttMs, v);
+                  }
+                  if (isPublisher && stat.type === 'remote-inbound-rtp') {
+                    if (typeof stat.roundTripTime === 'number' && Number.isFinite(stat.roundTripTime)) {
+                      const v = Math.round(stat.roundTripTime * 1000);
+                      rttMs = rttMs === null ? v : Math.max(rttMs, v);
+                    }
+                    if (typeof stat.packetsLost === 'number') pktsLost += Math.max(0, stat.packetsLost);
+                    if (typeof stat.jitter === 'number' && Number.isFinite(stat.jitter)) {
+                      const j = Math.round(stat.jitter * 1000);
+                      jitterMs = jitterMs === null ? j : Math.max(jitterMs, j);
+                    }
+                  }
+                  if (isPublisher && stat.type === 'outbound-rtp' && !stat.isRemote) {
+                    if (typeof stat.packetsSent === 'number') pktsRecv += Math.max(0, stat.packetsSent);
+                    if (typeof stat.bytesSent === 'number') {
+                      bytesNow += stat.bytesSent;
+                      tsNow = Math.max(tsNow, stat.timestamp || Date.now());
+                    }
+                    if (stat.kind === 'video' && stat.frameWidth && stat.frameHeight) {
+                      res = `${stat.frameWidth}x${stat.frameHeight}`;
+                    }
+                  }
+                  if (!isPublisher && stat.type === 'inbound-rtp' && !stat.isRemote) {
+                    if (typeof stat.packetsLost === 'number') pktsLost += Math.max(0, stat.packetsLost);
+                    if (typeof stat.packetsReceived === 'number') pktsRecv += Math.max(0, stat.packetsReceived);
+                    if (typeof stat.jitter === 'number' && Number.isFinite(stat.jitter)) {
+                      const j = Math.round(stat.jitter * 1000);
+                      jitterMs = jitterMs === null ? j : Math.max(jitterMs, j);
+                    }
+                    if (typeof stat.bytesReceived === 'number') {
+                      bytesNow += stat.bytesReceived;
+                      tsNow = Math.max(tsNow, stat.timestamp || Date.now());
+                    }
+                    if (stat.kind === 'video' && stat.frameWidth && stat.frameHeight) {
+                      res = `${stat.frameWidth}x${stat.frameHeight}`;
+                    }
+                  }
+                });
+                const prev = prevStatsRef.current.get('__livekit__');
+                if (prev && tsNow > prev.timestamp) {
+                  const dtSec = (tsNow - prev.timestamp) / 1000;
+                  if (dtSec > 0 && bytesNow >= prev.bytesReceived) {
+                    bitrateKbps = Math.round(((bytesNow - prev.bytesReceived) * 8) / 1000 / dtSec);
+                  }
+                  const dRecv = Math.max(0, pktsRecv - prev.packetsReceived);
+                  const dLost = Math.max(0, pktsLost - prev.packetsLost);
+                  if (dRecv + dLost > 0) {
+                    lossPct = Math.round((dLost / (dRecv + dLost)) * 1000) / 10;
+                  }
+                }
+                prevStatsRef.current.set('__livekit__', {
+                  bytesReceived: bytesNow,
+                  packetsReceived: pktsRecv,
+                  packetsLost: pktsLost,
+                  timestamp: tsNow || Date.now(),
+                });
+              }
+            } catch {
+              // ignore transient stats error
+            }
+            if (!mountedRef.current) return;
             setConnectionStats((prev) => ({
               ...prev,
               state: connStateRef.current,
+              rttMs: rttMs ?? prev.rttMs,
+              jitterMs: jitterMs ?? prev.jitterMs,
+              packetLossPct: lossPct ?? prev.packetLossPct,
+              bitrateKbps: bitrateKbps ?? prev.bitrateKbps,
               activePeers: r.remoteParticipants.size,
               resolution: res || prev.resolution,
               engine: 'LiveKit SFU (Built-in TURN)',
@@ -1402,9 +1901,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
         }
       }
 
-      if (!connectedViaLiveKit && mountedRef.current) {
+      if (!connectedViaLiveKit && !isStale()) {
         await initializeLocalMedia(initialAudioEnabled, initialVideoEnabled);
-        if (mountedRef.current) {
+        if (!isStale()) {
           sig.start();
           sampleStats();
           statsIntervalRef.current = setInterval(sampleStats, 3000);
@@ -1415,11 +1914,35 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     const handleDeviceChange = () => {
       refreshDevices();
     };
+    const handleFirstUserGestureAudioUnlock = () => {
+      const lk = livekitRoomRef.current;
+      if (lk && roleRef.current === 'student') {
+        if (typeof lk.startAudio === 'function') {
+          lk.startAudio()
+            .then(() => {
+              if (mountedRef.current) setAudioPlaybackBlocked(!lk.canPlaybackAudio);
+            })
+            .catch(() => {});
+        }
+        lkAudioElementsRef.current.forEach((el) => {
+          if (!el.muted && el.srcObject && el.paused) {
+            el.play().catch(() => {});
+          }
+        });
+      }
+    };
     navigator.mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
+    window.addEventListener('pointerdown', handleFirstUserGestureAudioUnlock, { passive: true });
+    window.addEventListener('touchstart', handleFirstUserGestureAudioUnlock, { passive: true });
+    window.addEventListener('keydown', handleFirstUserGestureAudioUnlock, { passive: true });
 
     return () => {
+      cancelled = true;
       mountedRef.current = false;
       navigator.mediaDevices?.removeEventListener?.('devicechange', handleDeviceChange);
+      window.removeEventListener('pointerdown', handleFirstUserGestureAudioUnlock);
+      window.removeEventListener('touchstart', handleFirstUserGestureAudioUnlock);
+      window.removeEventListener('keydown', handleFirstUserGestureAudioUnlock);
       cleanupAll();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1435,8 +1958,16 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       const lk = livekitRoomRef.current;
       if (lk) {
         const nextOn = !micEnabledRef.current;
-        await lk.localParticipant.setMicrophoneEnabled(nextOn);
-        syncLiveKitLocalTracks(lk);
+        if (nextOn) {
+          if (!canPublishAudioRef.current) {
+            setMediaError('Audio publishing denied by your session. Please sign in again as Teacher.');
+            return;
+          }
+          await enableLiveKitMicrophone(lk, selectedAudioIdRef.current || undefined);
+        } else {
+          await lk.localParticipant.setMicrophoneEnabled(false);
+          syncLiveKitLocalTracks(lk);
+        }
         return;
       }
       const track = audioTrackRef.current;
@@ -1486,7 +2017,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     } finally {
       micLockRef.current = false;
     }
-  }, [emitMediaState, rebuildLocalStreamState, refreshDevices, replaceTrackOnPeers, restartAudioMeter]);
+  }, [emitMediaState, enableLiveKitMicrophone, rebuildLocalStreamState, refreshDevices, replaceTrackOnPeers, restartAudioMeter, syncLiveKitLocalTracks]);
 
   // Force mute (used when teacher requests Mute / Mute All)
   const forceMute = useCallback(() => {
@@ -1713,11 +2244,17 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
 
   // 5. Audio Output Device selection
   const setAudioOutput = useCallback((deviceId: string) => {
+    audioOutputDeviceRef.current = deviceId || 'default';
     setAudioOutputDevice(deviceId);
     const lk = livekitRoomRef.current;
     if (lk && deviceId) {
       void lk.switchActiveDevice('audiooutput', deviceId).catch(() => {});
     }
+    lkAudioElementsRef.current.forEach((el) => {
+      if (deviceId && deviceId !== 'default' && typeof (el as any).setSinkId === 'function') {
+        void (el as any).setSinkId(deviceId).catch(() => {});
+      }
+    });
   }, []);
 
   // 6. Specific Audio Input selection
@@ -1733,8 +2270,21 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
           selectedAudioIdRef.current = deviceId;
           setSelectedAudioInputId(deviceId);
           syncLiveKitLocalTracks(lk);
+          if (micEnabledRef.current && canPublishAudioRef.current && !isLiveTrack(audioTrackRef.current)) {
+            await enableLiveKitMicrophone(lk, deviceId);
+          }
         } catch (err: any) {
-          setMediaError(formatMediaError(err, 'microphone'));
+          if (micEnabledRef.current && canPublishAudioRef.current) {
+            try {
+              await enableLiveKitMicrophone(lk, deviceId);
+              selectedAudioIdRef.current = deviceId;
+              setSelectedAudioInputId(deviceId);
+            } catch (fallbackErr: any) {
+              setMediaError(formatMediaError(fallbackErr || err, 'microphone'));
+            }
+          } else {
+            setMediaError(formatMediaError(err, 'microphone'));
+          }
         } finally {
           micLockRef.current = false;
         }
@@ -1765,7 +2315,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
         micLockRef.current = false;
       }
     },
-    [emitMediaState, rebuildLocalStreamState, replaceTrackOnPeers, restartAudioMeter]
+    [emitMediaState, enableLiveKitMicrophone, rebuildLocalStreamState, replaceTrackOnPeers, restartAudioMeter, syncLiveKitLocalTracks]
   );
 
   // 7. Specific Video Input selection
@@ -1823,7 +2373,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
         camLockRef.current = false;
       }
     },
-    [emitMediaState, rebuildLocalStreamState, replaceTrackOnPeers]
+    [emitMediaState, rebuildLocalStreamState, replaceTrackOnPeers, syncLiveKitLocalTracks]
   );
 
   // 8. Screen Sharing (real getDisplayMedia + clean restore of camera track)
@@ -1898,7 +2448,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     } finally {
       screenLockRef.current = false;
     }
-  }, [emitMediaState, replaceTrackOnPeers, stopScreenShareInternal]);
+  }, [emitMediaState, replaceTrackOnPeers, stopScreenShareInternal, syncLiveKitLocalTracks]);
 
   // 9. Live Captions (Web Speech API where supported)
   const toggleCaptions = useCallback(() => {
@@ -1965,21 +2515,74 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
 
   const retryMedia = useCallback(async () => {
     if (roleRef.current === 'student') return;
+    setMediaError(null);
+    const lk = livekitRoomRef.current;
+    if (lk) {
+      if (!canPublishAudioRef.current) {
+        setMediaError('Audio publishing denied by your session. Please sign in again as Teacher.');
+        return;
+      }
+      try {
+        await enableLiveKitMicrophone(lk, selectedAudioIdRef.current || undefined);
+        if (initialVideoEnabled || camEnabledRef.current) {
+          await lk.localParticipant.setCameraEnabled(true).catch((err: any) => {
+            setMediaError(formatMediaError(err, 'camera'));
+          });
+        }
+        syncLiveKitLocalTracks(lk);
+        return;
+      } catch (err: any) {
+        setMediaError(formatMediaError(err, 'microphone'));
+        return;
+      }
+    }
     await initializeLocalMedia(true, initialVideoEnabled || camEnabledRef.current);
-  }, [initialVideoEnabled, initializeLocalMedia]);
+  }, [enableLiveKitMicrophone, initialVideoEnabled, initializeLocalMedia, syncLiveKitLocalTracks]);
+
+  const setRemoteAudioOutput = useCallback((muted: boolean, volume: number) => {
+    const safeVol = Math.max(0, Math.min(1, volume));
+    remoteAudioMutedRef.current = muted;
+    remoteAudioVolumeRef.current = safeVol;
+    lkAudioElementsRef.current.forEach((el) => {
+      el.muted = muted;
+      el.volume = safeVol;
+      if (!muted && el.paused && el.srcObject) {
+        el.play()
+          .then(() => {
+            if (mountedRef.current) setAudioPlaybackBlocked(false);
+          })
+          .catch(() => {});
+      }
+    });
+  }, []);
 
   const unlockAudio = useCallback(async () => {
     const lk = livekitRoomRef.current;
+    let blocked = false;
     if (lk && typeof lk.startAudio === 'function') {
       try {
         await lk.startAudio();
-        if (mountedRef.current) setAudioPlaybackBlocked(!lk.canPlaybackAudio);
+        blocked = !lk.canPlaybackAudio;
       } catch {
-        if (mountedRef.current) setAudioPlaybackBlocked(true);
+        blocked = true;
       }
-    } else if (mountedRef.current) {
-      setAudioPlaybackBlocked(false);
     }
+    const playPromises: Promise<void>[] = [];
+    lkAudioElementsRef.current.forEach((el) => {
+      el.muted = remoteAudioMutedRef.current;
+      el.volume = Math.max(0, Math.min(1, remoteAudioVolumeRef.current));
+      if (!el.muted) {
+        playPromises.push(
+          el.play().catch((err: any) => {
+            if (err?.name === 'NotAllowedError') blocked = true;
+          })
+        );
+      }
+    });
+    if (playPromises.length > 0) {
+      await Promise.allSettled(playPromises);
+    }
+    if (mountedRef.current) setAudioPlaybackBlocked(blocked);
   }, []);
 
   const canSwitchCamera = devices.videoInputs.length >= 2 || isLikelyMobileDevice();
@@ -2026,7 +2629,11 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     clearMediaError,
     retryMedia,
     unlockAudio,
+    setRemoteAudioOutput,
     audioPlaybackBlocked,
+    hasRemoteAudioTrack,
+    teacherAudioLive,
+    canPublishAudio,
     cleanupAll,
   };
 }

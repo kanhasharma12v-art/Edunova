@@ -1,0 +1,1035 @@
+{
+  "classId": "live_1798624542588_4q7tloj",
+  "status": "LIVE",
+  "startedAtTs": 1798624560682,
+  "endedAtTs": 1798626029248,
+  "latestTs": 1798626172228,
+  "frameSeq": 78,
+  "audioSeq": 0,
+  "wbSeq": 35,
+  "frames": [
+    {
+      "seq": 1,
+      "ts": 1798624560682,
+      "offsetMs": 0,
+      "file": "f_000001.jpg",
+      "mode": "camera",
+      "contentType": "image/jpeg",
+      "bytes": 18260
+    },
+    {
+      "seq": 2,
+      "ts": 1798624563316,
+      "offsetMs": 2634,
+      "file": "f_000002.jpg",
+      "mode": "camera",
+      "contentType": "image/jpeg",
+      "bytes": 24734
+    },
+    {
+      "seq": 3,
+      "ts": 1798624566959,
+      "offsetMs": 6277,
+      "file": "f_000003.jpg",
+      "mode": "camera",
+      "contentType": "image/jpeg",
+      "bytes": 29108
+    },
+    {
+      "seq": 4,
+      "ts": 1798624573820,
+      "offsetMs": 13138,
+      "file": "f_000004.jpg",
+      "mode": "camera",
+      "contentType": "image/jpeg",
+      "bytes": 9562
+    },
+    {
+      "seq": 5,
+      "ts": 1798624576804,
+      "offsetMs": 16122,
+      "file": "f_000005.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 6,
+      "ts": 1798624580586,
+      "offsetMs": 19904,
+      "file": "f_000006.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8959
+    },
+    {
+      "seq": 7,
+      "ts": 1798624586405,
+      "offsetMs": 25723,
+      "file": "f_000007.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8959
+    },
+    {
+      "seq": 8,
+      "ts": 1798624594584,
+      "offsetMs": 33902,
+      "file": "f_000008.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8959
+    },
+    {
+      "seq": 9,
+      "ts": 1798624597166,
+      "offsetMs": 36484,
+      "file": "f_000009.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8959
+    },
+    {
+      "seq": 10,
+      "ts": 1798624599375,
+      "offsetMs": 38693,
+      "file": "f_000010.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9186
+    },
+    {
+      "seq": 11,
+      "ts": 1798624602173,
+      "offsetMs": 41491,
+      "file": "f_000011.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8990
+    },
+    {
+      "seq": 12,
+      "ts": 1798624607613,
+      "offsetMs": 46931,
+      "file": "f_000012.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12675
+    },
+    {
+      "seq": 13,
+      "ts": 1798624612913,
+      "offsetMs": 52231,
+      "file": "f_000013.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8959
+    },
+    {
+      "seq": 14,
+      "ts": 1798624614589,
+      "offsetMs": 53907,
+      "file": "f_000014.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9077
+    },
+    {
+      "seq": 15,
+      "ts": 1798624618936,
+      "offsetMs": 58254,
+      "file": "f_000015.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9806
+    },
+    {
+      "seq": 16,
+      "ts": 1798624622181,
+      "offsetMs": 61499,
+      "file": "f_000016.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 11646
+    },
+    {
+      "seq": 17,
+      "ts": 1798624624130,
+      "offsetMs": 63448,
+      "file": "f_000017.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 11715
+    },
+    {
+      "seq": 18,
+      "ts": 1798624626930,
+      "offsetMs": 66248,
+      "file": "f_000018.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 11715
+    },
+    {
+      "seq": 19,
+      "ts": 1798624629171,
+      "offsetMs": 68489,
+      "file": "f_000019.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9682
+    },
+    {
+      "seq": 20,
+      "ts": 1798624633719,
+      "offsetMs": 73037,
+      "file": "f_000020.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8956
+    },
+    {
+      "seq": 21,
+      "ts": 1798624637468,
+      "offsetMs": 76786,
+      "file": "f_000021.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 22,
+      "ts": 1798624641901,
+      "offsetMs": 81219,
+      "file": "f_000022.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 23,
+      "ts": 1798624644259,
+      "offsetMs": 83577,
+      "file": "f_000023.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 24,
+      "ts": 1798624649885,
+      "offsetMs": 89203,
+      "file": "f_000024.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 25,
+      "ts": 1798624652665,
+      "offsetMs": 91983,
+      "file": "f_000025.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 26,
+      "ts": 1798624654174,
+      "offsetMs": 93492,
+      "file": "f_000026.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 27,
+      "ts": 1798624656141,
+      "offsetMs": 95459,
+      "file": "f_000027.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 28,
+      "ts": 1798624659711,
+      "offsetMs": 99029,
+      "file": "f_000028.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 29,
+      "ts": 1798624662086,
+      "offsetMs": 101404,
+      "file": "f_000029.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 30,
+      "ts": 1798624664798,
+      "offsetMs": 104116,
+      "file": "f_000030.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 31,
+      "ts": 1798624674399,
+      "offsetMs": 113717,
+      "file": "f_000031.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 32,
+      "ts": 1798624676416,
+      "offsetMs": 115734,
+      "file": "f_000032.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 33,
+      "ts": 1798624679158,
+      "offsetMs": 118476,
+      "file": "f_000033.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 34,
+      "ts": 1798624684658,
+      "offsetMs": 123976,
+      "file": "f_000034.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 35,
+      "ts": 1798624686904,
+      "offsetMs": 126222,
+      "file": "f_000035.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 36,
+      "ts": 1798624689707,
+      "offsetMs": 129025,
+      "file": "f_000036.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 37,
+      "ts": 1798624691873,
+      "offsetMs": 131191,
+      "file": "f_000037.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 8926
+    },
+    {
+      "seq": 38,
+      "ts": 1798624700202,
+      "offsetMs": 139520,
+      "file": "f_000038.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9106
+    },
+    {
+      "seq": 39,
+      "ts": 1798624702398,
+      "offsetMs": 141716,
+      "file": "f_000039.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9106
+    },
+    {
+      "seq": 40,
+      "ts": 1798624704090,
+      "offsetMs": 143408,
+      "file": "f_000040.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9396
+    },
+    {
+      "seq": 41,
+      "ts": 1798624708046,
+      "offsetMs": 147364,
+      "file": "f_000041.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9396
+    },
+    {
+      "seq": 42,
+      "ts": 1798624710171,
+      "offsetMs": 149489,
+      "file": "f_000042.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9396
+    },
+    {
+      "seq": 43,
+      "ts": 1798624714457,
+      "offsetMs": 153775,
+      "file": "f_000043.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9396
+    },
+    {
+      "seq": 44,
+      "ts": 1798624717970,
+      "offsetMs": 157288,
+      "file": "f_000044.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9396
+    },
+    {
+      "seq": 45,
+      "ts": 1798626041400,
+      "offsetMs": 1480718,
+      "file": "f_000045.jpg",
+      "mode": "camera",
+      "contentType": "image/jpeg",
+      "bytes": 9734
+    },
+    {
+      "seq": 46,
+      "ts": 1798626046715,
+      "offsetMs": 1486033,
+      "file": "f_000046.jpg",
+      "mode": "camera",
+      "contentType": "image/jpeg",
+      "bytes": 9146
+    },
+    {
+      "seq": 47,
+      "ts": 1798626049402,
+      "offsetMs": 1488720,
+      "file": "f_000047.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9396
+    },
+    {
+      "seq": 48,
+      "ts": 1798626056001,
+      "offsetMs": 1495319,
+      "file": "f_000048.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9513
+    },
+    {
+      "seq": 49,
+      "ts": 1798626058363,
+      "offsetMs": 1497681,
+      "file": "f_000049.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12157
+    },
+    {
+      "seq": 50,
+      "ts": 1798626060706,
+      "offsetMs": 1500024,
+      "file": "f_000050.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12157
+    },
+    {
+      "seq": 51,
+      "ts": 1798626066717,
+      "offsetMs": 1506035,
+      "file": "f_000051.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12472
+    },
+    {
+      "seq": 52,
+      "ts": 1798626070247,
+      "offsetMs": 1509565,
+      "file": "f_000052.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 4569
+    },
+    {
+      "seq": 53,
+      "ts": 1798626072308,
+      "offsetMs": 1511626,
+      "file": "f_000053.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 4569
+    },
+    {
+      "seq": 54,
+      "ts": 1798626080520,
+      "offsetMs": 1519838,
+      "file": "f_000054.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 4569
+    },
+    {
+      "seq": 55,
+      "ts": 1798626084267,
+      "offsetMs": 1523585,
+      "file": "f_000055.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12157
+    },
+    {
+      "seq": 56,
+      "ts": 1798626088251,
+      "offsetMs": 1527569,
+      "file": "f_000056.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12157
+    },
+    {
+      "seq": 57,
+      "ts": 1798626093112,
+      "offsetMs": 1532430,
+      "file": "f_000057.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12157
+    },
+    {
+      "seq": 58,
+      "ts": 1798626097436,
+      "offsetMs": 1536754,
+      "file": "f_000058.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 4569
+    },
+    {
+      "seq": 59,
+      "ts": 1798626103461,
+      "offsetMs": 1542779,
+      "file": "f_000059.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 4569
+    },
+    {
+      "seq": 60,
+      "ts": 1798626107755,
+      "offsetMs": 1547073,
+      "file": "f_000060.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12157
+    },
+    {
+      "seq": 61,
+      "ts": 1798626111119,
+      "offsetMs": 1550437,
+      "file": "f_000061.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12157
+    },
+    {
+      "seq": 62,
+      "ts": 1798626114176,
+      "offsetMs": 1553494,
+      "file": "f_000062.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 4569
+    },
+    {
+      "seq": 63,
+      "ts": 1798626116225,
+      "offsetMs": 1555543,
+      "file": "f_000063.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 4569
+    },
+    {
+      "seq": 64,
+      "ts": 1798626118648,
+      "offsetMs": 1557966,
+      "file": "f_000064.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 4505
+    },
+    {
+      "seq": 65,
+      "ts": 1798626123956,
+      "offsetMs": 1563274,
+      "file": "f_000065.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12157
+    },
+    {
+      "seq": 66,
+      "ts": 1798626127418,
+      "offsetMs": 1566736,
+      "file": "f_000066.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12157
+    },
+    {
+      "seq": 67,
+      "ts": 1798626134848,
+      "offsetMs": 1574166,
+      "file": "f_000067.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12157
+    },
+    {
+      "seq": 68,
+      "ts": 1798626136378,
+      "offsetMs": 1575696,
+      "file": "f_000068.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12157
+    },
+    {
+      "seq": 69,
+      "ts": 1798626138933,
+      "offsetMs": 1578251,
+      "file": "f_000069.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9513
+    },
+    {
+      "seq": 70,
+      "ts": 1798626146369,
+      "offsetMs": 1585687,
+      "file": "f_000070.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12157
+    },
+    {
+      "seq": 71,
+      "ts": 1798626148745,
+      "offsetMs": 1588063,
+      "file": "f_000071.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9513
+    },
+    {
+      "seq": 72,
+      "ts": 1798626152306,
+      "offsetMs": 1591624,
+      "file": "f_000072.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9513
+    },
+    {
+      "seq": 73,
+      "ts": 1798626156106,
+      "offsetMs": 1595424,
+      "file": "f_000073.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9559
+    },
+    {
+      "seq": 74,
+      "ts": 1798626158448,
+      "offsetMs": 1597766,
+      "file": "f_000074.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 12207
+    },
+    {
+      "seq": 75,
+      "ts": 1798626160865,
+      "offsetMs": 1600183,
+      "file": "f_000075.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9598
+    },
+    {
+      "seq": 76,
+      "ts": 1798626164912,
+      "offsetMs": 1604230,
+      "file": "f_000076.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9598
+    },
+    {
+      "seq": 77,
+      "ts": 1798626168147,
+      "offsetMs": 1607465,
+      "file": "f_000077.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9669
+    },
+    {
+      "seq": 78,
+      "ts": 1798626172228,
+      "offsetMs": 1611546,
+      "file": "f_000078.jpg",
+      "mode": "whiteboard",
+      "contentType": "image/jpeg",
+      "bytes": 9669
+    }
+  ],
+  "audioSegments": [],
+  "wbSnapshots": [
+    {
+      "seq": 1,
+      "ts": 1798624572464,
+      "offsetMs": 11782,
+      "file": "w_000001.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 575
+    },
+    {
+      "seq": 2,
+      "ts": 1798624588536,
+      "offsetMs": 27854,
+      "file": "w_000002.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 528
+    },
+    {
+      "seq": 3,
+      "ts": 1798624593142,
+      "offsetMs": 32460,
+      "file": "w_000003.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 829
+    },
+    {
+      "seq": 4,
+      "ts": 1798624597545,
+      "offsetMs": 36863,
+      "file": "w_000004.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 2472
+    },
+    {
+      "seq": 5,
+      "ts": 1798624599016,
+      "offsetMs": 38334,
+      "file": "w_000005.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 4226
+    },
+    {
+      "seq": 6,
+      "ts": 1798624600973,
+      "offsetMs": 40291,
+      "file": "w_000006.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 4478
+    },
+    {
+      "seq": 7,
+      "ts": 1798624603545,
+      "offsetMs": 42863,
+      "file": "w_000007.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 4226
+    },
+    {
+      "seq": 8,
+      "ts": 1798624604660,
+      "offsetMs": 43978,
+      "file": "w_000008.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 575
+    },
+    {
+      "seq": 9,
+      "ts": 1798624608537,
+      "offsetMs": 47855,
+      "file": "w_000009.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 1071
+    },
+    {
+      "seq": 10,
+      "ts": 1798624610352,
+      "offsetMs": 49670,
+      "file": "w_000010.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 2273
+    },
+    {
+      "seq": 11,
+      "ts": 1798624612145,
+      "offsetMs": 51463,
+      "file": "w_000011.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 3094
+    },
+    {
+      "seq": 12,
+      "ts": 1798624616511,
+      "offsetMs": 55829,
+      "file": "w_000012.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 7835
+    },
+    {
+      "seq": 13,
+      "ts": 1798624617879,
+      "offsetMs": 57197,
+      "file": "w_000013.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 8085
+    },
+    {
+      "seq": 14,
+      "ts": 1798624624306,
+      "offsetMs": 63624,
+      "file": "w_000014.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 3223
+    },
+    {
+      "seq": 15,
+      "ts": 1798624625671,
+      "offsetMs": 64989,
+      "file": "w_000015.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 1839
+    },
+    {
+      "seq": 16,
+      "ts": 1798624626535,
+      "offsetMs": 65853,
+      "file": "w_000016.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 1587
+    },
+    {
+      "seq": 17,
+      "ts": 1798624627561,
+      "offsetMs": 66879,
+      "file": "w_000017.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 1335
+    },
+    {
+      "seq": 18,
+      "ts": 1798624630480,
+      "offsetMs": 69798,
+      "file": "w_000018.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 830
+    },
+    {
+      "seq": 19,
+      "ts": 1798624632190,
+      "offsetMs": 71508,
+      "file": "w_000019.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 584
+    },
+    {
+      "seq": 20,
+      "ts": 1798624633262,
+      "offsetMs": 72580,
+      "file": "w_000020.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 334
+    },
+    {
+      "seq": 21,
+      "ts": 1798624691836,
+      "offsetMs": 131154,
+      "file": "w_000021.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 627
+    },
+    {
+      "seq": 22,
+      "ts": 1798624694292,
+      "offsetMs": 133610,
+      "file": "w_000022.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 916
+    },
+    {
+      "seq": 23,
+      "ts": 1798624695504,
+      "offsetMs": 134822,
+      "file": "w_000023.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 1205
+    },
+    {
+      "seq": 24,
+      "ts": 1798624698244,
+      "offsetMs": 137562,
+      "file": "w_000024.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 1492
+    },
+    {
+      "seq": 25,
+      "ts": 1798624705769,
+      "offsetMs": 145087,
+      "file": "w_000025.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 1771
+    },
+    {
+      "seq": 26,
+      "ts": 1798624708914,
+      "offsetMs": 148232,
+      "file": "w_000026.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 2060
+    },
+    {
+      "seq": 27,
+      "ts": 1798624710693,
+      "offsetMs": 150011,
+      "file": "w_000027.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 2345
+    },
+    {
+      "seq": 28,
+      "ts": 1798624713266,
+      "offsetMs": 152584,
+      "file": "w_000028.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 2634
+    },
+    {
+      "seq": 29,
+      "ts": 1798626045127,
+      "offsetMs": 1484445,
+      "file": "w_000029.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 2880
+    },
+    {
+      "seq": 30,
+      "ts": 1798626046778,
+      "offsetMs": 1486096,
+      "file": "w_000030.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 3128
+    },
+    {
+      "seq": 31,
+      "ts": 1798626048060,
+      "offsetMs": 1487378,
+      "file": "w_000031.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 3374
+    },
+    {
+      "seq": 32,
+      "ts": 1798626051342,
+      "offsetMs": 1490660,
+      "file": "w_000032.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 3622
+    },
+    {
+      "seq": 33,
+      "ts": 1798626154434,
+      "offsetMs": 1593752,
+      "file": "w_000033.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 3870
+    },
+    {
+      "seq": 34,
+      "ts": 1798626159490,
+      "offsetMs": 1598808,
+      "file": "w_000034.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 4120
+    },
+    {
+      "seq": 35,
+      "ts": 1798626164827,
+      "offsetMs": 1604145,
+      "file": "w_000035.json",
+      "activePageIndex": 0,
+      "pageCount": 1,
+      "bytes": 4367
+    }
+  ],
+  "events": [],
+  "gaps": [],
+  "updatedAt": "2026-12-30T10:22:52.828Z"
+}

@@ -1,0 +1,1514 @@
+{
+  "classId": "room-1798624541579-hclzn3",
+  "status": "LIVE",
+  "startedAtTs": 1798624553529,
+  "endedAtTs": null,
+  "latestTs": 1798626191391,
+  "frameSeq": 4,
+  "audioSeq": 146,
+  "wbSeq": 0,
+  "frames": [
+    {
+      "seq": 1,
+      "ts": 1798624557547,
+      "offsetMs": 4018,
+      "file": "f_000001.jpg",
+      "mode": "camera",
+      "contentType": "image/jpeg",
+      "bytes": 16956
+    },
+    {
+      "seq": 2,
+      "ts": 1798624560688,
+      "offsetMs": 7159,
+      "file": "f_000002.jpg",
+      "mode": "camera",
+      "contentType": "image/jpeg",
+      "bytes": 17840
+    },
+    {
+      "seq": 3,
+      "ts": 1798624563111,
+      "offsetMs": 9582,
+      "file": "f_000003.jpg",
+      "mode": "camera",
+      "contentType": "image/jpeg",
+      "bytes": 25091
+    },
+    {
+      "seq": 4,
+      "ts": 1798624565910,
+      "offsetMs": 12381,
+      "file": "f_000004.jpg",
+      "mode": "camera",
+      "contentType": "image/jpeg",
+      "bytes": 14654
+    }
+  ],
+  "audioSegments": [
+    {
+      "seq": 1,
+      "startTs": 1798624553529,
+      "endTs": 1798624556529,
+      "offsetMs": 0,
+      "durationMs": 3000,
+      "file": "a_000001.webm",
+      "contentType": "audio/webm",
+      "bytes": 3512
+    },
+    {
+      "seq": 2,
+      "startTs": 1798624555605,
+      "endTs": 1798624558605,
+      "offsetMs": 2076,
+      "durationMs": 3000,
+      "file": "a_000002.webm",
+      "contentType": "audio/webm",
+      "bytes": 4334
+    },
+    {
+      "seq": 3,
+      "startTs": 1798624557513,
+      "endTs": 1798624560513,
+      "offsetMs": 3984,
+      "durationMs": 3000,
+      "file": "a_000003.webm",
+      "contentType": "audio/webm",
+      "bytes": 5606
+    },
+    {
+      "seq": 4,
+      "startTs": 1798624559488,
+      "endTs": 1798624562488,
+      "offsetMs": 5959,
+      "durationMs": 3000,
+      "file": "a_000004.webm",
+      "contentType": "audio/webm",
+      "bytes": 5338
+    },
+    {
+      "seq": 5,
+      "startTs": 1798624561312,
+      "endTs": 1798624564312,
+      "offsetMs": 7783,
+      "durationMs": 3000,
+      "file": "a_000005.webm",
+      "contentType": "audio/webm",
+      "bytes": 4537
+    },
+    {
+      "seq": 6,
+      "startTs": 1798624563249,
+      "endTs": 1798624566249,
+      "offsetMs": 9720,
+      "durationMs": 3000,
+      "file": "a_000006.webm",
+      "contentType": "audio/webm",
+      "bytes": 4884
+    },
+    {
+      "seq": 7,
+      "startTs": 1798624566487,
+      "endTs": 1798624569487,
+      "offsetMs": 12958,
+      "durationMs": 3000,
+      "file": "a_000007.webm",
+      "contentType": "audio/webm",
+      "bytes": 5511
+    },
+    {
+      "seq": 8,
+      "startTs": 1798624569055,
+      "endTs": 1798624572055,
+      "offsetMs": 15526,
+      "durationMs": 3000,
+      "file": "a_000008.webm",
+      "contentType": "audio/webm",
+      "bytes": 4972
+    },
+    {
+      "seq": 9,
+      "startTs": 1798624571406,
+      "endTs": 1798624574406,
+      "offsetMs": 17877,
+      "durationMs": 3000,
+      "file": "a_000009.webm",
+      "contentType": "audio/webm",
+      "bytes": 5663
+    },
+    {
+      "seq": 10,
+      "startTs": 1798624573587,
+      "endTs": 1798624576587,
+      "offsetMs": 20058,
+      "durationMs": 3000,
+      "file": "a_000010.webm",
+      "contentType": "audio/webm",
+      "bytes": 4362
+    },
+    {
+      "seq": 11,
+      "startTs": 1798624575563,
+      "endTs": 1798624578563,
+      "offsetMs": 22034,
+      "durationMs": 3000,
+      "file": "a_000011.webm",
+      "contentType": "audio/webm",
+      "bytes": 5422
+    },
+    {
+      "seq": 12,
+      "startTs": 1798624577514,
+      "endTs": 1798624580514,
+      "offsetMs": 23985,
+      "durationMs": 3000,
+      "file": "a_000012.webm",
+      "contentType": "audio/webm",
+      "bytes": 3674
+    },
+    {
+      "seq": 13,
+      "startTs": 1798624579374,
+      "endTs": 1798624582374,
+      "offsetMs": 25845,
+      "durationMs": 3000,
+      "file": "a_000013.webm",
+      "contentType": "audio/webm",
+      "bytes": 2917
+    },
+    {
+      "seq": 14,
+      "startTs": 1798624581698,
+      "endTs": 1798624584698,
+      "offsetMs": 28169,
+      "durationMs": 3000,
+      "file": "a_000014.webm",
+      "contentType": "audio/webm",
+      "bytes": 5186
+    },
+    {
+      "seq": 15,
+      "startTs": 1798624584708,
+      "endTs": 1798624587708,
+      "offsetMs": 31179,
+      "durationMs": 3000,
+      "file": "a_000015.webm",
+      "contentType": "audio/webm",
+      "bytes": 3229
+    },
+    {
+      "seq": 16,
+      "startTs": 1798624587163,
+      "endTs": 1798624590163,
+      "offsetMs": 33634,
+      "durationMs": 3000,
+      "file": "a_000016.webm",
+      "contentType": "audio/webm",
+      "bytes": 5225
+    },
+    {
+      "seq": 17,
+      "startTs": 1798624591555,
+      "endTs": 1798624594555,
+      "offsetMs": 38026,
+      "durationMs": 3000,
+      "file": "a_000017.webm",
+      "contentType": "audio/webm",
+      "bytes": 1948
+    },
+    {
+      "seq": 18,
+      "startTs": 1798624594928,
+      "endTs": 1798624597928,
+      "offsetMs": 41399,
+      "durationMs": 3000,
+      "file": "a_000018.webm",
+      "contentType": "audio/webm",
+      "bytes": 5387
+    },
+    {
+      "seq": 19,
+      "startTs": 1798624597341,
+      "endTs": 1798624600341,
+      "offsetMs": 43812,
+      "durationMs": 3000,
+      "file": "a_000019.webm",
+      "contentType": "audio/webm",
+      "bytes": 3600
+    },
+    {
+      "seq": 20,
+      "startTs": 1798624599486,
+      "endTs": 1798624602486,
+      "offsetMs": 45957,
+      "durationMs": 3000,
+      "file": "a_000020.webm",
+      "contentType": "audio/webm",
+      "bytes": 4755
+    },
+    {
+      "seq": 21,
+      "startTs": 1798624601751,
+      "endTs": 1798624604751,
+      "offsetMs": 48222,
+      "durationMs": 3000,
+      "file": "a_000021.webm",
+      "contentType": "audio/webm",
+      "bytes": 4742
+    },
+    {
+      "seq": 22,
+      "startTs": 1798624603741,
+      "endTs": 1798624606741,
+      "offsetMs": 50212,
+      "durationMs": 3000,
+      "file": "a_000022.webm",
+      "contentType": "audio/webm",
+      "bytes": 5483
+    },
+    {
+      "seq": 23,
+      "startTs": 1798624606550,
+      "endTs": 1798624609550,
+      "offsetMs": 53021,
+      "durationMs": 3000,
+      "file": "a_000023.webm",
+      "contentType": "audio/webm",
+      "bytes": 5610
+    },
+    {
+      "seq": 24,
+      "startTs": 1798624608783,
+      "endTs": 1798624611783,
+      "offsetMs": 55254,
+      "durationMs": 3000,
+      "file": "a_000024.webm",
+      "contentType": "audio/webm",
+      "bytes": 4857
+    },
+    {
+      "seq": 25,
+      "startTs": 1798624611285,
+      "endTs": 1798624614285,
+      "offsetMs": 57756,
+      "durationMs": 3000,
+      "file": "a_000025.webm",
+      "contentType": "audio/webm",
+      "bytes": 5069
+    },
+    {
+      "seq": 26,
+      "startTs": 1798624614548,
+      "endTs": 1798624617548,
+      "offsetMs": 61019,
+      "durationMs": 3000,
+      "file": "a_000026.webm",
+      "contentType": "audio/webm",
+      "bytes": 4817
+    },
+    {
+      "seq": 27,
+      "startTs": 1798624616676,
+      "endTs": 1798624619676,
+      "offsetMs": 63147,
+      "durationMs": 3000,
+      "file": "a_000027.webm",
+      "contentType": "audio/webm",
+      "bytes": 3432
+    },
+    {
+      "seq": 28,
+      "startTs": 1798624620847,
+      "endTs": 1798624623847,
+      "offsetMs": 67318,
+      "durationMs": 3000,
+      "file": "a_000028.webm",
+      "contentType": "audio/webm",
+      "bytes": 5654
+    },
+    {
+      "seq": 29,
+      "startTs": 1798624623111,
+      "endTs": 1798624626111,
+      "offsetMs": 69582,
+      "durationMs": 3000,
+      "file": "a_000029.webm",
+      "contentType": "audio/webm",
+      "bytes": 5004
+    },
+    {
+      "seq": 30,
+      "startTs": 1798624625447,
+      "endTs": 1798624628447,
+      "offsetMs": 71918,
+      "durationMs": 3000,
+      "file": "a_000030.webm",
+      "contentType": "audio/webm",
+      "bytes": 2602
+    },
+    {
+      "seq": 31,
+      "startTs": 1798624627307,
+      "endTs": 1798624630307,
+      "offsetMs": 73778,
+      "durationMs": 3000,
+      "file": "a_000031.webm",
+      "contentType": "audio/webm",
+      "bytes": 3734
+    },
+    {
+      "seq": 32,
+      "startTs": 1798624629372,
+      "endTs": 1798624632372,
+      "offsetMs": 75843,
+      "durationMs": 3000,
+      "file": "a_000032.webm",
+      "contentType": "audio/webm",
+      "bytes": 3695
+    },
+    {
+      "seq": 33,
+      "startTs": 1798624631275,
+      "endTs": 1798624634275,
+      "offsetMs": 77746,
+      "durationMs": 3000,
+      "file": "a_000033.webm",
+      "contentType": "audio/webm",
+      "bytes": 2581
+    },
+    {
+      "seq": 34,
+      "startTs": 1798624633483,
+      "endTs": 1798624636483,
+      "offsetMs": 79954,
+      "durationMs": 3000,
+      "file": "a_000034.webm",
+      "contentType": "audio/webm",
+      "bytes": 4908
+    },
+    {
+      "seq": 35,
+      "startTs": 1798624635476,
+      "endTs": 1798624638476,
+      "offsetMs": 81947,
+      "durationMs": 3000,
+      "file": "a_000035.webm",
+      "contentType": "audio/webm",
+      "bytes": 4978
+    },
+    {
+      "seq": 36,
+      "startTs": 1798624637361,
+      "endTs": 1798624640361,
+      "offsetMs": 83832,
+      "durationMs": 3000,
+      "file": "a_000036.webm",
+      "contentType": "audio/webm",
+      "bytes": 5410
+    },
+    {
+      "seq": 37,
+      "startTs": 1798624639454,
+      "endTs": 1798624642454,
+      "offsetMs": 85925,
+      "durationMs": 3000,
+      "file": "a_000037.webm",
+      "contentType": "audio/webm",
+      "bytes": 5098
+    },
+    {
+      "seq": 38,
+      "startTs": 1798624641386,
+      "endTs": 1798624644386,
+      "offsetMs": 87857,
+      "durationMs": 3000,
+      "file": "a_000038.webm",
+      "contentType": "audio/webm",
+      "bytes": 4665
+    },
+    {
+      "seq": 39,
+      "startTs": 1798624643432,
+      "endTs": 1798624646432,
+      "offsetMs": 89903,
+      "durationMs": 3000,
+      "file": "a_000039.webm",
+      "contentType": "audio/webm",
+      "bytes": 5387
+    },
+    {
+      "seq": 40,
+      "startTs": 1798624645469,
+      "endTs": 1798624648469,
+      "offsetMs": 91940,
+      "durationMs": 3000,
+      "file": "a_000040.webm",
+      "contentType": "audio/webm",
+      "bytes": 5314
+    },
+    {
+      "seq": 41,
+      "startTs": 1798624647369,
+      "endTs": 1798624650369,
+      "offsetMs": 93840,
+      "durationMs": 3000,
+      "file": "a_000041.webm",
+      "contentType": "audio/webm",
+      "bytes": 4885
+    },
+    {
+      "seq": 42,
+      "startTs": 1798624649314,
+      "endTs": 1798624652314,
+      "offsetMs": 95785,
+      "durationMs": 3000,
+      "file": "a_000042.webm",
+      "contentType": "audio/webm",
+      "bytes": 4954
+    },
+    {
+      "seq": 43,
+      "startTs": 1798624651323,
+      "endTs": 1798624654323,
+      "offsetMs": 97794,
+      "durationMs": 3000,
+      "file": "a_000043.webm",
+      "contentType": "audio/webm",
+      "bytes": 5041
+    },
+    {
+      "seq": 44,
+      "startTs": 1798624653175,
+      "endTs": 1798624656175,
+      "offsetMs": 99646,
+      "durationMs": 3000,
+      "file": "a_000044.webm",
+      "contentType": "audio/webm",
+      "bytes": 5004
+    },
+    {
+      "seq": 45,
+      "startTs": 1798624655215,
+      "endTs": 1798624658215,
+      "offsetMs": 101686,
+      "durationMs": 3000,
+      "file": "a_000045.webm",
+      "contentType": "audio/webm",
+      "bytes": 5733
+    },
+    {
+      "seq": 46,
+      "startTs": 1798624657081,
+      "endTs": 1798624660081,
+      "offsetMs": 103552,
+      "durationMs": 3000,
+      "file": "a_000046.webm",
+      "contentType": "audio/webm",
+      "bytes": 3953
+    },
+    {
+      "seq": 47,
+      "startTs": 1798624658999,
+      "endTs": 1798624661999,
+      "offsetMs": 105470,
+      "durationMs": 3000,
+      "file": "a_000047.webm",
+      "contentType": "audio/webm",
+      "bytes": 5014
+    },
+    {
+      "seq": 48,
+      "startTs": 1798624660904,
+      "endTs": 1798624663904,
+      "offsetMs": 107375,
+      "durationMs": 3000,
+      "file": "a_000048.webm",
+      "contentType": "audio/webm",
+      "bytes": 3577
+    },
+    {
+      "seq": 49,
+      "startTs": 1798624662941,
+      "endTs": 1798624665941,
+      "offsetMs": 109412,
+      "durationMs": 3000,
+      "file": "a_000049.webm",
+      "contentType": "audio/webm",
+      "bytes": 5423
+    },
+    {
+      "seq": 50,
+      "startTs": 1798624664971,
+      "endTs": 1798624667971,
+      "offsetMs": 111442,
+      "durationMs": 3000,
+      "file": "a_000050.webm",
+      "contentType": "audio/webm",
+      "bytes": 5411
+    },
+    {
+      "seq": 51,
+      "startTs": 1798624667018,
+      "endTs": 1798624670018,
+      "offsetMs": 113489,
+      "durationMs": 3000,
+      "file": "a_000051.webm",
+      "contentType": "audio/webm",
+      "bytes": 4363
+    },
+    {
+      "seq": 52,
+      "startTs": 1798624669449,
+      "endTs": 1798624672449,
+      "offsetMs": 115920,
+      "durationMs": 3000,
+      "file": "a_000052.webm",
+      "contentType": "audio/webm",
+      "bytes": 5502
+    },
+    {
+      "seq": 53,
+      "startTs": 1798624671611,
+      "endTs": 1798624674611,
+      "offsetMs": 118082,
+      "durationMs": 3000,
+      "file": "a_000053.webm",
+      "contentType": "audio/webm",
+      "bytes": 4365
+    },
+    {
+      "seq": 54,
+      "startTs": 1798624673655,
+      "endTs": 1798624676655,
+      "offsetMs": 120126,
+      "durationMs": 3000,
+      "file": "a_000054.webm",
+      "contentType": "audio/webm",
+      "bytes": 5198
+    },
+    {
+      "seq": 55,
+      "startTs": 1798624675809,
+      "endTs": 1798624678809,
+      "offsetMs": 122280,
+      "durationMs": 3000,
+      "file": "a_000055.webm",
+      "contentType": "audio/webm",
+      "bytes": 5604
+    },
+    {
+      "seq": 56,
+      "startTs": 1798624677960,
+      "endTs": 1798624680960,
+      "offsetMs": 124431,
+      "durationMs": 3000,
+      "file": "a_000056.webm",
+      "contentType": "audio/webm",
+      "bytes": 4270
+    },
+    {
+      "seq": 57,
+      "startTs": 1798624679799,
+      "endTs": 1798624682799,
+      "offsetMs": 126270,
+      "durationMs": 3000,
+      "file": "a_000057.webm",
+      "contentType": "audio/webm",
+      "bytes": 5573
+    },
+    {
+      "seq": 58,
+      "startTs": 1798624681763,
+      "endTs": 1798624684763,
+      "offsetMs": 128234,
+      "durationMs": 3000,
+      "file": "a_000058.webm",
+      "contentType": "audio/webm",
+      "bytes": 4860
+    },
+    {
+      "seq": 59,
+      "startTs": 1798624683839,
+      "endTs": 1798624686839,
+      "offsetMs": 130310,
+      "durationMs": 3000,
+      "file": "a_000059.webm",
+      "contentType": "audio/webm",
+      "bytes": 5608
+    },
+    {
+      "seq": 60,
+      "startTs": 1798624685687,
+      "endTs": 1798624688687,
+      "offsetMs": 132158,
+      "durationMs": 3000,
+      "file": "a_000060.webm",
+      "contentType": "audio/webm",
+      "bytes": 3388
+    },
+    {
+      "seq": 61,
+      "startTs": 1798624687533,
+      "endTs": 1798624690533,
+      "offsetMs": 134004,
+      "durationMs": 3000,
+      "file": "a_000061.webm",
+      "contentType": "audio/webm",
+      "bytes": 3595
+    },
+    {
+      "seq": 62,
+      "startTs": 1798624690027,
+      "endTs": 1798624693027,
+      "offsetMs": 136498,
+      "durationMs": 3000,
+      "file": "a_000062.webm",
+      "contentType": "audio/webm",
+      "bytes": 3860
+    },
+    {
+      "seq": 63,
+      "startTs": 1798624692533,
+      "endTs": 1798624695533,
+      "offsetMs": 139004,
+      "durationMs": 3000,
+      "file": "a_000063.webm",
+      "contentType": "audio/webm",
+      "bytes": 3727
+    },
+    {
+      "seq": 64,
+      "startTs": 1798624694707,
+      "endTs": 1798624697707,
+      "offsetMs": 141178,
+      "durationMs": 3000,
+      "file": "a_000064.webm",
+      "contentType": "audio/webm",
+      "bytes": 3406
+    },
+    {
+      "seq": 65,
+      "startTs": 1798624696916,
+      "endTs": 1798624699916,
+      "offsetMs": 143387,
+      "durationMs": 3000,
+      "file": "a_000065.webm",
+      "contentType": "audio/webm",
+      "bytes": 3489
+    },
+    {
+      "seq": 66,
+      "startTs": 1798624699273,
+      "endTs": 1798624702273,
+      "offsetMs": 145744,
+      "durationMs": 3000,
+      "file": "a_000066.webm",
+      "contentType": "audio/webm",
+      "bytes": 5278
+    },
+    {
+      "seq": 67,
+      "startTs": 1798624701702,
+      "endTs": 1798624704702,
+      "offsetMs": 148173,
+      "durationMs": 3000,
+      "file": "a_000067.webm",
+      "contentType": "audio/webm",
+      "bytes": 3860
+    },
+    {
+      "seq": 68,
+      "startTs": 1798624703911,
+      "endTs": 1798624706911,
+      "offsetMs": 150382,
+      "durationMs": 3000,
+      "file": "a_000068.webm",
+      "contentType": "audio/webm",
+      "bytes": 5191
+    },
+    {
+      "seq": 69,
+      "startTs": 1798624706086,
+      "endTs": 1798624709086,
+      "offsetMs": 152557,
+      "durationMs": 3000,
+      "file": "a_000069.webm",
+      "contentType": "audio/webm",
+      "bytes": 5516
+    },
+    {
+      "seq": 70,
+      "startTs": 1798624708177,
+      "endTs": 1798624711177,
+      "offsetMs": 154648,
+      "durationMs": 3000,
+      "file": "a_000070.webm",
+      "contentType": "audio/webm",
+      "bytes": 5631
+    },
+    {
+      "seq": 71,
+      "startTs": 1798624710468,
+      "endTs": 1798624713468,
+      "offsetMs": 156939,
+      "durationMs": 3000,
+      "file": "a_000071.webm",
+      "contentType": "audio/webm",
+      "bytes": 5328
+    },
+    {
+      "seq": 72,
+      "startTs": 1798624712650,
+      "endTs": 1798624715650,
+      "offsetMs": 159121,
+      "durationMs": 3000,
+      "file": "a_000072.webm",
+      "contentType": "audio/webm",
+      "bytes": 4113
+    },
+    {
+      "seq": 73,
+      "startTs": 1798626037882,
+      "endTs": 1798626040882,
+      "offsetMs": 1484353,
+      "durationMs": 3000,
+      "file": "a_000073.webm",
+      "contentType": "audio/webm",
+      "bytes": 3554
+    },
+    {
+      "seq": 74,
+      "startTs": 1798626039746,
+      "endTs": 1798626042746,
+      "offsetMs": 1486217,
+      "durationMs": 3000,
+      "file": "a_000074.webm",
+      "contentType": "audio/webm",
+      "bytes": 4037
+    },
+    {
+      "seq": 75,
+      "startTs": 1798626041982,
+      "endTs": 1798626044982,
+      "offsetMs": 1488453,
+      "durationMs": 3000,
+      "file": "a_000075.webm",
+      "contentType": "audio/webm",
+      "bytes": 5476
+    },
+    {
+      "seq": 76,
+      "startTs": 1798626043833,
+      "endTs": 1798626046833,
+      "offsetMs": 1490304,
+      "durationMs": 3000,
+      "file": "a_000076.webm",
+      "contentType": "audio/webm",
+      "bytes": 4692
+    },
+    {
+      "seq": 77,
+      "startTs": 1798626046094,
+      "endTs": 1798626049094,
+      "offsetMs": 1492565,
+      "durationMs": 3000,
+      "file": "a_000077.webm",
+      "contentType": "audio/webm",
+      "bytes": 5881
+    },
+    {
+      "seq": 78,
+      "startTs": 1798626048343,
+      "endTs": 1798626051343,
+      "offsetMs": 1494814,
+      "durationMs": 3000,
+      "file": "a_000078.webm",
+      "contentType": "audio/webm",
+      "bytes": 4667
+    },
+    {
+      "seq": 79,
+      "startTs": 1798626050417,
+      "endTs": 1798626053417,
+      "offsetMs": 1496888,
+      "durationMs": 3000,
+      "file": "a_000079.webm",
+      "contentType": "audio/webm",
+      "bytes": 5525
+    },
+    {
+      "seq": 80,
+      "startTs": 1798626052930,
+      "endTs": 1798626055930,
+      "offsetMs": 1499401,
+      "durationMs": 3000,
+      "file": "a_000080.webm",
+      "contentType": "audio/webm",
+      "bytes": 4095
+    },
+    {
+      "seq": 81,
+      "startTs": 1798626054858,
+      "endTs": 1798626057858,
+      "offsetMs": 1501329,
+      "durationMs": 3000,
+      "file": "a_000081.webm",
+      "contentType": "audio/webm",
+      "bytes": 3466
+    },
+    {
+      "seq": 82,
+      "startTs": 1798626057090,
+      "endTs": 1798626060090,
+      "offsetMs": 1503561,
+      "durationMs": 3000,
+      "file": "a_000082.webm",
+      "contentType": "audio/webm",
+      "bytes": 3359
+    },
+    {
+      "seq": 83,
+      "startTs": 1798626059174,
+      "endTs": 1798626062174,
+      "offsetMs": 1505645,
+      "durationMs": 3000,
+      "file": "a_000083.webm",
+      "contentType": "audio/webm",
+      "bytes": 3278
+    },
+    {
+      "seq": 84,
+      "startTs": 1798626062117,
+      "endTs": 1798626065117,
+      "offsetMs": 1508588,
+      "durationMs": 3000,
+      "file": "a_000084.webm",
+      "contentType": "audio/webm",
+      "bytes": 3390
+    },
+    {
+      "seq": 85,
+      "startTs": 1798626064304,
+      "endTs": 1798626067304,
+      "offsetMs": 1510775,
+      "durationMs": 3000,
+      "file": "a_000085.webm",
+      "contentType": "audio/webm",
+      "bytes": 3332
+    },
+    {
+      "seq": 86,
+      "startTs": 1798626066326,
+      "endTs": 1798626069326,
+      "offsetMs": 1512797,
+      "durationMs": 3000,
+      "file": "a_000086.webm",
+      "contentType": "audio/webm",
+      "bytes": 3665
+    },
+    {
+      "seq": 87,
+      "startTs": 1798626068240,
+      "endTs": 1798626071240,
+      "offsetMs": 1514711,
+      "durationMs": 3000,
+      "file": "a_000087.webm",
+      "contentType": "audio/webm",
+      "bytes": 4234
+    },
+    {
+      "seq": 88,
+      "startTs": 1798626070102,
+      "endTs": 1798626073102,
+      "offsetMs": 1516573,
+      "durationMs": 3000,
+      "file": "a_000088.webm",
+      "contentType": "audio/webm",
+      "bytes": 4973
+    },
+    {
+      "seq": 89,
+      "startTs": 1798626072038,
+      "endTs": 1798626075038,
+      "offsetMs": 1518509,
+      "durationMs": 3000,
+      "file": "a_000089.webm",
+      "contentType": "audio/webm",
+      "bytes": 4508
+    },
+    {
+      "seq": 90,
+      "startTs": 1798626074676,
+      "endTs": 1798626077676,
+      "offsetMs": 1521147,
+      "durationMs": 3000,
+      "file": "a_000090.webm",
+      "contentType": "audio/webm",
+      "bytes": 4408
+    },
+    {
+      "seq": 91,
+      "startTs": 1798626076957,
+      "endTs": 1798626079957,
+      "offsetMs": 1523428,
+      "durationMs": 3000,
+      "file": "a_000091.webm",
+      "contentType": "audio/webm",
+      "bytes": 5119
+    },
+    {
+      "seq": 92,
+      "startTs": 1798626078937,
+      "endTs": 1798626081937,
+      "offsetMs": 1525408,
+      "durationMs": 3000,
+      "file": "a_000092.webm",
+      "contentType": "audio/webm",
+      "bytes": 5543
+    },
+    {
+      "seq": 93,
+      "startTs": 1798626081109,
+      "endTs": 1798626084109,
+      "offsetMs": 1527580,
+      "durationMs": 3000,
+      "file": "a_000093.webm",
+      "contentType": "audio/webm",
+      "bytes": 4213
+    },
+    {
+      "seq": 94,
+      "startTs": 1798626083118,
+      "endTs": 1798626086118,
+      "offsetMs": 1529589,
+      "durationMs": 3000,
+      "file": "a_000094.webm",
+      "contentType": "audio/webm",
+      "bytes": 3822
+    },
+    {
+      "seq": 95,
+      "startTs": 1798626085140,
+      "endTs": 1798626088140,
+      "offsetMs": 1531611,
+      "durationMs": 3000,
+      "file": "a_000095.webm",
+      "contentType": "audio/webm",
+      "bytes": 1942
+    },
+    {
+      "seq": 96,
+      "startTs": 1798626087091,
+      "endTs": 1798626090091,
+      "offsetMs": 1533562,
+      "durationMs": 3000,
+      "file": "a_000096.webm",
+      "contentType": "audio/webm",
+      "bytes": 3992
+    },
+    {
+      "seq": 97,
+      "startTs": 1798626089579,
+      "endTs": 1798626092579,
+      "offsetMs": 1536050,
+      "durationMs": 3000,
+      "file": "a_000097.webm",
+      "contentType": "audio/webm",
+      "bytes": 4130
+    },
+    {
+      "seq": 98,
+      "startTs": 1798626092059,
+      "endTs": 1798626095059,
+      "offsetMs": 1538530,
+      "durationMs": 3000,
+      "file": "a_000098.webm",
+      "contentType": "audio/webm",
+      "bytes": 3595
+    },
+    {
+      "seq": 99,
+      "startTs": 1798626093954,
+      "endTs": 1798626096954,
+      "offsetMs": 1540425,
+      "durationMs": 3000,
+      "file": "a_000099.webm",
+      "contentType": "audio/webm",
+      "bytes": 3728
+    },
+    {
+      "seq": 100,
+      "startTs": 1798626096024,
+      "endTs": 1798626099024,
+      "offsetMs": 1542495,
+      "durationMs": 3000,
+      "file": "a_000100.webm",
+      "contentType": "audio/webm",
+      "bytes": 3607
+    },
+    {
+      "seq": 101,
+      "startTs": 1798626098589,
+      "endTs": 1798626101589,
+      "offsetMs": 1545060,
+      "durationMs": 3000,
+      "file": "a_000101.webm",
+      "contentType": "audio/webm",
+      "bytes": 3730
+    },
+    {
+      "seq": 102,
+      "startTs": 1798626100683,
+      "endTs": 1798626103683,
+      "offsetMs": 1547154,
+      "durationMs": 3000,
+      "file": "a_000102.webm",
+      "contentType": "audio/webm",
+      "bytes": 2815
+    },
+    {
+      "seq": 103,
+      "startTs": 1798626102651,
+      "endTs": 1798626105651,
+      "offsetMs": 1549122,
+      "durationMs": 3000,
+      "file": "a_000103.webm",
+      "contentType": "audio/webm",
+      "bytes": 3139
+    },
+    {
+      "seq": 104,
+      "startTs": 1798626104553,
+      "endTs": 1798626107553,
+      "offsetMs": 1551024,
+      "durationMs": 3000,
+      "file": "a_000104.webm",
+      "contentType": "audio/webm",
+      "bytes": 5427
+    },
+    {
+      "seq": 105,
+      "startTs": 1798626106568,
+      "endTs": 1798626109568,
+      "offsetMs": 1553039,
+      "durationMs": 3000,
+      "file": "a_000105.webm",
+      "contentType": "audio/webm",
+      "bytes": 5373
+    },
+    {
+      "seq": 106,
+      "startTs": 1798626108623,
+      "endTs": 1798626111623,
+      "offsetMs": 1555094,
+      "durationMs": 3000,
+      "file": "a_000106.webm",
+      "contentType": "audio/webm",
+      "bytes": 3646
+    },
+    {
+      "seq": 107,
+      "startTs": 1798626110895,
+      "endTs": 1798626113895,
+      "offsetMs": 1557366,
+      "durationMs": 3000,
+      "file": "a_000107.webm",
+      "contentType": "audio/webm",
+      "bytes": 4413
+    },
+    {
+      "seq": 108,
+      "startTs": 1798626112946,
+      "endTs": 1798626115946,
+      "offsetMs": 1559417,
+      "durationMs": 3000,
+      "file": "a_000108.webm",
+      "contentType": "audio/webm",
+      "bytes": 3671
+    },
+    {
+      "seq": 109,
+      "startTs": 1798626115225,
+      "endTs": 1798626118225,
+      "offsetMs": 1561696,
+      "durationMs": 3000,
+      "file": "a_000109.webm",
+      "contentType": "audio/webm",
+      "bytes": 3359
+    },
+    {
+      "seq": 110,
+      "startTs": 1798626117397,
+      "endTs": 1798626120397,
+      "offsetMs": 1563868,
+      "durationMs": 3000,
+      "file": "a_000110.webm",
+      "contentType": "audio/webm",
+      "bytes": 4431
+    },
+    {
+      "seq": 111,
+      "startTs": 1798626119626,
+      "endTs": 1798626122626,
+      "offsetMs": 1566097,
+      "durationMs": 3000,
+      "file": "a_000111.webm",
+      "contentType": "audio/webm",
+      "bytes": 5349
+    },
+    {
+      "seq": 112,
+      "startTs": 1798626121554,
+      "endTs": 1798626124554,
+      "offsetMs": 1568025,
+      "durationMs": 3000,
+      "file": "a_000112.webm",
+      "contentType": "audio/webm",
+      "bytes": 4181
+    },
+    {
+      "seq": 113,
+      "startTs": 1798626123482,
+      "endTs": 1798626126482,
+      "offsetMs": 1569953,
+      "durationMs": 3000,
+      "file": "a_000113.webm",
+      "contentType": "audio/webm",
+      "bytes": 4780
+    },
+    {
+      "seq": 114,
+      "startTs": 1798626125473,
+      "endTs": 1798626128473,
+      "offsetMs": 1571944,
+      "durationMs": 3000,
+      "file": "a_000114.webm",
+      "contentType": "audio/webm",
+      "bytes": 3964
+    },
+    {
+      "seq": 115,
+      "startTs": 1798626128026,
+      "endTs": 1798626131026,
+      "offsetMs": 1574497,
+      "durationMs": 3000,
+      "file": "a_000115.webm",
+      "contentType": "audio/webm",
+      "bytes": 4943
+    },
+    {
+      "seq": 116,
+      "startTs": 1798626130117,
+      "endTs": 1798626133117,
+      "offsetMs": 1576588,
+      "durationMs": 3000,
+      "file": "a_000116.webm",
+      "contentType": "audio/webm",
+      "bytes": 4631
+    },
+    {
+      "seq": 117,
+      "startTs": 1798626132329,
+      "endTs": 1798626135329,
+      "offsetMs": 1578800,
+      "durationMs": 3000,
+      "file": "a_000117.webm",
+      "contentType": "audio/webm",
+      "bytes": 4803
+    },
+    {
+      "seq": 118,
+      "startTs": 1798626134306,
+      "endTs": 1798626137306,
+      "offsetMs": 1580777,
+      "durationMs": 3000,
+      "file": "a_000118.webm",
+      "contentType": "audio/webm",
+      "bytes": 3810
+    },
+    {
+      "seq": 119,
+      "startTs": 1798626136413,
+      "endTs": 1798626139413,
+      "offsetMs": 1582884,
+      "durationMs": 3000,
+      "file": "a_000119.webm",
+      "contentType": "audio/webm",
+      "bytes": 3782
+    },
+    {
+      "seq": 120,
+      "startTs": 1798626138487,
+      "endTs": 1798626141487,
+      "offsetMs": 1584958,
+      "durationMs": 3000,
+      "file": "a_000120.webm",
+      "contentType": "audio/webm",
+      "bytes": 4056
+    },
+    {
+      "seq": 121,
+      "startTs": 1798626140533,
+      "endTs": 1798626143533,
+      "offsetMs": 1587004,
+      "durationMs": 3000,
+      "file": "a_000121.webm",
+      "contentType": "audio/webm",
+      "bytes": 4806
+    },
+    {
+      "seq": 122,
+      "startTs": 1798626142796,
+      "endTs": 1798626145796,
+      "offsetMs": 1589267,
+      "durationMs": 3000,
+      "file": "a_000122.webm",
+      "contentType": "audio/webm",
+      "bytes": 5759
+    },
+    {
+      "seq": 123,
+      "startTs": 1798626144682,
+      "endTs": 1798626147682,
+      "offsetMs": 1591153,
+      "durationMs": 3000,
+      "file": "a_000123.webm",
+      "contentType": "audio/webm",
+      "bytes": 5558
+    },
+    {
+      "seq": 124,
+      "startTs": 1798626146568,
+      "endTs": 1798626149568,
+      "offsetMs": 1593039,
+      "durationMs": 3000,
+      "file": "a_000124.webm",
+      "contentType": "audio/webm",
+      "bytes": 4734
+    },
+    {
+      "seq": 125,
+      "startTs": 1798626148416,
+      "endTs": 1798626151416,
+      "offsetMs": 1594887,
+      "durationMs": 3000,
+      "file": "a_000125.webm",
+      "contentType": "audio/webm",
+      "bytes": 4428
+    },
+    {
+      "seq": 126,
+      "startTs": 1798626150266,
+      "endTs": 1798626153266,
+      "offsetMs": 1596737,
+      "durationMs": 3000,
+      "file": "a_000126.webm",
+      "contentType": "audio/webm",
+      "bytes": 5754
+    },
+    {
+      "seq": 127,
+      "startTs": 1798626152372,
+      "endTs": 1798626155372,
+      "offsetMs": 1598843,
+      "durationMs": 3000,
+      "file": "a_000127.webm",
+      "contentType": "audio/webm",
+      "bytes": 4345
+    },
+    {
+      "seq": 128,
+      "startTs": 1798626154294,
+      "endTs": 1798626157294,
+      "offsetMs": 1600765,
+      "durationMs": 3000,
+      "file": "a_000128.webm",
+      "contentType": "audio/webm",
+      "bytes": 3275
+    },
+    {
+      "seq": 129,
+      "startTs": 1798626156302,
+      "endTs": 1798626159302,
+      "offsetMs": 1602773,
+      "durationMs": 3000,
+      "file": "a_000129.webm",
+      "contentType": "audio/webm",
+      "bytes": 3826
+    },
+    {
+      "seq": 130,
+      "startTs": 1798626158198,
+      "endTs": 1798626161198,
+      "offsetMs": 1604669,
+      "durationMs": 3000,
+      "file": "a_000130.webm",
+      "contentType": "audio/webm",
+      "bytes": 3523
+    },
+    {
+      "seq": 131,
+      "startTs": 1798626160226,
+      "endTs": 1798626163226,
+      "offsetMs": 1606697,
+      "durationMs": 3000,
+      "file": "a_000131.webm",
+      "contentType": "audio/webm",
+      "bytes": 4148
+    },
+    {
+      "seq": 132,
+      "startTs": 1798626162314,
+      "endTs": 1798626165314,
+      "offsetMs": 1608785,
+      "durationMs": 3000,
+      "file": "a_000132.webm",
+      "contentType": "audio/webm",
+      "bytes": 5409
+    },
+    {
+      "seq": 133,
+      "startTs": 1798626164082,
+      "endTs": 1798626167082,
+      "offsetMs": 1610553,
+      "durationMs": 3000,
+      "file": "a_000133.webm",
+      "contentType": "audio/webm",
+      "bytes": 3671
+    },
+    {
+      "seq": 134,
+      "startTs": 1798626166003,
+      "endTs": 1798626169003,
+      "offsetMs": 1612474,
+      "durationMs": 3000,
+      "file": "a_000134.webm",
+      "contentType": "audio/webm",
+      "bytes": 3944
+    },
+    {
+      "seq": 135,
+      "startTs": 1798626167900,
+      "endTs": 1798626170900,
+      "offsetMs": 1614371,
+      "durationMs": 3000,
+      "file": "a_000135.webm",
+      "contentType": "audio/webm",
+      "bytes": 3320
+    },
+    {
+      "seq": 136,
+      "startTs": 1798626169798,
+      "endTs": 1798626172798,
+      "offsetMs": 1616269,
+      "durationMs": 3000,
+      "file": "a_000136.webm",
+      "contentType": "audio/webm",
+      "bytes": 3366
+    },
+    {
+      "seq": 137,
+      "startTs": 1798626171657,
+      "endTs": 1798626174657,
+      "offsetMs": 1618128,
+      "durationMs": 3000,
+      "file": "a_000137.webm",
+      "contentType": "audio/webm",
+      "bytes": 3341
+    },
+    {
+      "seq": 138,
+      "startTs": 1798626173477,
+      "endTs": 1798626176477,
+      "offsetMs": 1619948,
+      "durationMs": 3000,
+      "file": "a_000138.webm",
+      "contentType": "audio/webm",
+      "bytes": 3963
+    },
+    {
+      "seq": 139,
+      "startTs": 1798626175339,
+      "endTs": 1798626178339,
+      "offsetMs": 1621810,
+      "durationMs": 3000,
+      "file": "a_000139.webm",
+      "contentType": "audio/webm",
+      "bytes": 3293
+    },
+    {
+      "seq": 140,
+      "startTs": 1798626177193,
+      "endTs": 1798626180193,
+      "offsetMs": 1623664,
+      "durationMs": 3000,
+      "file": "a_000140.webm",
+      "contentType": "audio/webm",
+      "bytes": 5200
+    },
+    {
+      "seq": 141,
+      "startTs": 1798626179015,
+      "endTs": 1798626182015,
+      "offsetMs": 1625486,
+      "durationMs": 3000,
+      "file": "a_000141.webm",
+      "contentType": "audio/webm",
+      "bytes": 3713
+    },
+    {
+      "seq": 142,
+      "startTs": 1798626180944,
+      "endTs": 1798626183944,
+      "offsetMs": 1627415,
+      "durationMs": 3000,
+      "file": "a_000142.webm",
+      "contentType": "audio/webm",
+      "bytes": 3957
+    },
+    {
+      "seq": 143,
+      "startTs": 1798626182806,
+      "endTs": 1798626185806,
+      "offsetMs": 1629277,
+      "durationMs": 3000,
+      "file": "a_000143.webm",
+      "contentType": "audio/webm",
+      "bytes": 3708
+    },
+    {
+      "seq": 144,
+      "startTs": 1798626184669,
+      "endTs": 1798626187669,
+      "offsetMs": 1631140,
+      "durationMs": 3000,
+      "file": "a_000144.webm",
+      "contentType": "audio/webm",
+      "bytes": 3979
+    },
+    {
+      "seq": 145,
+      "startTs": 1798626186542,
+      "endTs": 1798626189542,
+      "offsetMs": 1633013,
+      "durationMs": 3000,
+      "file": "a_000145.webm",
+      "contentType": "audio/webm",
+      "bytes": 3851
+    },
+    {
+      "seq": 146,
+      "startTs": 1798626188391,
+      "endTs": 1798626191391,
+      "offsetMs": 1634862,
+      "durationMs": 3000,
+      "file": "a_000146.webm",
+      "contentType": "audio/webm",
+      "bytes": 3586
+    }
+  ],
+  "wbSnapshots": [],
+  "events": [],
+  "gaps": [],
+  "updatedAt": "2026-12-30T10:23:11.992Z"
+}

@@ -9,11 +9,13 @@ export type ToolbarCategoryId =
   | 'geometry'
   | 'math'
   | 'calculator'
+  | 'timer'
   | 'text'
   | 'insert'
   | 'enhancer'
   | 'viewMode'
   | 'pages'
+  | 'addPage'
   | 'more';
 
 export interface ToolbarItemConfig {
@@ -52,11 +54,13 @@ export const DEFAULT_TOOLBAR_ORDER: ToolbarCategoryId[] = [
   'geometry',
   'math',
   'calculator',
+  'timer',
   'text',
   'insert',
+  'pages',
+  'addPage',
   'enhancer',
   'viewMode',
-  'pages',
   'more',
 ];
 
@@ -66,18 +70,20 @@ export const TOOLBAR_META: Record<ToolbarCategoryId, { label: string; shortLabel
   eraser: { label: 'Eraser Tools', shortLabel: 'Eraser', tooltip: 'Standard, Stroke, Area Eraser & Clear (E)' },
   undo: { label: 'Undo', shortLabel: 'Undo', tooltip: 'Undo Last Action (Ctrl+Z)' },
   redo: { label: 'Redo', shortLabel: 'Redo', tooltip: 'Redo Last Action (Ctrl+Y)' },
-  geometry: { label: 'Geometry & Shapes', shortLabel: 'Geometry', tooltip: '55+ Shapes, Polygons, 3D & Instruments' },
+  geometry: { label: 'Geometry & Shapes', shortLabel: 'Shapes', tooltip: 'Shapes, Polygons, 3D & Geometry Instruments' },
   math: { label: 'Mathematics & Science', shortLabel: 'Math', tooltip: 'Equations, Symbols, Formulas & Subject Tools' },
-  calculator: { label: 'Calculator', shortLabel: 'Calc', tooltip: 'Scientific, Graphing, Matrix & Unit Converter' },
+  calculator: { label: 'Calculator', shortLabel: 'Calc', tooltip: 'Open / Close Scientific Calculator' },
+  timer: { label: 'Class Timer', shortLabel: 'Timer', tooltip: 'Open / Close Classroom Timer' },
   text: { label: 'Text Tool', shortLabel: 'Text', tooltip: 'Rich Text & Annotations (T)' },
   insert: { label: 'Insert', shortLabel: 'Insert', tooltip: 'Image, PDF, Sticky Note, Table, Chart, QR & Templates' },
   enhancer: { label: 'Handwriting Enhancer', shortLabel: 'Enhance', tooltip: 'Smooth, Straighten & Align Handwriting Strokes' },
   viewMode: { label: 'View Mode', shortLabel: 'View', tooltip: 'Lock Editing for Read-Only Viewing & Zooming' },
-  pages: { label: 'Pages', shortLabel: 'Pages', tooltip: 'Add, Duplicate, Reorder & Manage Board Pages' },
+  pages: { label: 'Pages', shortLabel: 'Pages', tooltip: 'View, Duplicate, Reorder & Manage Board Pages' },
+  addPage: { label: 'Add Page', shortLabel: 'Add Page', tooltip: 'Add a New Whiteboard Page' },
   more: { label: 'More Tools', shortLabel: 'More', tooltip: 'Layers, Teaching Tools, Settings, History & Export' },
 };
 
-export const TOOLBAR_PREFS_KEY = 'edunova_wb_toolbar_prefs_v2';
+export const TOOLBAR_PREFS_KEY = 'edunova_wb_toolbar_prefs_v3';
 export const PANEL_PREFS_KEY = 'edunova_wb_panel_prefs_v2';
 export const FAV_BRUSHES_KEY = 'edunova_wb_fav_brushes_v2';
 
@@ -104,7 +110,9 @@ export function loadToolbarPrefs(): ToolbarPrefs {
     }
     return {
       order: validOrder,
-      hidden: Array.isArray(parsed.hidden) ? parsed.hidden : [],
+      hidden: Array.isArray(parsed.hidden)
+        ? parsed.hidden.filter((id: string): id is ToolbarCategoryId => DEFAULT_TOOLBAR_ORDER.includes(id as ToolbarCategoryId))
+        : [],
       favorites: Array.isArray(parsed.favorites) ? parsed.favorites.slice(0, 10) : [],
       recent: Array.isArray(parsed.recent) ? parsed.recent.slice(0, 8) : [],
     };

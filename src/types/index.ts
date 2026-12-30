@@ -435,21 +435,13 @@ export interface LiveClass {
   hideStudentNameInQuestion?: boolean;
   chatMutedUserIds?: string[];
   presentedQuestion?: LiveQuestion | null;
-  spotlightUserId?: string | null;
-  spotlightUserName?: string | null;
-  spotlightPhotoURL?: string | null;
-  stageLayout?: 'teacher' | 'split' | 'student';
-  stageLocked?: boolean;
   dvrEnabled?: boolean;
-  stageAllowedUserIds?: string[];
-  allowStudentCamera?: boolean;
-  allowStudentMic?: boolean;
   notesText?: string;
   createdAt: string;
   updatedAt: string;
 }
 
-export type LiveConnectionState = 'EXCELLENT' | 'GOOD' | 'POOR' | 'RECONNECTING' | 'DISCONNECTED';
+export type LiveConnectionState = 'EXCELLENT' | 'GOOD' | 'MODERATE' | 'POOR' | 'RECONNECTING' | 'DISCONNECTED';
 export type VideoQualityPreset = 'auto' | 'audio-board' | '720p' | '480p' | '360p' | '240p';
 export type TeachingMode = 'camera' | 'whiteboard' | 'screen' | 'presentation' | 'audio-only';
 
@@ -655,6 +647,7 @@ export interface LiveConnectionStats {
   state: LiveConnectionState;
   rttMs: number | null;
   packetLossPct: number | null;
+  jitterMs?: number | null;
   bitrateKbps: number | null;
   resolution: string | null;
   activePeers: number;
@@ -694,9 +687,6 @@ export interface LiveParticipant {
   removed?: boolean;
   muteRequestedAt?: string | null;
   handAcceptedAt?: string | null;
-  isOnStage?: boolean;
-  cameraAllowed?: boolean;
-  micAllowed?: boolean;
   lastReaction?: {
     id: string;
     emoji: string;
@@ -795,6 +785,7 @@ export interface LivePoll {
   timeLimitSeconds?: number;
   expiresAt?: string | null;
   hideResultsFromStudents?: boolean;
+  showResultsToStudents?: boolean;
   createdAt: string;
   endedAt?: string;
   responses?: Record<string, string>; // studentId -> optionId (or comma-joined / numeric string)

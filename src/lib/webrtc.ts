@@ -13,15 +13,11 @@ export type LiveSignalType =
   | 'peer_left'
   | 'stream_state'
   | 'reaction'
-  | 'mute_request'
-  | 'unmute_request'
-  | 'camera_control'
-  | 'stage_invite'
-  | 'mute_all'
   | 'remove_participant'
   | 'hand_raise'
   | 'hand_response'
   | 'question_presented'
+  | 'question_created'
   | 'question_updated'
   | 'reactions_cleared'
   | 'chat_message'
@@ -175,6 +171,7 @@ export function buildAudioConstraints(deviceId?: string): MediaTrackConstraints 
     echoCancellation: true,
     noiseSuppression: true,
     autoGainControl: true,
+    channelCount: { ideal: 1 },
   };
   if (deviceId) {
     constraints.deviceId = { exact: deviceId };
@@ -198,15 +195,30 @@ export async function acquireAudioTrack(deviceId?: string): Promise<MediaStreamT
   } catch (err) {
     // Fallback without strict deviceId if device was unplugged
     if (deviceId) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: buildAudioConstraints(),
+          video: false,
+        });
+        const track = stream.getAudioTracks()[0];
+        if (!track) throw new Error('No audio track returned by microphone.');
+        return track;
+      } catch {
+        // Fall through to bare { audio: true } fallback below
+      }
+    }
+    // Final fallback for mobile/WebView browsers that reject specific audio constraints
+    try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: buildAudioConstraints(),
+        audio: true,
         video: false,
       });
       const track = stream.getAudioTracks()[0];
       if (!track) throw new Error('No audio track returned by microphone.');
       return track;
+    } catch {
+      throw err;
     }
-    throw err;
   }
 }
 
@@ -309,42 +321,56 @@ export async function getLocalDisplayMedia(): Promise<MediaStream> {
   });
 }
 
-// 5. Microphone Audio Meter (using Web Audio API)
+// 5. Microphone Audio Meter (using Web Audio API RMS speech amplitude)
 export function createAudioMeter(
   stream: MediaStream,
   onVolumeChange: (volumePercent: number) => void
 ): { stop: () => void } {
   try {
-    if (!stream || stream.getAudioTracks().length === 0) return { stop: () => {} };
+    const audioTracks = stream ? stream.getAudioTracks().filter((t) => t.readyState === 'live') : [];
+    if (audioTracks.length === 0) return { stop: () => {} };
     const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
     if (!AudioContextClass) return { stop: () => {} };
 
     const audioContext = new AudioContextClass();
-    const analyser = audioContext.createAnalyser();
-    analyser.fftSize = 256;
-    analyser.smoothingTimeConstant = 0.55;
+    if (audioContext.state === 'suspended') {
+      audioContext.resume().catch(() => {});
+    }
+    const resumeOnGesture = () => {
+      if (audioContext.state === 'suspended') {
+        audioContext.resume().catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', resumeOnGesture, { passive: true });
+    window.addEventListener('keydown', resumeOnGesture, { passive: true });
 
-    const source = audioContext.createMediaStreamSource(stream);
+    const analyser = audioContext.createAnalyser();
+    analyser.fftSize = 512;
+    analyser.smoothingTimeConstant = 0.45;
+
+    const source = audioContext.createMediaStreamSource(new MediaStream(audioTracks));
     source.connect(analyser);
 
-    const dataArray = new Uint8Array(analyser.frequencyBinCount);
+    const timeData = new Uint8Array(analyser.fftSize);
     let isRunning = true;
     let animFrameId: number;
 
     const checkVolume = () => {
       if (!isRunning) return;
-      if (audioContext.state === 'suspended') {
-        audioContext.resume().catch(() => {});
+      if (audioContext.state === 'running') {
+        analyser.getByteTimeDomainData(timeData);
+        let sumSq = 0;
+        for (let i = 0; i < timeData.length; i++) {
+          const norm = (timeData[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / timeData.length);
+        // Scale human speech RMS (typically 0.02 - 0.25) cleanly onto 0 - 100
+        const volumePercent = Math.min(100, Math.round(rms * 360));
+        onVolumeChange(volumePercent);
+      } else {
+        onVolumeChange(0);
       }
-      analyser.getByteFrequencyData(dataArray);
-
-      let sum = 0;
-      for (let i = 0; i < dataArray.length; i++) {
-        sum += dataArray[i];
-      }
-      const avg = sum / dataArray.length;
-      const volumePercent = Math.min(100, Math.round((avg / 100) * 100));
-      onVolumeChange(volumePercent);
 
       animFrameId = requestAnimationFrame(checkVolume);
     };
@@ -355,6 +381,8 @@ export function createAudioMeter(
       stop: () => {
         isRunning = false;
         cancelAnimationFrame(animFrameId);
+        window.removeEventListener('pointerdown', resumeOnGesture);
+        window.removeEventListener('keydown', resumeOnGesture);
         try {
           source.disconnect();
           analyser.disconnect();
@@ -415,20 +443,32 @@ export class ClassroomRecorder {
   public start(stream: MediaStream): boolean {
     try {
       this.recordedChunks = [];
-      const candidates = [
-        'video/webm;codecs=vp8,opus',
-        'video/webm;codecs=vp9,opus',
-        'video/webm',
-        'video/mp4',
-      ];
+      const liveAudioCount = stream.getAudioTracks().filter((t) => t.readyState === 'live').length;
+      if (liveAudioCount === 0) {
+        console.warn('ClassroomRecorder: starting without a live audio track.');
+      }
+      const candidates = liveAudioCount > 0
+        ? [
+            'video/webm;codecs=vp8,opus',
+            'video/webm;codecs=vp9,opus',
+            'video/webm;codecs=h264,opus',
+            'video/webm',
+            'video/mp4',
+          ]
+        : [
+            'video/webm;codecs=vp8',
+            'video/webm;codecs=vp9',
+            'video/webm',
+            'video/mp4',
+          ];
       const supported = candidates.find(
         (c) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(c)
       );
       this.mimeType = supported || '';
 
       const options: MediaRecorderOptions = supported
-        ? { mimeType: supported, videoBitsPerSecond: 700_000, audioBitsPerSecond: 64_000 }
-        : { videoBitsPerSecond: 700_000, audioBitsPerSecond: 64_000 };
+        ? { mimeType: supported, videoBitsPerSecond: 1_600_000, audioBitsPerSecond: 128_000 }
+        : { videoBitsPerSecond: 1_600_000, audioBitsPerSecond: 128_000 };
       this.mediaRecorder = new MediaRecorder(stream, options);
 
       this.mediaRecorder.ondataavailable = (event) => {
@@ -607,9 +647,9 @@ export class WebRTCRoomSignaling {
         }
       } catch {
         this.consecutiveFailures += 1;
-        if (this.consecutiveFailures >= 4) {
+        if (this.consecutiveFailures >= 6) {
           this.onConnectivityChange?.('disconnected');
-        } else {
+        } else if (this.consecutiveFailures >= 2) {
           this.onConnectivityChange?.('reconnecting');
         }
       } finally {

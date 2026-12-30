@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Calculator,
@@ -139,16 +139,32 @@ function gcd(a: number, b: number): number {
   return x || 1;
 }
 
+export interface CalculatorSyncState {
+  tab: CalcTab;
+  expr: string;
+  display: string;
+  angleMode: 'DEG' | 'RAD';
+  resultText: string;
+  xPct: number; // 0..100
+  yPct: number; // 0..100
+}
+
 interface FloatingCalculatorWidgetProps {
   onClose: () => void;
   onInsertResult?: (text: string) => void;
   forceRotated?: boolean;
+  readOnly?: boolean;
+  state?: CalculatorSyncState | null;
+  onSyncChange?: (state: CalculatorSyncState) => void;
 }
 
 export const FloatingCalculatorWidget: React.FC<FloatingCalculatorWidgetProps> = ({
   onClose,
   onInsertResult,
   forceRotated,
+  readOnly = false,
+  state,
+  onSyncChange,
 }) => {
   const [tab, setTab] = useState<CalcTab>('basic');
   const [expr, setExpr] = useState('');
@@ -158,7 +174,8 @@ export const FloatingCalculatorWidget: React.FC<FloatingCalculatorWidgetProps> =
   const [history, setHistory] = useState<Array<{ q: string; a: string }>>([]);
   const [showHist, setShowHist] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [pos, setPos] = useState({ x: 96, y: 68 });
+  const [pos, setPos] = useState({ x: 12, y: 52 });
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
 
   // Fraction tab state
@@ -185,6 +202,39 @@ export const FloatingCalculatorWidget: React.FC<FloatingCalculatorWidgetProps> =
   const [uVal, setUVal] = useState('100');
   const [uFrom, setUFrom] = useState('cm');
   const [uTo, setUTo] = useState('m');
+
+  const clampPosToParent = (nextX: number, nextY: number) => {
+    const el = rootRef.current;
+    const parent = el?.parentElement;
+    if (!el || !parent) {
+      return { x: Math.max(8, nextX), y: Math.max(48, nextY) };
+    }
+    const pW = forceRotated ? parent.clientHeight : parent.clientWidth;
+    const pH = forceRotated ? parent.clientWidth : parent.clientHeight;
+    const w = el.offsetWidth || 268;
+    const h = el.offsetHeight || 280;
+    const maxX = Math.max(8, pW - w - 8);
+    const maxY = Math.max(48, pH - h - 56);
+    return {
+      x: Math.max(8, Math.min(maxX, nextX)),
+      y: Math.max(48, Math.min(maxY, nextY)),
+    };
+  };
+
+  // Clamp initial position safely on small phones / landscape screens
+  useEffect(() => {
+    if (readOnly) return;
+    const id = window.requestAnimationFrame(() => {
+      setPos((cur) => clampPosToParent(cur.x, cur.y));
+    });
+    const onResize = () => setPos((cur) => clampPosToParent(cur.x, cur.y));
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.cancelAnimationFrame(id);
+      window.removeEventListener('resize', onResize);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [readOnly, forceRotated, tab]);
 
   const evalWithAngle = (raw: string): number | null => {
     let mod = raw;
@@ -363,10 +413,74 @@ export const FloatingCalculatorWidget: React.FC<FloatingCalculatorWidgetProps> =
     tab === 'graph' ? `y = ${graphExpr}` :
     expr ? `${expr} = ${display}` : display;
 
+  // Broadcast teacher's live calculator display & normalized position to students
+  useEffect(() => {
+    if (readOnly || !onSyncChange) return;
+    const parent = rootRef.current?.parentElement;
+    const pW = Math.max(1, forceRotated ? parent?.clientHeight || window.innerHeight : parent?.clientWidth || window.innerWidth);
+    const pH = Math.max(1, forceRotated ? parent?.clientWidth || window.innerWidth : parent?.clientHeight || window.innerHeight);
+    onSyncChange({
+      tab,
+      expr,
+      display,
+      angleMode,
+      resultText: resultForBoard,
+      xPct: Math.max(2, Math.min(85, Math.round((pos.x / pW) * 100))),
+      yPct: Math.max(8, Math.min(80, Math.round((pos.y / pH) * 100))),
+    });
+  }, [readOnly, onSyncChange, tab, expr, display, angleMode, resultForBoard, pos.x, pos.y, forceRotated]);
+
+  // Compact read-only replica shown to students when teacher opens Calculator
+  if (readOnly && state) {
+    const modeLabel =
+      state.tab === 'sci' ? 'Scientific' :
+      state.tab === 'frac' ? 'Fraction' :
+      state.tab === 'graph' ? 'Graph' :
+      state.tab === 'solve' ? 'Solver' :
+      state.tab === 'matrix' ? 'Matrix' :
+      state.tab === 'unit' ? 'Unit' : 'Basic';
+    return (
+      <div
+        style={{
+          position: 'absolute',
+          left: `clamp(8px, ${state.xPct ?? 4}%, calc(100% - 216px))`,
+          top: `clamp(50px, ${state.yPct ?? 14}%, calc(100% - 130px))`,
+        }}
+        className="pointer-events-none z-30 w-[min(212px,calc(100vw-24px))] rounded-2xl bg-slate-950/90 backdrop-blur-xl border border-cyan-400/40 shadow-2xl p-2.5 text-white select-none"
+      >
+        <div className="flex items-center justify-between gap-2 pb-1 border-b border-white/10">
+          <span className="flex items-center gap-1 text-[9px] font-bold uppercase tracking-wider text-cyan-300">
+            <Calculator className="w-3 h-3" /> Calc · {modeLabel}
+          </span>
+          <span className="px-1.5 py-0.5 rounded bg-indigo-500/30 text-[8px] font-bold text-indigo-200">
+            {state.angleMode || 'DEG'}
+          </span>
+        </div>
+        <div className="mt-1.5 px-2 py-1.5 rounded-xl bg-slate-900 border border-white/10 text-right font-mono overflow-hidden">
+          {state.expr && state.expr !== state.display && (
+            <div className="text-[9.5px] text-slate-400 truncate">{state.expr}</div>
+          )}
+          <div className="text-base sm:text-lg font-black text-white truncate tabular-nums">
+            {state.tab === 'basic' || state.tab === 'sci'
+              ? state.display || '0'
+              : state.resultText || state.display || '0'}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
-      style={{ position: 'absolute', left: `${pos.x}px`, top: `${pos.y}px`, touchAction: 'none' }}
-      className="z-35 w-[290px] rounded-2xl bg-slate-900 border border-white/15 shadow-2xl p-2.5 text-white select-none"
+      ref={rootRef}
+      style={{
+        position: 'absolute',
+        left: `${pos.x}px`,
+        top: `${pos.y}px`,
+        maxHeight: 'calc(100% - 76px)',
+        touchAction: 'none',
+      }}
+      className="z-35 w-[min(268px,calc(100vw-16px))] flex flex-col rounded-2xl bg-slate-900 border border-white/15 shadow-2xl p-2 text-white select-none"
       onPointerDown={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
         e.stopPropagation();
@@ -380,7 +494,7 @@ export const FloatingCalculatorWidget: React.FC<FloatingCalculatorWidgetProps> =
     >
       {/* Header */}
       <div
-        className="flex items-center justify-between gap-2 pb-1.5 border-b border-white/10 cursor-grab active:cursor-grabbing"
+        className="flex shrink-0 items-center justify-between gap-1.5 pb-1 border-b border-white/10 cursor-grab active:cursor-grabbing"
         onPointerDown={(e) => {
           if ((e.target as HTMLElement).closest('button')) return;
           e.stopPropagation();
@@ -395,15 +509,12 @@ export const FloatingCalculatorWidget: React.FC<FloatingCalculatorWidgetProps> =
             e.clientY - dragRef.current.startY,
             forceRotated
           );
-          setPos({
-            x: Math.max(8, dragRef.current.origX + dx),
-            y: Math.max(50, dragRef.current.origY + dy),
-          });
+          setPos(clampPosToParent(dragRef.current.origX + dx, dragRef.current.origY + dy));
         }}
         onPointerUp={() => { dragRef.current = null; }}
       >
-        <span className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-sky-300">
-          <Calculator className="w-3.5 h-3.5" /> Calculator
+        <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-sky-300">
+          <Calculator className="w-3.5 h-3.5" /> Calc
         </span>
         <div className="flex items-center gap-1">
           <button
@@ -432,7 +543,7 @@ export const FloatingCalculatorWidget: React.FC<FloatingCalculatorWidgetProps> =
       </div>
 
       {/* Mode tabs */}
-      <div className="grid grid-cols-7 gap-0.5 my-2 p-0.5 rounded-xl bg-slate-950 border border-white/10">
+      <div className="grid shrink-0 grid-cols-7 gap-0.5 my-1.5 p-0.5 rounded-xl bg-slate-950 border border-white/10">
         {([
           ['basic', 'Std'],
           ['sci', 'Sci'],
@@ -446,7 +557,7 @@ export const FloatingCalculatorWidget: React.FC<FloatingCalculatorWidgetProps> =
             key={id}
             type="button"
             onClick={() => setTab(id)}
-            className={`py-1 rounded-lg text-[9px] font-bold cursor-pointer ${
+            className={`py-0.5 rounded-lg text-[8.5px] font-bold cursor-pointer ${
               tab === id ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
@@ -455,169 +566,172 @@ export const FloatingCalculatorWidget: React.FC<FloatingCalculatorWidgetProps> =
         ))}
       </div>
 
-      {showHist && (
-        <div className="mb-2 max-h-24 overflow-y-auto rounded-xl bg-slate-950 border border-white/10 p-1.5 space-y-1">
-          {history.length === 0 ? (
-            <p className="text-[10px] text-slate-500 text-center py-1">No history yet</p>
-          ) : history.map((h, i) => (
-            <button key={i} type="button" onClick={() => { setExpr(h.a); setDisplay(h.a); setShowHist(false); }} className="w-full text-right text-[10px] font-mono hover:bg-white/10 rounded px-1 py-0.5 cursor-pointer">
-              <span className="text-slate-400">{h.q} = </span><span className="text-sky-300 font-bold">{h.a}</span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {(tab === 'basic' || tab === 'sci') && (
-        <>
-          <div className="mb-2 px-2.5 py-1.5 rounded-xl bg-slate-950 border border-white/10 text-right font-mono overflow-x-auto">
-            <div className="flex items-center justify-between text-[9px] text-slate-400 min-h-[12px]">
-              <span>{memory !== 0 ? `M=${memory}` : ''}</span>
-              <span className="truncate">{expr || ' '}</span>
-            </div>
-            <div className="text-lg font-black text-white truncate tabular-nums">{display}</div>
-          </div>
-          {tab === 'sci' && (
-            <div className="grid grid-cols-4 gap-1 mb-1">
-              {sciKeys.map((k) => (
-                <button key={k} type="button" onClick={() => press(k)} className="h-7 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/40 text-indigo-100 text-[10px] font-bold cursor-pointer">
-                  {k}
-                </button>
-              ))}
-            </div>
-          )}
-          <div className="grid grid-cols-4 gap-1">
-            {basicKeys.map((k) => {
-              const isEq = k === '=';
-              const isOp = ['÷', '×', '−', '+', '√', 'x²', 'π'].includes(k);
-              const isClr = k === 'C' || k === 'DEL';
-              return (
-                <button
-                  key={k}
-                  type="button"
-                  onClick={() => (k === '%' ? press('/100') : press(k))}
-                  className={`h-8 rounded-lg text-xs font-bold flex items-center justify-center cursor-pointer transition ${
-                    isEq ? 'bg-blue-600 hover:bg-blue-500 text-white' :
-                    isClr ? 'bg-rose-500/20 hover:bg-rose-500/40 text-rose-200' :
-                    isOp ? 'bg-indigo-500/25 hover:bg-indigo-500/40 text-indigo-200' :
-                    'bg-white/10 hover:bg-white/20 text-white'
-                  }`}
-                >
-                  {k === 'DEL' ? <Delete className="w-3.5 h-3.5" /> : k}
-                </button>
-              );
-            })}
-          </div>
-        </>
-      )}
-
-      {tab === 'frac' && (
-        <div className="space-y-2 text-xs">
-          <div className="flex items-center justify-center gap-2">
-            <div className="flex flex-col items-center gap-1 w-14">
-              <input value={fN1} onChange={(e) => setFN1(e.target.value)} className="w-full h-7 text-center rounded bg-slate-950 border border-white/15" />
-              <div className="w-full h-0.5 bg-white/60" />
-              <input value={fD1} onChange={(e) => setFD1(e.target.value)} className="w-full h-7 text-center rounded bg-slate-950 border border-white/15" />
-            </div>
-            <select value={fOp} onChange={(e) => setFOp(e.target.value as any)} className="h-8 px-1 rounded bg-slate-950 border border-white/15 text-white font-bold">
-              <option value="+">+</option><option value="-">−</option><option value="*">×</option><option value="/">÷</option>
-            </select>
-            <div className="flex flex-col items-center gap-1 w-14">
-              <input value={fN2} onChange={(e) => setFN2(e.target.value)} className="w-full h-7 text-center rounded bg-slate-950 border border-white/15" />
-              <div className="w-full h-0.5 bg-white/60" />
-              <input value={fD2} onChange={(e) => setFD2(e.target.value)} className="w-full h-7 text-center rounded bg-slate-950 border border-white/15" />
-            </div>
-          </div>
-          <div className="p-2 rounded-xl bg-slate-950 border border-white/10 text-center font-mono font-bold text-emerald-300">{fracRes}</div>
-        </div>
-      )}
-
-      {tab === 'graph' && (
-        <div className="space-y-2">
-          <div className="flex items-center gap-1.5">
-            <span className="text-[11px] font-mono text-slate-300">y =</span>
-            <input value={graphExpr} onChange={(e) => setGraphExpr(e.target.value)} className="flex-1 h-7 px-2 rounded bg-slate-950 border border-white/15 text-xs font-mono text-white" />
-          </div>
-          <svg viewBox="0 0 240 120" className="w-full h-28 rounded-xl bg-slate-950 border border-white/10">
-            <line x1="0" y1="60" x2="240" y2="60" stroke="#475569" strokeWidth="1" />
-            <line x1="120" y1="0" x2="120" y2="120" stroke="#475569" strokeWidth="1" />
-            <path d={miniGraphPath} fill="none" stroke="#38bdf8" strokeWidth="2.2" strokeLinecap="round" />
-          </svg>
-        </div>
-      )}
-
-      {tab === 'solve' && (
-        <div className="space-y-2 text-[11px]">
-          <p className="text-slate-400">Quadratic / Linear: ax² + bx + c = 0</p>
-          <div className="grid grid-cols-3 gap-1.5">
-            <label className="space-y-0.5"><span className="text-slate-400">a</span><input value={sA} onChange={(e) => setSA(e.target.value)} className="w-full h-7 px-2 rounded bg-slate-950 border border-white/15" /></label>
-            <label className="space-y-0.5"><span className="text-slate-400">b</span><input value={sB} onChange={(e) => setSB(e.target.value)} className="w-full h-7 px-2 rounded bg-slate-950 border border-white/15" /></label>
-            <label className="space-y-0.5"><span className="text-slate-400">c</span><input value={sC} onChange={(e) => setSC(e.target.value)} className="w-full h-7 px-2 rounded bg-slate-950 border border-white/15" /></label>
-          </div>
-          <div className="p-2 rounded-xl bg-slate-950 border border-white/10 font-mono text-sky-300 text-center">{solveRes}</div>
-        </div>
-      )}
-
-      {tab === 'matrix' && (
-        <div className="space-y-2 text-[10px]">
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <div className="text-slate-400 mb-1 font-bold">Matrix A</div>
-              <div className="grid grid-cols-2 gap-1">
-                {mA.map((v, i) => (
-                  <input key={i} type="number" value={v} onChange={(e) => setMA((prev) => prev.map((x, j) => (j === i ? Number(e.target.value) : x)))} className="h-7 text-center rounded bg-slate-950 border border-white/15" />
-                ))}
-              </div>
-            </div>
-            <div>
-              <div className="text-slate-400 mb-1 font-bold">Matrix B</div>
-              <div className="grid grid-cols-2 gap-1">
-                {mB.map((v, i) => (
-                  <input key={i} type="number" value={v} onChange={(e) => setMB((prev) => prev.map((x, j) => (j === i ? Number(e.target.value) : x)))} className="h-7 text-center rounded bg-slate-950 border border-white/15" />
-                ))}
-              </div>
-            </div>
-          </div>
-          <div className="p-2 rounded-xl bg-slate-950 border border-white/10 font-mono space-y-0.5 text-slate-200">
-            <div>det(A) = <span className="text-sky-300 font-bold">{detA}</span></div>
-            <div>A + B = [[{matSum[0]}, {matSum[1]}], [{matSum[2]}, {matSum[3]}]]</div>
-            <div>A × B = [[{matMul[0]}, {matMul[1]}], [{matMul[2]}, {matMul[3]}]]</div>
-          </div>
-        </div>
-      )}
-
-      {tab === 'unit' && (
-        <div className="space-y-2 text-[11px]">
-          <div className="grid grid-cols-4 gap-1">
-            {(['length', 'mass', 'temp', 'speed'] as const).map((c) => (
-              <button key={c} type="button" onClick={() => {
-                setUCat(c);
-                if (c === 'length') { setUFrom('cm'); setUTo('m'); }
-                else if (c === 'mass') { setUFrom('g'); setUTo('kg'); }
-                else if (c === 'temp') { setUFrom('°C'); setUTo('°F'); }
-                else { setUFrom('m/s'); setUTo('km/h'); }
-              }} className={`py-1 rounded border capitalize font-bold cursor-pointer ${uCat === c ? 'bg-blue-600 border-blue-400 text-white' : 'bg-white/5 border-white/10 text-slate-300'}`}>{c}</button>
+      {/* Scrollable body ensures every button fits on small portrait & landscape phones */}
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain pr-0.5">
+        {showHist && (
+          <div className="mb-1.5 max-h-20 overflow-y-auto rounded-xl bg-slate-950 border border-white/10 p-1.5 space-y-0.5">
+            {history.length === 0 ? (
+              <p className="text-[10px] text-slate-500 text-center py-1">No history yet</p>
+            ) : history.map((h, i) => (
+              <button key={i} type="button" onClick={() => { setExpr(h.a); setDisplay(h.a); setShowHist(false); }} className="w-full text-right text-[10px] font-mono hover:bg-white/10 rounded px-1 py-0.5 cursor-pointer">
+                <span className="text-slate-400">{h.q} = </span><span className="text-sky-300 font-bold">{h.a}</span>
+              </button>
             ))}
           </div>
-          <div className="flex items-center gap-1.5">
-            <input value={uVal} onChange={(e) => setUVal(e.target.value)} className="w-20 h-7 px-2 rounded bg-slate-950 border border-white/15 text-xs" />
-            <select value={uFrom} onChange={(e) => setUFrom(e.target.value)} className="flex-1 h-7 px-1 rounded bg-slate-950 border border-white/15 text-white">
-              {(uCat === 'temp' ? ['°C', '°F', 'K'] : Object.keys(unitFactors[uCat])).map((u) => <option key={u} value={u}>{u}</option>)}
-            </select>
-            <span>→</span>
-            <select value={uTo} onChange={(e) => setUTo(e.target.value)} className="flex-1 h-7 px-1 rounded bg-slate-950 border border-white/15 text-white">
-              {(uCat === 'temp' ? ['°C', '°F', 'K'] : Object.keys(unitFactors[uCat])).map((u) => <option key={u} value={u}>{u}</option>)}
-            </select>
+        )}
+
+        {(tab === 'basic' || tab === 'sci') && (
+          <>
+            <div className="mb-1.5 px-2 py-1 rounded-xl bg-slate-950 border border-white/10 text-right font-mono overflow-x-auto">
+              <div className="flex items-center justify-between text-[9px] text-slate-400 min-h-[11px]">
+                <span>{memory !== 0 ? `M=${memory}` : ''}</span>
+                <span className="truncate">{expr || ' '}</span>
+              </div>
+              <div className="text-base font-black text-white truncate tabular-nums">{display}</div>
+            </div>
+            {tab === 'sci' && (
+              <div className="grid grid-cols-4 gap-1 mb-1">
+                {sciKeys.map((k) => (
+                  <button key={k} type="button" onClick={() => press(k)} className="h-6 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/40 text-indigo-100 text-[9.5px] font-bold cursor-pointer">
+                    {k}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="grid grid-cols-4 gap-1">
+              {basicKeys.map((k) => {
+                const isEq = k === '=';
+                const isOp = ['÷', '×', '−', '+', '√', 'x²', 'π'].includes(k);
+                const isClr = k === 'C' || k === 'DEL';
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => (k === '%' ? press('/100') : press(k))}
+                    className={`h-7 sm:h-7.5 rounded-lg text-[11px] font-bold flex items-center justify-center cursor-pointer transition ${
+                      isEq ? 'bg-blue-600 hover:bg-blue-500 text-white' :
+                      isClr ? 'bg-rose-500/20 hover:bg-rose-500/40 text-rose-200' :
+                      isOp ? 'bg-indigo-500/25 hover:bg-indigo-500/40 text-indigo-200' :
+                      'bg-white/10 hover:bg-white/20 text-white'
+                    }`}
+                  >
+                    {k === 'DEL' ? <Delete className="w-3.5 h-3.5" /> : k}
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
+
+        {tab === 'frac' && (
+          <div className="space-y-1.5 text-xs">
+            <div className="flex items-center justify-center gap-2">
+              <div className="flex flex-col items-center gap-1 w-14">
+                <input value={fN1} onChange={(e) => setFN1(e.target.value)} className="w-full h-6.5 text-center rounded bg-slate-950 border border-white/15" />
+                <div className="w-full h-0.5 bg-white/60" />
+                <input value={fD1} onChange={(e) => setFD1(e.target.value)} className="w-full h-6.5 text-center rounded bg-slate-950 border border-white/15" />
+              </div>
+              <select value={fOp} onChange={(e) => setFOp(e.target.value as any)} className="h-7 px-1 rounded bg-slate-950 border border-white/15 text-white font-bold">
+                <option value="+">+</option><option value="-">−</option><option value="*">×</option><option value="/">÷</option>
+              </select>
+              <div className="flex flex-col items-center gap-1 w-14">
+                <input value={fN2} onChange={(e) => setFN2(e.target.value)} className="w-full h-6.5 text-center rounded bg-slate-950 border border-white/15" />
+                <div className="w-full h-0.5 bg-white/60" />
+                <input value={fD2} onChange={(e) => setFD2(e.target.value)} className="w-full h-6.5 text-center rounded bg-slate-950 border border-white/15" />
+              </div>
+            </div>
+            <div className="p-1.5 rounded-xl bg-slate-950 border border-white/10 text-center font-mono font-bold text-emerald-300">{fracRes}</div>
           </div>
-          <div className="p-2 rounded-xl bg-slate-950 border border-white/10 font-mono font-bold text-emerald-300 text-center">{convertedUnit}</div>
-        </div>
-      )}
+        )}
+
+        {tab === 'graph' && (
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] font-mono text-slate-300">y =</span>
+              <input value={graphExpr} onChange={(e) => setGraphExpr(e.target.value)} className="flex-1 h-7 px-2 rounded bg-slate-950 border border-white/15 text-xs font-mono text-white" />
+            </div>
+            <svg viewBox="0 0 240 120" className="w-full h-24 rounded-xl bg-slate-950 border border-white/10">
+              <line x1="0" y1="60" x2="240" y2="60" stroke="#475569" strokeWidth="1" />
+              <line x1="120" y1="0" x2="120" y2="120" stroke="#475569" strokeWidth="1" />
+              <path d={miniGraphPath} fill="none" stroke="#38bdf8" strokeWidth="2.2" strokeLinecap="round" />
+            </svg>
+          </div>
+        )}
+
+        {tab === 'solve' && (
+          <div className="space-y-1.5 text-[11px]">
+            <p className="text-slate-400">Quadratic / Linear: ax² + bx + c = 0</p>
+            <div className="grid grid-cols-3 gap-1.5">
+              <label className="space-y-0.5"><span className="text-slate-400">a</span><input value={sA} onChange={(e) => setSA(e.target.value)} className="w-full h-6.5 px-1.5 rounded bg-slate-950 border border-white/15" /></label>
+              <label className="space-y-0.5"><span className="text-slate-400">b</span><input value={sB} onChange={(e) => setSB(e.target.value)} className="w-full h-6.5 px-1.5 rounded bg-slate-950 border border-white/15" /></label>
+              <label className="space-y-0.5"><span className="text-slate-400">c</span><input value={sC} onChange={(e) => setSC(e.target.value)} className="w-full h-6.5 px-1.5 rounded bg-slate-950 border border-white/15" /></label>
+            </div>
+            <div className="p-1.5 rounded-xl bg-slate-950 border border-white/10 font-mono text-sky-300 text-center">{solveRes}</div>
+          </div>
+        )}
+
+        {tab === 'matrix' && (
+          <div className="space-y-1.5 text-[10px]">
+            <div className="grid grid-cols-2 gap-1.5">
+              <div>
+                <div className="text-slate-400 mb-0.5 font-bold">Matrix A</div>
+                <div className="grid grid-cols-2 gap-1">
+                  {mA.map((v, i) => (
+                    <input key={i} type="number" value={v} onChange={(e) => setMA((prev) => prev.map((x, j) => (j === i ? Number(e.target.value) : x)))} className="h-6 text-center rounded bg-slate-950 border border-white/15" />
+                  ))}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-400 mb-0.5 font-bold">Matrix B</div>
+                <div className="grid grid-cols-2 gap-1">
+                  {mB.map((v, i) => (
+                    <input key={i} type="number" value={v} onChange={(e) => setMB((prev) => prev.map((x, j) => (j === i ? Number(e.target.value) : x)))} className="h-6 text-center rounded bg-slate-950 border border-white/15" />
+                  ))}
+                </div>
+              </div>
+            </div>
+            <div className="p-1.5 rounded-xl bg-slate-950 border border-white/10 font-mono space-y-0.5 text-slate-200">
+              <div>det(A) = <span className="text-sky-300 font-bold">{detA}</span></div>
+              <div>A + B = [[{matSum[0]}, {matSum[1]}], [{matSum[2]}, {matSum[3]}]]</div>
+              <div>A × B = [[{matMul[0]}, {matMul[1]}], [{matMul[2]}, {matMul[3]}]]</div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'unit' && (
+          <div className="space-y-1.5 text-[11px]">
+            <div className="grid grid-cols-4 gap-1">
+              {(['length', 'mass', 'temp', 'speed'] as const).map((c) => (
+                <button key={c} type="button" onClick={() => {
+                  setUCat(c);
+                  if (c === 'length') { setUFrom('cm'); setUTo('m'); }
+                  else if (c === 'mass') { setUFrom('g'); setUTo('kg'); }
+                  else if (c === 'temp') { setUFrom('°C'); setUTo('°F'); }
+                  else { setUFrom('m/s'); setUTo('km/h'); }
+                }} className={`py-1 rounded border capitalize font-bold cursor-pointer ${uCat === c ? 'bg-blue-600 border-blue-400 text-white' : 'bg-white/5 border-white/10 text-slate-300'}`}>{c}</button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1">
+              <input value={uVal} onChange={(e) => setUVal(e.target.value)} className="w-16 h-6.5 px-1.5 rounded bg-slate-950 border border-white/15 text-xs" />
+              <select value={uFrom} onChange={(e) => setUFrom(e.target.value)} className="flex-1 h-6.5 px-1 rounded bg-slate-950 border border-white/15 text-white">
+                {(uCat === 'temp' ? ['°C', '°F', 'K'] : Object.keys(unitFactors[uCat])).map((u) => <option key={u} value={u}>{u}</option>)}
+              </select>
+              <span>→</span>
+              <select value={uTo} onChange={(e) => setUTo(e.target.value)} className="flex-1 h-6.5 px-1 rounded bg-slate-950 border border-white/15 text-white">
+                {(uCat === 'temp' ? ['°C', '°F', 'K'] : Object.keys(unitFactors[uCat])).map((u) => <option key={u} value={u}>{u}</option>)}
+              </select>
+            </div>
+            <div className="p-1.5 rounded-xl bg-slate-950 border border-white/10 font-mono font-bold text-emerald-300 text-center">{convertedUnit}</div>
+          </div>
+        )}
+      </div>
 
       {/* Copy + Stamp on Board */}
-      <div className="mt-2 flex gap-1.5">
+      <div className="mt-1.5 shrink-0 flex gap-1.5">
         <button
           type="button"
           onClick={() => handleCopy(resultForBoard)}
-          className="flex-1 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer"
+          className="flex-1 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer"
         >
           {copied ? <Check className="w-3 h-3 text-emerald-400" /> : null}
           {copied ? 'Copied' : 'Copy'}
@@ -626,9 +740,9 @@ export const FloatingCalculatorWidget: React.FC<FloatingCalculatorWidgetProps> =
           <button
             type="button"
             onClick={() => onInsertResult(resultForBoard)}
-            className="flex-1 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer"
+            className="flex-1 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer"
           >
-            <Plus className="w-3 h-3" /> Stamp on Board
+            <Plus className="w-3 h-3" /> Stamp
           </button>
         )}
       </div>

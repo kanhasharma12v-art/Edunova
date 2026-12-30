@@ -57,13 +57,13 @@ const CATEGORY_META: Record<LiveQuestionCategory, { label: string; className: st
 };
 
 const STATUS_META: Record<string, { label: string; className: string }> = {
-  PENDING: { label: 'Submitted', className: 'bg-amber-500/20 text-amber-200' },
-  SUBMITTED: { label: 'Submitted', className: 'bg-amber-500/20 text-amber-200' },
+  PENDING: { label: 'Pending', className: 'bg-amber-500/20 text-amber-200' },
+  SUBMITTED: { label: 'Pending', className: 'bg-amber-500/20 text-amber-200' },
   UNDER_REVIEW: { label: 'Under Review', className: 'bg-sky-500/20 text-sky-200' },
   ACCEPTED: { label: 'Accepted', className: 'bg-emerald-500/20 text-emerald-200' },
   BEING_ANSWERED: { label: 'Answering', className: 'bg-blue-500/25 text-blue-100 border border-blue-400/40' },
-  ANSWERED: { label: 'Solved', className: 'bg-emerald-600/25 text-emerald-200' },
-  RESOLVED: { label: 'Solved', className: 'bg-teal-600/25 text-teal-200' },
+  ANSWERED: { label: 'Answered', className: 'bg-sky-600/25 text-sky-200 border border-sky-400/35' },
+  RESOLVED: { label: 'Resolved', className: 'bg-emerald-600/25 text-emerald-200 border border-emerald-400/35' },
   REJECTED: { label: 'Skipped', className: 'bg-rose-500/20 text-rose-200' },
   DISMISSED: { label: 'Skipped', className: 'bg-slate-600/30 text-slate-300' },
 };
@@ -74,7 +74,15 @@ function isPendingStatus(s?: string) {
   );
 }
 
-function isAnsweredStatus(s?: string) {
+function isAnsweredOnlyStatus(s?: string) {
+  return String(s || '').toUpperCase() === 'ANSWERED';
+}
+
+function isResolvedOnlyStatus(s?: string) {
+  return String(s || '').toUpperCase() === 'RESOLVED';
+}
+
+function isDoneStatus(s?: string) {
   return ['ANSWERED', 'RESOLVED'].includes(String(s || '').toUpperCase());
 }
 
@@ -101,7 +109,7 @@ export const LiveDoubtManager: React.FC<LiveDoubtManagerProps> = ({
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
 
   const [filter, setFilter] = useState<
-    'all' | 'pending' | 'relevant' | 'duplicates' | 'flagged' | 'answered' | 'saved' | 'mine'
+    'all' | 'pending' | 'answered' | 'resolved' | 'relevant' | 'duplicates' | 'flagged' | 'saved' | 'mine'
   >(isTeacher ? 'pending' : 'all');
   const [sortBy, setSortBy] = useState<'relevance' | 'oldest'>('relevance');
 
@@ -127,23 +135,25 @@ export const LiveDoubtManager: React.FC<LiveDoubtManagerProps> = ({
     ).length;
     const duplicates = doubts.filter((q) => q.isDuplicate || q.category === 'duplicate').length;
     const flagged = doubts.filter((q) => q.isFlagged || q.category === 'potential_spam').length;
-    const answered = doubts.filter((q) => isAnsweredStatus(q.status)).length;
+    const answered = doubts.filter((q) => isAnsweredOnlyStatus(q.status)).length;
+    const resolved = doubts.filter((q) => isResolvedOnlyStatus(q.status)).length;
     const unresolved = doubts.filter(
       (q) => isPendingStatus(q.status) || q.savedForLater
     ).length;
-    return { total: doubts.length, pending, relevant, duplicates, flagged, answered, unresolved };
+    return { total: doubts.length, pending, relevant, duplicates, flagged, answered, resolved, unresolved };
   }, [doubts]);
 
   const filteredDoubts = useMemo(() => {
     const base = doubts.filter((q) => {
       if (filter === 'mine') return q.studentId === currentUid;
       if (filter === 'pending') return isPendingStatus(q.status);
+      if (filter === 'answered') return isAnsweredOnlyStatus(q.status);
+      if (filter === 'resolved') return isResolvedOnlyStatus(q.status);
       if (filter === 'relevant') {
         return !q.isFlagged && !q.isDuplicate && (q.relevanceScore ?? 60) >= 65;
       }
       if (filter === 'duplicates') return Boolean(q.isDuplicate || q.category === 'duplicate');
       if (filter === 'flagged') return Boolean(q.isFlagged || q.category === 'potential_spam');
-      if (filter === 'answered') return isAnsweredStatus(q.status);
       if (filter === 'saved') return Boolean(q.savedForLater);
       // Students don't see other students' spam-flagged questions unless it's their own
       if (!isTeacher && q.isFlagged && q.studentId !== currentUid) return false;
@@ -233,13 +243,13 @@ export const LiveDoubtManager: React.FC<LiveDoubtManagerProps> = ({
               <div className="text-xs font-bold text-amber-200">{stats.pending}</div>
               <div className="text-[9px] text-amber-200/80">Pending</div>
             </div>
-            <div className="rounded-lg bg-emerald-500/15 py-1">
-              <div className="text-xs font-bold text-emerald-200">{stats.relevant}</div>
-              <div className="text-[9px] text-emerald-200/80">Relevant</div>
+            <div className="rounded-lg bg-sky-500/15 py-1">
+              <div className="text-xs font-bold text-sky-200">{stats.answered}</div>
+              <div className="text-[9px] text-sky-200/80">Answered</div>
             </div>
-            <div className="rounded-lg bg-blue-500/15 py-1">
-              <div className="text-xs font-bold text-blue-200">{stats.answered}</div>
-              <div className="text-[9px] text-blue-200/80">Answered</div>
+            <div className="rounded-lg bg-emerald-500/15 py-1">
+              <div className="text-xs font-bold text-emerald-200">{stats.resolved}</div>
+              <div className="text-[9px] text-emerald-200/80">Resolved</div>
             </div>
           </div>
         </div>
@@ -250,17 +260,19 @@ export const LiveDoubtManager: React.FC<LiveDoubtManagerProps> = ({
         {(isTeacher
           ? [
               { id: 'pending', label: `Pending (${stats.pending})` },
-              { id: 'relevant', label: `Relevant (${stats.relevant})` },
+              { id: 'answered', label: `Answered (${stats.answered})` },
+              { id: 'resolved', label: `Resolved (${stats.resolved})` },
               { id: 'all', label: `All (${stats.total})` },
               { id: 'duplicates', label: `Dup (${stats.duplicates})` },
               { id: 'flagged', label: `Flagged (${stats.flagged})` },
               { id: 'saved', label: 'Saved' },
-              { id: 'answered', label: `Solved (${stats.answered})` },
             ]
           : [
               { id: 'all', label: `All (${doubts.length})` },
               { id: 'mine', label: 'My Doubts' },
-              { id: 'answered', label: 'Solved' },
+              { id: 'pending', label: 'Pending' },
+              { id: 'answered', label: 'Answered' },
+              { id: 'resolved', label: 'Resolved' },
             ]
         ).map((tab) => (
           <button
@@ -493,43 +505,58 @@ export const LiveDoubtManager: React.FC<LiveDoubtManagerProps> = ({
                         ) : null}
                       </>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateQuestionStatus(q, 'UNDER_REVIEW', { rejectionReason: '' })
-                        }
-                        className="h-7 px-2.5 rounded-lg bg-white/[0.08] border border-white/10 text-slate-200 text-[10px] font-semibold flex items-center gap-1"
-                      >
-                        <RotateCcw className="w-3 h-3" /> Reopen
-                      </button>
+                      <>
+                        {isAnsweredOnlyStatus(q.status) ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateQuestionStatus(q, 'RESOLVED', {
+                                answeredAt: q.answeredAt || new Date().toISOString(),
+                              })
+                            }
+                            className="h-7 px-2.5 rounded-lg bg-emerald-600/35 border border-emerald-400/50 text-emerald-100 text-[10px] font-bold flex items-center gap-1 cursor-pointer hover:bg-emerald-600/50"
+                          >
+                            <CheckCircle2 className="w-3 h-3" /> Mark Resolved
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateQuestionStatus(q, 'UNDER_REVIEW', { rejectionReason: '' })
+                          }
+                          className="h-7 px-2.5 rounded-lg bg-white/[0.08] border border-white/10 text-slate-200 text-[10px] font-semibold flex items-center gap-1"
+                        >
+                          <RotateCcw className="w-3 h-3" /> Reopen
+                        </button>
+                      </>
                     )}
                   </div>
                 ) : null}
 
-                {/* Inline reply box */}
+                {/* Inline reply box (marks as ANSWERED so teacher can distinguish Answered vs Resolved) */}
                 {isTeacher && replyingId === q.id ? (
                   <div className="flex items-center gap-1.5 pt-1">
                     <input
                       type="text"
                       value={replyText}
                       onChange={(e) => setReplyText(e.target.value)}
-                      placeholder="Write quick answer..."
-                      className="flex-1 h-8 px-2.5 rounded-lg bg-black/40 border border-white/15 text-xs text-white focus:outline-none focus:border-emerald-400"
+                      placeholder="Write answer..."
+                      className="flex-1 h-8 px-2.5 rounded-lg bg-black/40 border border-white/15 text-xs text-white focus:outline-none focus:border-sky-400"
                     />
                     <button
                       type="button"
                       onClick={() => {
                         if (!replyText.trim()) return;
-                        onUpdateQuestionStatus(q, 'RESOLVED', {
+                        onUpdateQuestionStatus(q, 'ANSWERED', {
                           teacherResponse: replyText.trim(),
                           answeredAt: new Date().toISOString(),
                         });
                         setReplyingId(null);
                         setReplyText('');
                       }}
-                      className="h-8 px-2.5 rounded-lg bg-emerald-600 text-white text-[10px] font-bold"
+                      className="h-8 px-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-bold cursor-pointer"
                     >
-                      Send
+                      Answer
                     </button>
                   </div>
                 ) : null}

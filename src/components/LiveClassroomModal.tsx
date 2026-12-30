@@ -79,7 +79,7 @@ import {
   query,
   limit,
 } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
 import {
   LiveClass,
   LiveMessage,
@@ -100,19 +100,16 @@ import {
   type IncomingSignal,
 } from '../lib/webrtc';
 import { useLiveMedia } from '../hooks/useLiveMedia';
-import { LiveControlSheet } from './LiveControlSheet';
 import { LiveWhiteboard, getActiveToolLabel, type TeacherPresencePayload } from './LiveWhiteboard';
 import { LiveDoubtManager, PresentedQuestionOverlay } from './LiveDoubtManager';
 import { LivePollComposer, type LaunchPollPayload, type EditablePollData } from './LivePollComposer';
 import {
   LiveDvrBar,
   LiveStudentDock,
-  StageControlPanel,
   DVR_SPEED_OPTIONS,
   formatBehindLabel,
   type DvrFrameEntry,
   type DvrGapMarker,
-  type StageLayoutMode,
 } from './LiveStageAndDvrControls';
 import { FastChatComposer, FastChatMessageList } from './FastChatPanel';
 import {
@@ -133,12 +130,10 @@ type DrawerTab = 'chat' | 'participants' | 'qa' | 'polls' | 'resources';
 
 const REACTION_OPTIONS = [
   { emoji: '👍', label: 'Like' },
-  { emoji: '❤️', label: 'Love' },
-  { emoji: '👏', label: 'Clap' },
-  { emoji: '🔥', label: 'Excellent' },
-  { emoji: '💡', label: 'Understood' },
-  { emoji: '❓', label: 'Confused' },
-  { emoji: '🎉', label: 'Celebrate' },
+  { emoji: '😊', label: 'Happy' },
+  { emoji: '✋', label: 'Raise Hand' },
+  { emoji: '❓', label: 'Not Understood' },
+  { emoji: '✅', label: 'Understood' },
 ];
 
 const QUALITY_ORDER: VideoQualityPreset[] = ['auto', 'audio-board', '720p', '480p', '360p', '240p'];
@@ -213,7 +208,7 @@ const MediaVideo: React.FC<MediaVideoProps> = ({
   );
 };
 
-// Persistent hidden <audio> element so students ALWAYS hear the teacher across whiteboard, camera, screen, and audio-only modes
+// Persistent off-screen <audio> element (audio-only stream, never display:none) so students ALWAYS hear the teacher across all modes in P2P fallback
 const RemoteAudioTrack: React.FC<{
   stream: MediaStream | null;
   muted?: boolean;
@@ -222,59 +217,85 @@ const RemoteAudioTrack: React.FC<{
   audioRef: React.MutableRefObject<HTMLAudioElement | null>;
   onAutoplayChange: (blocked: boolean) => void;
 }> = React.memo(({ stream, muted = false, volume = 1, audioOutputDevice, audioRef, onAutoplayChange }) => {
+  const audioOnlyTrackKey = stream
+    ? stream
+        .getAudioTracks()
+        .filter((t) => t.readyState === 'live')
+        .map((t) => t.id)
+        .sort()
+        .join(',')
+    : '';
+
+  const audioOnlyStream = useMemo(() => {
+    if (!stream || !audioOnlyTrackKey) return null;
+    const tracks = stream.getAudioTracks().filter((t) => t.readyState === 'live');
+    return tracks.length > 0 ? new MediaStream(tracks) : null;
+  }, [stream, audioOnlyTrackKey]);
+
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
     el.muted = muted;
     el.volume = Math.max(0, Math.min(1, volume));
     if (!muted && el.srcObject && el.paused) {
-      el.play().then(() => onAutoplayChange(false)).catch(() => {});
+      el.play()
+        .then(() => onAutoplayChange(false))
+        .catch((err: any) => {
+          if (err?.name === 'NotAllowedError') onAutoplayChange(true);
+        });
     }
-  }, [muted, volume, audioRef, stream, onAutoplayChange]);
+  }, [muted, volume, audioRef, audioOnlyStream, onAutoplayChange]);
 
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    if (el.srcObject !== stream) {
-      el.srcObject = stream;
+    if (el.srcObject !== audioOnlyStream) {
+      el.srcObject = audioOnlyStream;
     }
-    if (!stream || stream.getAudioTracks().length === 0) {
+    if (!audioOnlyStream || audioOnlyStream.getAudioTracks().length === 0) {
       onAutoplayChange(false);
       return;
     }
     const attemptPlay = () => {
+      if (el.muted) return;
       el.play()
         .then(() => onAutoplayChange(false))
         .catch((err: any) => {
-          if (err?.name === 'NotAllowedError' || err?.name === 'AbortError') {
-            if (err?.name === 'NotAllowedError') onAutoplayChange(true);
+          if (err?.name === 'NotAllowedError') {
+            onAutoplayChange(true);
           }
         });
     };
     attemptPlay();
-    const onAddTrack = () => attemptPlay();
     const onReady = () => attemptPlay();
-    stream.addEventListener('addtrack', onAddTrack);
     el.addEventListener('loadedmetadata', onReady);
     el.addEventListener('canplay', onReady);
-    const audioTracks = stream.getAudioTracks();
+    const audioTracks = audioOnlyStream.getAudioTracks();
     audioTracks.forEach((t) => t.addEventListener('unmute', onReady));
     return () => {
-      stream.removeEventListener('addtrack', onAddTrack);
       el.removeEventListener('loadedmetadata', onReady);
       el.removeEventListener('canplay', onReady);
       audioTracks.forEach((t) => t.removeEventListener('unmute', onReady));
     };
-  }, [stream, audioRef, onAutoplayChange]);
+  }, [audioOnlyStream, audioRef, onAutoplayChange]);
 
   useEffect(() => {
     const el = audioRef.current;
     if (el && audioOutputDevice && audioOutputDevice !== 'default') {
       applyAudioOutputDevice(el, audioOutputDevice);
     }
-  }, [audioOutputDevice, audioRef, stream]);
+  }, [audioOutputDevice, audioRef, audioOnlyStream]);
 
-  return <audio ref={audioRef} autoPlay playsInline muted={muted} className="hidden" aria-hidden="true" />;
+  return (
+    <audio
+      ref={audioRef}
+      autoPlay
+      playsInline
+      muted={muted}
+      className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none overflow-hidden"
+      aria-hidden="true"
+    />
+  );
 });
 
 // Camera-off avatar placeholder
@@ -333,7 +354,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 }) => {
   const { userProfile, currentUser, role, sessionToken } = useAuth();
   const isTeacher = role === 'teacher' || role === 'admin';
-  const currentUid = currentUser?.uid || userProfile?.id || `user-${liveClass.id.slice(0, 6)}`;
+  const fallbackUid = `user-${liveClass.id.slice(0, 6)}`;
+  const hasStableAuthUid = Boolean(currentUser?.uid || userProfile?.id);
+  const currentUid = currentUser?.uid || userProfile?.id || fallbackUid;
   const currentDisplayName =
     userProfile?.displayName || (isTeacher ? 'Instructor' : 'Student');
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -359,8 +382,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const [participants, setParticipants] = useState<LiveParticipant[]>([]);
 
   // UI & Panel states
-  const [isControlSheetOpen, setIsControlSheetOpen] = useState(false);
-  const [dockGroupOpen, setDockGroupOpen] = useState<'classroom' | 'teach' | null>(null);
   const [activeDrawer, setActiveDrawer] = useState<DrawerTab | null>(null);
   const [chatExpanded, setChatExpanded] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
@@ -414,7 +435,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     ((liveClass as any).teachingMode as TeachingMode) || 'camera'
   );
   const boardSummaryRef = useRef<string>('');
-  const [generatingNotes] = useState(false);
 
   // Full-class recording compositor refs (Whiteboard + Screen + Camera + continuous Mic audio)
   const whiteboardCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -445,8 +465,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const relayAudioQueueRef = useRef<{ url: string; seq: number }[]>([]);
   const relayMissingP2PSinceRef = useRef<number>(0);
 
-  // Stage Control & Rolling Live DVR Playback
-  const [isStageControlOpen, setIsStageControlOpen] = useState(false);
+  // Rolling Live DVR Playback
   const [dvrBarVisible, setDvrBarVisible] = useState(false);
   const [dvrBehindLive, setDvrBehindLive] = useState(false);
   const [dvrPaused, setDvrPaused] = useState(false);
@@ -475,6 +494,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const dvrLastProgressSaveRef = useRef<number>(0);
   const dvrLastFetchTsRef = useRef<number>(0);
   const dvrFetchSeqRef = useRef<number>(0);
+  const dvrAbortRef = useRef<AbortController | null>(null);
+  const dvrLastWbTsRef = useRef<number>(-1);
   const mainStageRef = useRef<HTMLDivElement | null>(null);
 
   // Exit notices (replaces window.alert)
@@ -499,12 +520,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const [reactionCountsSession, setReactionCountsSession] = useState<Record<string, number>>({});
   const chatDisabledRef = useRef<boolean>(Boolean(liveClass.chatDisabled));
   const reactionsEnabledRef = useRef<boolean>(liveClass.reactionsEnabled !== false);
-  const [pendingMediaRequest, setPendingMediaRequest] = useState<{
-    camera?: boolean;
-    mic?: boolean;
-    fromName?: string;
-    timestamp: number;
-  } | null>(null);
 
   // Auto-hide controls state (default visible briefly, then hides after 4s of inactivity)
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -704,7 +719,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   );
 
   // Swipe-up gesture tracking on bottom control bar
-  const barSwipeStartYRef = useRef<number | null>(null);
+
 
   // Append floating reaction helper (groups repeated emojis + deduplicates across channels)
   const pushReaction = useCallback((ev: LiveReactionEvent) => {
@@ -743,8 +758,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     }, 3200);
   }, []);
 
-  // Forward signaling events (reactions, chat_message, question_presented, mute_request, mute_all, remove_participant, hand_response)
-  const mediaForceMuteRef = useRef<() => void>(() => {});
+  // Forward signaling events (reactions, chat_message, question_presented, remove_participant, hand_response)
   const handleSignalEvent = useCallback(
     (signal: IncomingSignal) => {
       if (signal.type === 'reaction') {
@@ -770,22 +784,43 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         if (activeDrawerRef.current !== 'chat' || chatMinimizedRef.current) {
           setUnreadChatCount((c) => c + 1);
         }
+      } else if (signal.type === 'question_created' && signal.payload?.id) {
+        const incomingQ = signal.payload as LiveQuestion;
+        setQuestions((prev) =>
+          prev.some((item) => item.id === incomingQ.id) ? prev : [...prev, incomingQ]
+        );
       } else if (signal.type === 'question_presented') {
         const q = signal.payload?.question || null;
         setClassroomData((prev) => ({ ...prev, presentedQuestion: q }));
         if (q && q.studentId === currentUid) {
           showToast('Your question is now being displayed to the class!', 'success', 4500);
         }
-      } else if (signal.type === 'question_updated' && signal.payload?.studentId === currentUid) {
-        const st = signal.payload?.status;
-        if (st === 'ANSWERED' || st === 'RESOLVED') {
-          showToast('Your doubt was marked as answered!', 'success', 4000);
-        } else if (st === 'REJECTED') {
-          showToast(
-            `Your doubt was skipped: ${signal.payload?.rejectionReason || 'See doubts panel'}`,
-            'warn',
-            5000
-          );
+      } else if (signal.type === 'question_updated' && signal.payload?.questionId) {
+        const payload = signal.payload;
+        setQuestions((prev) =>
+          prev.map((item) =>
+            item.id === payload.questionId
+              ? {
+                  ...item,
+                  ...(payload.status ? { status: payload.status } : {}),
+                  ...(payload.teacherResponse ? { teacherResponse: payload.teacherResponse } : {}),
+                  ...(payload.rejectionReason ? { rejectionReason: payload.rejectionReason } : {}),
+                  ...(payload.answeredAt ? { answeredAt: payload.answeredAt } : {}),
+                }
+              : item
+          )
+        );
+        if (payload.studentId === currentUid) {
+          const st = payload.status;
+          if (st === 'ANSWERED' || st === 'RESOLVED') {
+            showToast('Your doubt was marked as answered!', 'success', 4000);
+          } else if (st === 'REJECTED') {
+            showToast(
+              `Your doubt was skipped: ${payload.rejectionReason || 'See doubts panel'}`,
+              'warn',
+              5000
+            );
+          }
         }
       } else if (signal.type === 'class_state_changed' && signal.payload) {
         if (typeof signal.payload.chatDisabled === 'boolean') {
@@ -798,66 +833,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           }
         }
         setClassroomData((prev) => ({ ...prev, ...signal.payload }));
-      } else if (signal.type === 'mute_request' && signal.targetUserId === currentUid) {
-        mediaForceMuteRef.current();
-        setPendingMediaRequest((prev) => (prev?.camera ? { ...prev, mic: false } : null));
-        showToast('Instructor muted your microphone.', 'warn', 4500);
-      } else if (signal.type === 'unmute_request' && signal.targetUserId === currentUid) {
-        setPendingMediaRequest((prev) => ({
-          ...prev,
-          mic: true,
-          fromName: signal.fromUserName || 'Instructor',
-          timestamp: Date.now(),
-        }));
-        showToast('Instructor allowed your microphone — tap Turn On Mic.', 'success', 5000);
-      } else if (signal.type === 'camera_control' && signal.targetUserId === currentUid) {
-        const shouldEnable = Boolean(signal.payload?.enabled);
-        if (shouldEnable) {
-          setPendingMediaRequest((prev) => ({
-            ...prev,
-            camera: true,
-            fromName: signal.fromUserName || 'Instructor',
-            timestamp: Date.now(),
-          }));
-          showToast('Instructor requested your camera — tap Turn On Camera if prompted.', 'success', 5000);
-          if (!mediaCameraEnabledRef.current) {
-            void mediaToggleCameraRef.current().catch(() => {});
-          }
-        } else {
-          setPendingMediaRequest((prev) => (prev?.mic ? { ...prev, camera: false } : null));
-          showToast('Instructor turned your camera OFF.', 'warn', 4000);
-          if (mediaCameraEnabledRef.current) {
-            void mediaToggleCameraRef.current().catch(() => {});
-          }
-        }
-      } else if (signal.type === 'stage_invite' && signal.targetUserId === currentUid) {
-        const onStage = Boolean(signal.payload?.active);
-        showToast(
-          onStage
-            ? 'Instructor brought you on stage! Turn on camera & mic to be seen.'
-            : 'Instructor removed you from stage.',
-          onStage ? 'success' : 'info',
-          4500
-        );
-        if (onStage) {
-          setPendingMediaRequest({
-            camera: true,
-            mic: true,
-            fromName: signal.fromUserName || 'Instructor',
-            timestamp: Date.now(),
-          });
-          if (!mediaCameraEnabledRef.current) {
-            void mediaToggleCameraRef.current().catch(() => {});
-          }
-        } else {
-          setPendingMediaRequest(null);
-          if (mediaCameraEnabledRef.current) void mediaToggleCameraRef.current().catch(() => {});
-          mediaForceMuteRef.current();
-        }
-      } else if (signal.type === 'mute_all' && !isTeacher) {
-        mediaForceMuteRef.current();
-        setPendingMediaRequest((prev) => (prev?.camera ? { ...prev, mic: false } : null));
-        showToast('Instructor muted all students.', 'warn', 4500);
       } else if (signal.type === 'remove_participant' && signal.targetUserId === currentUid && !isTeacher) {
         setExitNotice({
           title: 'Removed from Classroom',
@@ -867,13 +842,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         const status = signal.payload?.status;
         if (status === 'ACCEPTED') {
           setIsHandRaised(false);
-          setPendingMediaRequest((prev) => ({
-            ...prev,
-            mic: true,
-            fromName: signal.fromUserName || 'Instructor',
-            timestamp: Date.now(),
-          }));
-          showToast('Instructor accepted your raised hand! You can unmute and speak.', 'success', 6000);
+          showToast('Instructor acknowledged your raised hand!', 'success', 4500);
         } else if (status === 'DISMISSED') {
           setIsHandRaised(false);
           showToast('Your raised hand request was dismissed.', 'info', 4000);
@@ -895,6 +864,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       facingMode: 'user' | 'environment';
       connectionState: string;
     }) => {
+      if (!hasStableAuthUid) return;
       const partRef = doc(db, 'liveClasses', liveClass.id, 'participants', currentUid);
       updateDoc(partRef, {
         isMuted: state.isMuted,
@@ -903,42 +873,26 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         facingMode: state.facingMode,
         connectionState: state.connectionState,
         isOnline: true,
+        lastSeenAt: Date.now(),
       }).catch(() => {
         // doc may not be created yet during first mount tick
       });
     },
-    [currentUid, liveClass.id]
+    [currentUid, hasStableAuthUid, liveClass.id]
   );
 
   const media = useLiveMedia({
-    isOpen: isOpen && !exitNotice,
+    isOpen: isOpen && !exitNotice && hasStableAuthUid,
     roomId: liveClass.mediaRoomId || liveClass.id,
     userId: currentUid,
     userName: currentDisplayName,
     role: isTeacher ? 'teacher' : 'student',
     initialAudioEnabled: isTeacher ? initialAudioEnabled : false,
     initialVideoEnabled: isTeacher ? initialVideoEnabled : false,
+    sessionToken,
     onSignalEvent: handleSignalEvent,
     onMediaStateChange: syncParticipantMedia,
   });
-
-  const mediaToggleCameraRef = useRef<() => Promise<void>>(async () => {});
-  const mediaCameraEnabledRef = useRef<boolean>(false);
-
-  useEffect(() => {
-    mediaForceMuteRef.current = media.forceMute;
-    mediaToggleCameraRef.current = media.toggleCamera;
-    mediaCameraEnabledRef.current = media.cameraEnabled;
-    if (media.cameraEnabled || media.microphoneEnabled) {
-      setPendingMediaRequest((prev) => {
-        if (!prev) return null;
-        const nextCam = media.cameraEnabled ? false : prev.camera;
-        const nextMic = media.microphoneEnabled ? false : prev.mic;
-        if (!nextCam && !nextMic) return null;
-        return { ...prev, camera: nextCam, mic: nextMic };
-      });
-    }
-  }, [media.forceMute, media.toggleCamera, media.cameraEnabled, media.microphoneEnabled]);
 
   // Keep moderation toggle refs strictly in sync with classroomData (prevents stale closures)
   useEffect(() => {
@@ -951,20 +905,25 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
   // Always mirror real local mic/camera track state into Firestore participant doc
   useEffect(() => {
-    if (!isOpen || !currentUid) return;
+    if (!isOpen || !currentUid || !hasStableAuthUid) return;
     const partRef = doc(db, 'liveClasses', liveClass.id, 'participants', currentUid);
     setDoc(
       partRef,
       {
+        id: currentUid,
+        userId: currentUid,
+        displayName: currentDisplayName,
+        role: isTeacher ? 'teacher' : 'student',
         isMuted: !media.microphoneEnabled,
         hasVideo: media.cameraEnabled,
         isScreenSharing: media.screenShareEnabled,
         isOnline: true,
         removed: false,
+        lastSeenAt: Date.now(),
       },
       { merge: true }
     ).catch(() => {});
-  }, [isOpen, liveClass.id, currentUid, media.microphoneEnabled, media.cameraEnabled, media.screenShareEnabled]);
+  }, [isOpen, liveClass.id, currentUid, hasStableAuthUid, currentDisplayName, isTeacher, media.microphoneEnabled, media.cameraEnabled, media.screenShareEnabled]);
 
   // Keep live media refs fresh for the full-class recording compositor
   useEffect(() => {
@@ -1006,10 +965,20 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
   // Register participant in Firestore on join & update leave timestamp on exit
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || !hasStableAuthUid) return;
     joinedAtRef.current = Date.now();
     const partRef = doc(db, 'liveClasses', liveClass.id, 'participants', currentUid);
     const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+
+    // Clean up any leftover synthetic fallback participant doc created before auth resolved
+    if (isTeacher && fallbackUid !== currentUid) {
+      updateDoc(doc(db, 'liveClasses', liveClass.id, 'participants', fallbackUid), {
+        isOnline: false,
+        lastLeftAt: nowIso,
+        isScreenSharing: false,
+      }).catch(() => {});
+    }
 
     setDoc(
       partRef,
@@ -1021,13 +990,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         role: isTeacher ? 'teacher' : 'student',
         photoURL: userProfile?.photoURL || null,
         joinedAt: nowIso,
+        lastSeenAt: nowMs,
         totalConnectedSeconds: 0,
         rejoinCount: 0,
         attendanceStatus: 'present',
         isHandRaised: false,
         handRaisedAt: null,
-        isMuted: !initialAudioEnabled,
-        hasVideo: initialVideoEnabled,
+        isMuted: media.localStream ? !media.microphoneEnabled : !initialAudioEnabled,
+        hasVideo: media.localStream ? media.cameraEnabled : initialVideoEnabled,
         isScreenSharing: false,
         facingMode: 'user',
         connectionState: 'GOOD',
@@ -1059,7 +1029,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       ).catch(() => {});
     }
 
-    // Periodic presence heartbeat so active students never get stuck offline due to transient cleanup/tab switches
+    // Periodic presence heartbeat so active users never get stuck offline due to transient cleanup/tab switches
     const heartbeatTimer = window.setInterval(() => {
       setDoc(
         partRef,
@@ -1068,6 +1038,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           removed: false,
           displayName: currentDisplayName,
           role: isTeacher ? 'teacher' : 'student',
+          lastSeenAt: Date.now(),
         },
         { merge: true }
       ).catch(() => {});
@@ -1079,6 +1050,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       updateDoc(partRef, {
         isOnline: false,
         lastLeftAt: leaveIso,
+        lastSeenAt: Date.now(),
         totalConnectedSeconds: connectedSec,
         isScreenSharing: false,
       }).catch(() => {});
@@ -1099,7 +1071,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       markOffline();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, liveClass.id, currentUid]);
+  }, [isOpen, liveClass.id, currentUid, hasStableAuthUid]);
 
   // Firestore real-time subscriptions
   useEffect(() => {
@@ -1172,10 +1144,41 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         const list = snap.docs
           .map((d) => ({ id: d.id, ...d.data() } as LiveQuestion))
           .sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
-        setQuestions(list);
+        setQuestions((prev) => {
+          const merged = new Map<string, LiveQuestion>();
+          for (const q of prev) merged.set(q.id, q);
+          for (const q of list) merged.set(q.id, q);
+          return Array.from(merged.values()).sort(
+            (a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+          );
+        });
       },
       () => {}
     );
+
+    // Hydrate server doubt mirror for access-code sessions & fast initial sync
+    fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/questions`, {
+      headers: {
+        Accept: 'application/json',
+        ...(chatToken ? { Authorization: `Bearer ${chatToken}` } : {}),
+      },
+    })
+      .then((res) => {
+        const ct = res.headers.get('content-type') || '';
+        return res.ok && ct.includes('application/json') ? res.json() : null;
+      })
+      .then((data) => {
+        if (!data?.questions || !Array.isArray(data.questions)) return;
+        setQuestions((prev) => {
+          const merged = new Map<string, LiveQuestion>();
+          for (const q of data.questions as LiveQuestion[]) merged.set(q.id, q);
+          for (const q of prev) merged.set(q.id, q);
+          return Array.from(merged.values()).sort(
+            (a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+          );
+        });
+      })
+      .catch(() => {});
 
     const unsubPolls = onSnapshot(
       query(collection(db, 'liveClasses', liveClass.id, 'polls'), limit(60)),
@@ -1199,42 +1202,59 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       () => {}
     );
 
-    const unsubParts = onSnapshot(
-      query(collection(db, 'liveClasses', liveClass.id, 'participants'), limit(250)),
-      (snap) => {
-        const list = snap.docs.map((d) => ({ id: d.id, ...d.data() } as LiveParticipant));
-        setParticipants(list);
+    // Participant privacy: teachers/admins subscribe to full roster; students ONLY subscribe to their own doc
+    const unsubParts = isTeacher
+      ? onSnapshot(
+          query(collection(db, 'liveClasses', liveClass.id, 'participants'), limit(250)),
+          (snap) => {
+            const list = snap.docs.map((d) => {
+              const data = d.data() as Partial<LiveParticipant>;
+              return { ...data, id: d.id, userId: data.userId || d.id } as LiveParticipant;
+            });
+            setParticipants(list);
 
-        // Dual-channel reaction sync: strictly respect teacher Reactions Off toggle
-        if (reactionsEnabledRef.current !== false) {
-          const nowMs = Date.now();
-          for (const p of list) {
-            const rx = p.lastReaction;
-            if (rx && rx.id && nowMs - (rx.timestamp || 0) < 6000) {
-              pushReaction({
-                id: rx.id,
-                userId: p.userId,
-                userName: p.displayName || 'Student',
-                emoji: rx.emoji,
-                label: rx.label,
-                timestamp: rx.timestamp,
+            // Sync recent reactions while respecting Reactions Off toggle
+            if (reactionsEnabledRef.current !== false) {
+              const nowMs = Date.now();
+              for (const p of list) {
+                const rx = p.lastReaction;
+                if (rx && rx.id && nowMs - (rx.timestamp || 0) < 6000) {
+                  pushReaction({
+                    id: rx.id,
+                    userId: p.userId,
+                    userName: p.displayName || 'Student',
+                    emoji: rx.emoji,
+                    label: rx.label,
+                    timestamp: rx.timestamp,
+                  });
+                }
+              }
+            }
+
+            const me = list.find((p) => p.userId === currentUid);
+            if (me) {
+              setIsHandRaised(Boolean(me.isHandRaised));
+            }
+          },
+          () => {}
+        )
+      : onSnapshot(
+          doc(db, 'liveClasses', liveClass.id, 'participants', currentUid),
+          (snap) => {
+            if (!snap.exists()) return;
+            const data = snap.data() as Partial<LiveParticipant>;
+            const me = { ...data, id: snap.id, userId: data.userId || snap.id } as LiveParticipant;
+            setParticipants([me]);
+            if (me.removed) {
+              setExitNotice({
+                title: 'Removed from Classroom',
+                body: 'The instructor removed you from this live session.',
               });
             }
-          }
-        }
-
-        const me = list.find((p) => p.userId === currentUid);
-        if (me) {
-          if (me.removed && !isTeacher) {
-            setExitNotice({
-              title: 'Removed from Classroom',
-              body: 'The instructor removed you from this live session.',
-            });
-          }
-          setIsHandRaised(Boolean(me.isHandRaised));
-        }
-      }
-    );
+            setIsHandRaised(Boolean(me.isHandRaised));
+          },
+          () => {}
+        );
 
     return () => {
       unsubClass();
@@ -1268,10 +1288,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
   // Sync latest elapsed/recording counters instantly whenever top chrome becomes visible
   useEffect(() => {
-    if (!controlsVisible && !isControlSheetOpen && !activeDrawer && !dockGroupOpen) return;
+    if (!controlsVisible && !activeDrawer) return;
     setElapsedSeconds(Math.max(0, Math.floor((Date.now() - sessionStartRef.current) / 1000)));
     setRecordingSeconds(recordingSecondsRef.current);
-  }, [controlsVisible, isControlSheetOpen, activeDrawer, dockGroupOpen]);
+  }, [controlsVisible, activeDrawer]);
 
   // Force fullscreen & landscape orientation automatically when entering live class (no prompt!)
   useEffect(() => {
@@ -1287,7 +1307,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const hasOverlay =
-      isControlSheetOpen ||
       Boolean(activeDrawer && !chatMinimized) ||
       isReactionsOpen ||
       isSettingsOpen ||
@@ -1299,14 +1318,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       if (isReactionsOpen) setIsReactionsOpen(false);
       else if (isSettingsOpen) setIsSettingsOpen(false);
       else if (isConnectionInfoOpen) setIsConnectionInfoOpen(false);
-      else if (isControlSheetOpen) setIsControlSheetOpen(false);
       else if (activeDrawer) setActiveDrawer(null);
     };
     window.addEventListener('popstate', onPop);
     return () => {
       window.removeEventListener('popstate', onPop);
     };
-  }, [isOpen, isControlSheetOpen, activeDrawer, chatMinimized, isReactionsOpen, isSettingsOpen, isConnectionInfoOpen]);
+  }, [isOpen, activeDrawer, chatMinimized, isReactionsOpen, isSettingsOpen, isConnectionInfoOpen]);
 
   // Auto-hide controls after 4s of inactivity (never hides while typing or interacting with panels)
   const scheduleAutoHide = useCallback(() => {
@@ -1314,7 +1332,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     autoHideTimerRef.current = setTimeout(() => {
       const overlayOpen =
         Boolean(activeDrawerRef.current && !chatMinimizedRef.current) ||
-        isControlSheetOpen ||
         isReactionsOpen ||
         isSettingsOpen ||
         isConnectionInfoOpen ||
@@ -1327,7 +1344,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         setControlsVisible(false);
       }
     }, 4200);
-  }, [isControlSheetOpen, isReactionsOpen, isSettingsOpen, isConnectionInfoOpen, isEndConfirmOpen]);
+  }, [isReactionsOpen, isSettingsOpen, isConnectionInfoOpen, isEndConfirmOpen]);
 
   const revealControls = useCallback(() => {
     setControlsVisible(true);
@@ -1388,48 +1405,120 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   // Derived active lists & main stage selection (unified across Firestore + live WebRTC peers)
   const onlineParticipants = useMemo(() => {
     const byId = new Map<string, LiveParticipant>();
-    const activePeerIds = new Set(media.remotePeers.map((peer) => peer.userId));
+    const activePeerIds = new Set(
+      media.remotePeers.filter((peer) => peer.userId !== currentUid).map((peer) => peer.userId)
+    );
+    const nowMs = Date.now();
+    const selfNormName = (currentDisplayName || '').trim().toLowerCase();
+    const classTeacherId = classroomData.teacherId || liveClass.teacherId || '';
+
+    const isSameTeacherDuplicate = (candidateId: string, candidateName: string, candidateRole: string) => {
+      if (candidateId === currentUid) return true;
+      if (candidateRole !== 'teacher') return false;
+      const candName = (candidateName || '').trim().toLowerCase();
+      // Always collapse synthetic fallback temp IDs created before auth resolved
+      if (candidateId === fallbackUid || candidateId.startsWith('user-')) return true;
+      // When current user IS the teacher, collapse duplicate sessions/tabs/UID mismatches for the same teacher
+      if (isTeacher) {
+        if (classTeacherId && candidateId === classTeacherId) return true;
+        if (!candName || candName === 'instructor' || candName === 'teacher') return true;
+        if (selfNormName && candName === selfNormName) return true;
+      }
+      return false;
+    };
+
+    // Always seed current user first so self is the authoritative entry
+    const selfDoc = participants.find((p) => (p.userId || p.id) === currentUid);
+    byId.set(currentUid, {
+      ...(selfDoc || {}),
+      id: currentUid,
+      classId: liveClass.id,
+      userId: currentUid,
+      displayName: currentDisplayName || selfDoc?.displayName || (isTeacher ? 'Instructor' : 'Student'),
+      role: isTeacher ? 'teacher' : 'student',
+      photoURL: userProfile?.photoURL || selfDoc?.photoURL || null,
+      joinedAt: selfDoc?.joinedAt || new Date().toISOString(),
+      totalConnectedSeconds: selfDoc?.totalConnectedSeconds || 0,
+      rejoinCount: selfDoc?.rejoinCount || 0,
+      attendanceStatus: selfDoc?.attendanceStatus || 'present',
+      isMuted: !media.microphoneEnabled,
+      hasVideo: media.cameraEnabled,
+      isScreenSharing: media.screenShareEnabled,
+      isOnline: true,
+      removed: false,
+    });
+
+    const seenTeacherNames = new Map<string, string>();
+    if (isTeacher && selfNormName) {
+      seenTeacherNames.set(selfNormName, currentUid);
+    }
 
     for (const p of participants) {
       if (p.removed) continue;
-      // Keep participants if online in Firestore OR actively connected via WebRTC/relay OR self
-      if (p.isOnline === false && !activePeerIds.has(p.userId) && p.userId !== currentUid) {
+      const uid = p.userId || p.id;
+      if (!uid || uid === currentUid) continue;
+      // Drop synthetic temp fallback docs completely when a real UID is present
+      if (uid === fallbackUid || (hasStableAuthUid && uid.startsWith('user-'))) continue;
+
+      const peer = media.remotePeers.find((rp) => rp.userId === uid);
+      const lastSeenMs = Number((p as any).lastSeenAt || 0);
+      const isHeartbeatStale = lastSeenMs > 0 && nowMs - lastSeenMs > 90_000;
+
+      // Keep participants if online & fresh in Firestore OR actively connected via WebRTC/relay
+      if ((p.isOnline === false || isHeartbeatStale) && !activePeerIds.has(uid)) {
         continue;
       }
-      const peer = media.remotePeers.find((rp) => rp.userId === p.userId);
-      byId.set(p.userId, {
+
+      const normalizedRole = p.role === 'teacher' ? 'teacher' : 'student';
+      const candName = (p.displayName || '').trim().toLowerCase();
+      if (isSameTeacherDuplicate(uid, p.displayName || '', normalizedRole)) {
+        continue;
+      }
+      if (normalizedRole === 'teacher' && candName) {
+        const existingTid = seenTeacherNames.get(candName);
+        if (existingTid && existingTid !== uid) {
+          const prev = byId.get(existingTid);
+          const prevSeen = Number((prev as any)?.lastSeenAt || 0);
+          if (lastSeenMs > prevSeen || (peer && !activePeerIds.has(existingTid))) {
+            byId.delete(existingTid);
+            seenTeacherNames.set(candName, uid);
+          } else {
+            continue;
+          }
+        } else {
+          seenTeacherNames.set(candName, uid);
+        }
+      }
+
+      byId.set(uid, {
         ...p,
+        userId: uid,
+        role: normalizedRole,
         isOnline: true,
-        isMuted:
-          p.userId === currentUid
-            ? !media.microphoneEnabled
-            : peer
-            ? Boolean(peer.isMuted)
-            : Boolean(p.isMuted),
-        hasVideo:
-          p.userId === currentUid
-            ? media.cameraEnabled
-            : peer
-            ? Boolean(peer.hasVideo || p.hasVideo)
-            : Boolean(p.hasVideo),
-        isScreenSharing:
-          p.userId === currentUid
-            ? media.screenShareEnabled
-            : peer
-            ? Boolean(peer.isScreenSharing)
-            : Boolean(p.isScreenSharing),
+        isMuted: peer ? Boolean(peer.isMuted) : Boolean(p.isMuted),
+        hasVideo: peer ? Boolean(peer.hasVideo || p.hasVideo) : Boolean(p.hasVideo),
+        isScreenSharing: peer ? Boolean(peer.isScreenSharing) : Boolean(p.isScreenSharing),
       });
     }
 
     // Merge any connected WebRTC peer whose Firestore participant doc hasn't arrived yet
     for (const peer of media.remotePeers) {
+      if (!peer.userId || peer.userId === currentUid) continue;
+      const peerRole = peer.role === 'teacher' ? 'teacher' : 'student';
+      const peerNormName = (peer.userName || '').trim().toLowerCase();
+      if (isSameTeacherDuplicate(peer.userId, peer.userName || '', peerRole)) {
+        continue;
+      }
+      if (peerRole === 'teacher' && peerNormName && seenTeacherNames.has(peerNormName)) {
+        continue;
+      }
       if (!byId.has(peer.userId)) {
         byId.set(peer.userId, {
           id: peer.userId,
           classId: liveClass.id,
           userId: peer.userId,
           displayName: peer.userName || 'Participant',
-          role: peer.role === 'teacher' ? 'teacher' : 'student',
+          role: peerRole,
           joinedAt: new Date().toISOString(),
           totalConnectedSeconds: 0,
           rejoinCount: 0,
@@ -1440,28 +1529,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           isOnline: true,
           removed: false,
         });
+        if (peerRole === 'teacher' && peerNormName) {
+          seenTeacherNames.set(peerNormName, peer.userId);
+        }
       }
-    }
-
-    // Guarantee current user is always listed once
-    if (!byId.has(currentUid)) {
-      byId.set(currentUid, {
-        id: currentUid,
-        classId: liveClass.id,
-        userId: currentUid,
-        displayName: currentDisplayName,
-        role: isTeacher ? 'teacher' : 'student',
-        photoURL: userProfile?.photoURL || null,
-        joinedAt: new Date().toISOString(),
-        totalConnectedSeconds: 0,
-        rejoinCount: 0,
-        attendanceStatus: 'present',
-        isMuted: !media.microphoneEnabled,
-        hasVideo: media.cameraEnabled,
-        isScreenSharing: media.screenShareEnabled,
-        isOnline: true,
-        removed: false,
-      });
     }
 
     return Array.from(byId.values()).sort((a, b) => {
@@ -1478,8 +1549,12 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     media.cameraEnabled,
     media.screenShareEnabled,
     currentUid,
+    fallbackUid,
+    hasStableAuthUid,
     currentDisplayName,
     isTeacher,
+    classroomData.teacherId,
+    liveClass.teacherId,
     liveClass.id,
     userProfile?.photoURL,
   ]);
@@ -1923,38 +1998,55 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     teacherAudioVolume,
   ]);
 
-  // One-tap / first-gesture global audio unlock for students (covers WebRTC + Relay + LiveKit!)
+  const lkSetRemoteAudioOutput = media.setRemoteAudioOutput;
+  const lkUnlockAudio = media.unlockAudio;
+
+  // Sync mute, volume & DVR pause state to LiveKit's natively attached <audio> elements
+  useEffect(() => {
+    if (isTeacher) return;
+    lkSetRemoteAudioOutput?.(teacherAudioMuted || dvrBehindLive, teacherAudioVolume);
+  }, [isTeacher, lkSetRemoteAudioOutput, teacherAudioMuted, teacherAudioVolume, dvrBehindLive]);
+
+  // One-tap / gesture global audio unlock for students (covers WebRTC + Relay + LiveKit!)
   const unlockAllStudentAudio = useCallback(() => {
-    void media.unlockAudio?.();
+    void lkUnlockAudio?.();
     const directEl = remoteTeacherAudioRef.current;
     if (directEl && directEl.srcObject) {
       directEl.muted = teacherAudioMuted;
       directEl.volume = Math.max(0, Math.min(1, teacherAudioVolume));
-      directEl.play().then(() => setAudioAutoplayBlocked(false)).catch(() => {});
+      directEl
+        .play()
+        .then(() => setAudioAutoplayBlocked(false))
+        .catch((err: any) => {
+          if (err?.name === 'NotAllowedError') setAudioAutoplayBlocked(true);
+        });
     }
     const relayEl = relayAudioElRef.current;
-    if (relayEl) {
+    if (relayEl && relayEl.src) {
       relayEl.muted = teacherAudioMuted;
       relayEl.volume = Math.max(0, Math.min(1, teacherAudioVolume));
-      if (relayEl.src) {
-        relayEl.play().then(() => setAudioAutoplayBlocked(false)).catch(() => {});
-      }
+      relayEl
+        .play()
+        .then(() => setAudioAutoplayBlocked(false))
+        .catch((err: any) => {
+          if (err?.name === 'NotAllowedError') setAudioAutoplayBlocked(true);
+        });
     }
-    setAudioAutoplayBlocked(false);
-  }, [media, teacherAudioMuted, teacherAudioVolume]);
+  }, [lkUnlockAudio, teacherAudioMuted, teacherAudioVolume]);
 
   useEffect(() => {
     if (!isOpen || exitNotice || isTeacher) return;
+    if (!audioAutoplayBlocked && !media.audioPlaybackBlocked) return;
     const onGesture = () => {
       unlockAllStudentAudio();
     };
-    window.addEventListener('pointerdown', onGesture, { once: true, passive: true });
-    window.addEventListener('keydown', onGesture, { once: true });
+    window.addEventListener('pointerdown', onGesture, { passive: true });
+    window.addEventListener('keydown', onGesture);
     return () => {
       window.removeEventListener('pointerdown', onGesture);
       window.removeEventListener('keydown', onGesture);
     };
-  }, [isOpen, exitNotice, isTeacher, unlockAllStudentAudio]);
+  }, [isOpen, exitNotice, isTeacher, audioAutoplayBlocked, media.audioPlaybackBlocked, unlockAllStudentAudio]);
 
   // Revoke any remaining object URL on unmount
   useEffect(() => {
@@ -2098,6 +2190,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     }
     setClassroomData((prev) => ({ ...prev, ...patch }));
     if (toastMsg) showToast(toastMsg, 'info', 1800);
+    const token = localStorage.getItem('edunova_session_token') || '';
     void Promise.allSettled([
       setDoc(
         doc(db, 'liveClasses', liveClass.id),
@@ -2105,6 +2198,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         { merge: true }
       ),
       media.sendSignal('class_state_changed', patch),
+      fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/state`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(patch),
+      }),
     ]);
   };
 
@@ -2199,6 +2300,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       timestamp: now,
     };
     pushReaction(ev);
+
+    // If student sends the ✋ Raise Hand reaction, also toggle live hand raise state cleanly
+    if (emoji === '✋' && !isTeacher && !isHandRaised) {
+      handleToggleHand();
+    }
 
     void media.sendSignal('reaction', { reactionId, emoji, label }).catch(() => {});
     void setDoc(
@@ -2442,7 +2548,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   }, []);
 
   // Participant moderation (teacher only — LiveKit SFU server-side + signaling)
-  const callLiveKitModeration = async (action: 'mute' | 'mute_all' | 'remove', targetUserId?: string) => {
+  const callLiveKitModeration = async (action: 'remove', targetUserId?: string) => {
     if (media.transportMode !== 'livekit') return;
     try {
       const token = localStorage.getItem('edunova_session_token') || '';
@@ -2465,61 +2571,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     }
   };
 
-  const handleMuteParticipant = async (target: LiveParticipant) => {
-    if (!isTeacher) return;
-    const [res] = await Promise.all([
-      media.sendSignal('mute_request', {}, target.userId),
-      callLiveKitModeration('mute', target.userId),
-    ]);
-    await setDoc(
-      doc(db, 'liveClasses', liveClass.id, 'participants', target.userId),
-      {
-        isMuted: true,
-        micAllowed: false,
-        muteRequestedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    ).catch(() => {});
-    if (res.ok || media.transportMode === 'livekit') {
-      showToast(`Muted ${target.displayName}.`, 'info', 2500);
-    } else {
-      showToast(res.error || 'Could not mute participant.', 'error');
-    }
-  };
-
-  // Teacher toggles a student's microphone permission ON (allow/request unmute) or OFF (mute)
-  const handleToggleParticipantMic = async (target: LiveParticipant) => {
-    if (!isTeacher) return;
-    const currentlyLiveOrAllowed = !target.isMuted || Boolean(target.micAllowed);
-    if (currentlyLiveOrAllowed) {
-      await handleMuteParticipant(target);
-      return;
-    }
-    await setDoc(
-      doc(db, 'liveClasses', liveClass.id, 'participants', target.userId),
-      {
-        micAllowed: true,
-        muteRequestedAt: null,
-      },
-      { merge: true }
-    ).catch(() => {});
-    await media.sendSignal('unmute_request', { enabled: true }, target.userId).catch(() => {});
-    showToast(`Allowed microphone for ${target.displayName}.`, 'success', 2800);
-  };
-
-  const handleMuteAll = async () => {
-    if (!isTeacher) return;
-    const [res] = await Promise.all([
-      media.sendSignal('mute_all', {}),
-      callLiveKitModeration('mute_all'),
-    ]);
-    if (res.ok || media.transportMode === 'livekit') {
-      showToast('Muted all students in the classroom.', 'success', 2800);
-    } else {
-      showToast(res.error || 'Could not mute all students.', 'error');
-    }
-  };
-
   const handleRemoveParticipant = async (target: LiveParticipant) => {
     if (!isTeacher) return;
     await Promise.all([
@@ -2538,106 +2589,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     showToast(`Removed ${target.displayName} from the classroom.`, 'info', 3000);
   };
 
-  // Teacher spotlight / invite student to stage so EVERYONE can see them
-  const handleSpotlightParticipant = async (target: LiveParticipant) => {
-    if (!isTeacher) return;
-    const isCurrentlySpotlit = classroomData.spotlightUserId === target.userId;
-    const nextSpotlightId = isCurrentlySpotlit ? null : target.userId;
-    const nextSpotlightName = isCurrentlySpotlit ? null : target.displayName;
-    const nextSpotlightPhoto = isCurrentlySpotlit ? null : (target.photoURL || null);
-
-    await setDoc(
-      doc(db, 'liveClasses', liveClass.id),
-      {
-        spotlightUserId: nextSpotlightId,
-        spotlightUserName: nextSpotlightName,
-        spotlightPhotoURL: nextSpotlightPhoto,
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    ).catch(() => {});
-
-    await setDoc(
-      doc(db, 'liveClasses', liveClass.id, 'participants', target.userId),
-      {
-        isOnStage: !isCurrentlySpotlit,
-        cameraAllowed: !isCurrentlySpotlit,
-        micAllowed: !isCurrentlySpotlit,
-      },
-      { merge: true }
-    ).catch(() => {});
-
-    await media.sendSignal(
-      'stage_invite',
-      { active: !isCurrentlySpotlit, studentName: target.displayName },
-      target.userId
-    );
-    showToast(
-      isCurrentlySpotlit
-        ? `Removed ${target.displayName} from stage.`
-        : `${target.displayName} is now live on stage for everyone!`,
-      'success',
-      3500
-    );
-  };
-
-  // Teacher controls a student's camera permission directly (does NOT fake hasVideo before stream starts)
-  const handleToggleParticipantCamera = async (target: LiveParticipant) => {
-    if (!isTeacher) return;
-    const currentlyActiveOrAllowed = Boolean(target.hasVideo || target.cameraAllowed);
-    const nextEnabled = !currentlyActiveOrAllowed;
-    await setDoc(
-      doc(db, 'liveClasses', liveClass.id, 'participants', target.userId),
-      {
-        cameraAllowed: nextEnabled,
-        ...(nextEnabled ? {} : { hasVideo: false }),
-      },
-      { merge: true }
-    ).catch(() => {});
-    await media.sendSignal('camera_control', { enabled: nextEnabled }, target.userId).catch(() => {});
-    showToast(
-      nextEnabled
-        ? `Requested camera ON for ${target.displayName}.`
-        : `Turned off camera for ${target.displayName}.`,
-      nextEnabled ? 'success' : 'info',
-      2800
-    );
-  };
-
-  // Stage Control handlers (synced live to all students via Firestore)
-  const handleChangeStageLayout = async (layout: StageLayoutMode) => {
-    if (!isTeacher) return;
-    await setDoc(
-      doc(db, 'liveClasses', liveClass.id),
-      {
-        stageLayout: layout,
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    ).catch(() => {});
-    const label =
-      layout === 'split'
-        ? 'Split Stage active'
-        : layout === 'student'
-        ? 'Student Focus active'
-        : 'Teacher Focus active';
-    showToast(label, 'info', 2200);
-  };
-
-  const handleToggleStageLock = async () => {
-    if (!isTeacher) return;
-    const next = !classroomData.stageLocked;
-    await setDoc(
-      doc(db, 'liveClasses', liveClass.id),
-      {
-        stageLocked: next,
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    ).catch(() => {});
-    showToast(next ? 'Stage locked to instructor view.' : 'Stage unlocked.', 'info', 2200);
-  };
-
   const handleToggleDvrEnabled = async () => {
     if (!isTeacher) return;
     const next = classroomData.dvrEnabled === false ? true : false;
@@ -2650,31 +2601,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       { merge: true }
     ).catch(() => {});
     showToast(next ? 'Student DVR rewind enabled.' : 'Student DVR rewind disabled.', 'info', 2500);
-  };
-
-  const handleClearSpotlight = async () => {
-    if (!isTeacher) return;
-    const prevId = classroomData.spotlightUserId;
-    await setDoc(
-      doc(db, 'liveClasses', liveClass.id),
-      {
-        spotlightUserId: null,
-        spotlightUserName: null,
-        spotlightPhotoURL: null,
-        stageLayout: 'teacher',
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    ).catch(() => {});
-    if (prevId) {
-      await setDoc(
-        doc(db, 'liveClasses', liveClass.id, 'participants', prevId),
-        { isOnStage: false, cameraAllowed: false, micAllowed: false },
-        { merge: true }
-      ).catch(() => {});
-      await media.sendSignal('stage_invite', { active: false }, prevId);
-    }
-    showToast('Returned to Teacher Focus stage.', 'info', 2400);
   };
 
   const handleLowerAllHands = async () => {
@@ -2775,103 +2701,119 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     }
   }, []);
 
-  // Fetch exact historical frame + whiteboard snapshot + audio segment for target timestamp
+  // Fetch exact historical frame + whiteboard snapshot + audio segment in parallel (aborting stale scrubs)
   const loadServerDvrAtTs = useCallback(
     async (targetTs: number, autoPlayAudio: boolean, speed: number) => {
       const seq = ++dvrFetchSeqRef.current;
+      try {
+        dvrAbortRef.current?.abort();
+      } catch {}
+      const ac = new AbortController();
+      dvrAbortRef.current = ac;
       dvrLastFetchTsRef.current = targetTs;
       const classIdEnc = encodeURIComponent(liveClass.id);
+      const roundedTs = Math.round(targetTs);
 
-      // 1. Frame keyframe fetch
-      try {
-        const frameRes = await fetch(`/api/live/dvr/${classIdEnc}/frame?ts=${Math.round(targetTs)}`);
-        if (seq !== dvrFetchSeqRef.current) return;
-        if (frameRes.status === 200) {
-          const blob = await frameRes.blob();
+      const frameTask = (async () => {
+        try {
+          const frameRes = await fetch(`/api/live/dvr/${classIdEnc}/frame?ts=${roundedTs}`, { signal: ac.signal });
           if (seq !== dvrFetchSeqRef.current) return;
-          const url = URL.createObjectURL(blob);
-          const prevUrl = dvrFrameBlobUrlRef.current;
-          dvrFrameBlobUrlRef.current = url;
-          const headerMode = frameRes.headers.get('X-Dvr-Mode');
-          const mode: 'camera' | 'screen' | 'whiteboard' =
-            headerMode === 'whiteboard' ? 'whiteboard' : headerMode === 'screen' ? 'screen' : 'camera';
-          const tsVal = Number(frameRes.headers.get('X-Dvr-Ts') || targetTs);
-          setDvrActiveFrame({ ts: tsVal, url, mode, isObjectUrl: true });
-          if (prevUrl && prevUrl !== url) {
-            setTimeout(() => {
-              try {
-                URL.revokeObjectURL(prevUrl);
-              } catch {}
-            }, 300);
-          }
-        }
-      } catch {}
-
-      // 2. Historical whiteboard snapshot fetch (renders crisp vector pages without live bleed!)
-      try {
-        const wbRes = await fetch(`/api/live/dvr/${classIdEnc}/whiteboard?ts=${Math.round(targetTs)}`);
-        if (seq !== dvrFetchSeqRef.current) return;
-        if (wbRes.ok) {
-          const data = await wbRes.json();
-          if (seq !== dvrFetchSeqRef.current) return;
-          if (data?.exists && data?.snapshot && Array.isArray(data.snapshot.pages)) {
-            setDvrWbSnapshot({
-              ...data.snapshot,
-              ts: data.entry?.ts,
-              offsetMs: data.entry?.offsetMs,
-            });
-          } else {
-            setDvrWbSnapshot(null);
-          }
-        }
-      } catch {}
-
-      // 3. Audio segment sync when behind live & unpaused
-      if (dvrHasAudio && autoPlayAudio) {
-        const outsideCurrent =
-          targetTs < dvrAudioStartTsRef.current || targetTs >= dvrAudioEndTsRef.current - 150;
-        if (outsideCurrent || !dvrAudioUrlRef.current) {
-          try {
-            const audioRes = await fetch(`/api/live/dvr/${classIdEnc}/audio?ts=${Math.round(targetTs)}`);
+          if (frameRes.status === 200) {
+            const blob = await frameRes.blob();
             if (seq !== dvrFetchSeqRef.current) return;
-            if (audioRes.status === 200) {
-              const startTs = Number(audioRes.headers.get('X-Dvr-Start-Ts') || targetTs);
-              const endTs = Number(audioRes.headers.get('X-Dvr-End-Ts') || startTs + 3000);
-              const blob = await audioRes.blob();
-              if (seq !== dvrFetchSeqRef.current) return;
-              const url = URL.createObjectURL(blob);
-              const prevAudioUrl = dvrAudioUrlRef.current;
-              dvrAudioUrlRef.current = url;
-              dvrAudioStartTsRef.current = startTs;
-              dvrAudioEndTsRef.current = endTs;
-
-              let el = dvrAudioRef.current;
-              if (!el) {
-                el = new Audio();
-                dvrAudioRef.current = el;
-              }
-              el.src = url;
-              el.playbackRate = speed;
-              el.currentTime = Math.max(0, (targetTs - startTs) / 1000);
-              el.play().catch(() => {});
-              if (prevAudioUrl && prevAudioUrl !== url) {
-                setTimeout(() => {
-                  try {
-                    URL.revokeObjectURL(prevAudioUrl);
-                  } catch {}
-                }, 500);
-              }
+            const url = URL.createObjectURL(blob);
+            const prevUrl = dvrFrameBlobUrlRef.current;
+            dvrFrameBlobUrlRef.current = url;
+            const headerMode = frameRes.headers.get('X-Dvr-Mode');
+            const mode: 'camera' | 'screen' | 'whiteboard' =
+              headerMode === 'whiteboard' ? 'whiteboard' : headerMode === 'screen' ? 'screen' : 'camera';
+            const tsVal = Number(frameRes.headers.get('X-Dvr-Ts') || targetTs);
+            setDvrActiveFrame({ ts: tsVal, url, mode, isObjectUrl: true });
+            if (prevUrl && prevUrl !== url) {
+              setTimeout(() => {
+                try {
+                  URL.revokeObjectURL(prevUrl);
+                } catch {}
+              }, 300);
             }
-          } catch {}
-        } else if (dvrAudioRef.current) {
-          dvrAudioRef.current.playbackRate = speed;
-          if (dvrAudioRef.current.paused) {
-            dvrAudioRef.current.play().catch(() => {});
           }
+        } catch {}
+      })();
+
+      // Skip heavy whiteboard JSON re-fetch if we already have one within 1.5s of targetTs
+      const shouldFetchWb = dvrLastWbTsRef.current < 0 || Math.abs(targetTs - dvrLastWbTsRef.current) >= 1500;
+      const wbTask = shouldFetchWb
+        ? (async () => {
+            try {
+              const wbRes = await fetch(`/api/live/dvr/${classIdEnc}/whiteboard?ts=${roundedTs}`, { signal: ac.signal });
+              if (seq !== dvrFetchSeqRef.current) return;
+              if (wbRes.ok) {
+                const data = await wbRes.json();
+                if (seq !== dvrFetchSeqRef.current) return;
+                dvrLastWbTsRef.current = targetTs;
+                if (data?.exists && data?.snapshot && Array.isArray(data.snapshot.pages)) {
+                  setDvrWbSnapshot({
+                    ...data.snapshot,
+                    ts: data.entry?.ts,
+                    offsetMs: data.entry?.offsetMs,
+                  });
+                } else {
+                  setDvrWbSnapshot(null);
+                }
+              }
+            } catch {}
+          })()
+        : Promise.resolve();
+
+      const audioTask = (async () => {
+        if (dvrHasAudio && autoPlayAudio) {
+          const outsideCurrent =
+            targetTs < dvrAudioStartTsRef.current || targetTs >= dvrAudioEndTsRef.current - 150;
+          if (outsideCurrent || !dvrAudioUrlRef.current) {
+            try {
+              const audioRes = await fetch(`/api/live/dvr/${classIdEnc}/audio?ts=${roundedTs}`, { signal: ac.signal });
+              if (seq !== dvrFetchSeqRef.current) return;
+              if (audioRes.status === 200) {
+                const startTs = Number(audioRes.headers.get('X-Dvr-Start-Ts') || targetTs);
+                const endTs = Number(audioRes.headers.get('X-Dvr-End-Ts') || startTs + 3000);
+                const blob = await audioRes.blob();
+                if (seq !== dvrFetchSeqRef.current) return;
+                const url = URL.createObjectURL(blob);
+                const prevAudioUrl = dvrAudioUrlRef.current;
+                dvrAudioUrlRef.current = url;
+                dvrAudioStartTsRef.current = startTs;
+                dvrAudioEndTsRef.current = endTs;
+
+                let el = dvrAudioRef.current;
+                if (!el) {
+                  el = new Audio();
+                  dvrAudioRef.current = el;
+                }
+                el.src = url;
+                el.playbackRate = speed;
+                el.currentTime = Math.max(0, (targetTs - startTs) / 1000);
+                el.play().catch(() => {});
+                if (prevAudioUrl && prevAudioUrl !== url) {
+                  setTimeout(() => {
+                    try {
+                      URL.revokeObjectURL(prevAudioUrl);
+                    } catch {}
+                  }, 500);
+                }
+              }
+            } catch {}
+          } else if (dvrAudioRef.current) {
+            dvrAudioRef.current.playbackRate = speed;
+            if (dvrAudioRef.current.paused) {
+              dvrAudioRef.current.play().catch(() => {});
+            }
+          }
+        } else {
+          stopDvrAudio();
         }
-      } else {
-        stopDvrAudio();
-      }
+      })();
+
+      await Promise.allSettled([frameTask, wbTask, audioTask]);
     },
     [liveClass.id, dvrHasAudio, stopDvrAudio]
   );
@@ -2971,9 +2913,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     };
   }, [isOpen, exitNotice, classroomData.dvrEnabled, liveClass.id, currentUid]);
 
-  // Capture teacher keyframes to disk-backed DVR (plus lightweight local fallback buffer)
+  // Capture teacher keyframes to disk-backed DVR (skip heavy student captures when server DVR is active)
   useEffect(() => {
     if (!isOpen || exitNotice || classroomData.dvrEnabled === false) return;
+    if (!isTeacher && dvrServerMode) return;
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -3063,8 +3006,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       }
     };
 
-    const interval = window.setInterval(capture, isTeacher ? 2000 : 1500);
-    const first = window.setTimeout(capture, 900);
+    const interval = window.setInterval(capture, isTeacher ? 2000 : 3000);
+    const first = window.setTimeout(capture, 1000);
     return () => {
       window.clearInterval(interval);
       window.clearTimeout(first);
@@ -3325,16 +3268,18 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           return newest;
         }
         if (dvrServerMode) {
-          if (Math.abs(next - dvrLastFetchTsRef.current) >= 950) {
+          if (Math.abs(next - dvrLastFetchTsRef.current) >= 1800) {
             void loadServerDvrAtTs(next, true, dvrSpeed);
           }
-          void persistDvrProgress(next);
+          if (now - dvrLastProgressSaveRef.current >= 8000) {
+            void persistDvrProgress(next);
+          }
         } else {
           setDvrActiveFrame(findDvrFrameAt(next));
         }
         return next;
       });
-    }, 300);
+    }, 350);
     return () => window.clearInterval(timer);
   }, [dvrBehindLive, dvrPaused, dvrSpeed, dvrServerMode, dvrBounds.newest, findDvrFrameAt, loadServerDvrAtTs, stopDvrAudio, persistDvrProgress]);
 
@@ -3346,17 +3291,22 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     if (classroomData.questionsEnabled === false && !isTeacher) {
       return { ok: false, error: 'Questions are paused by the instructor right now.' };
     }
-    const cleanText = text.trim();
+    const cleanText = text.trim().slice(0, 600);
     if (!cleanText) {
       return { ok: false, error: 'Please type your doubt first.' };
+    }
+    if (cleanText.length < 5) {
+      return { ok: false, error: 'Please write a clear doubt (at least 5 characters).' };
     }
 
     const qId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const nowIso = new Date().toISOString();
+    const firebaseAuthUid = auth.currentUser?.uid || null;
+    const effectiveStudentId = firebaseAuthUid || currentUid;
     const newQuestion: LiveQuestion = {
       id: qId,
       classId: liveClass.id,
-      studentId: currentUid,
+      studentId: effectiveStudentId,
       studentName: currentDisplayName,
       ...(userProfile?.photoURL ? { studentPhoto: userProfile.photoURL } : {}),
       subject: classroomData.subjectName || '',
@@ -3369,29 +3319,48 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       isDuplicate: false,
       duplicateOfId: null,
       isFlagged: false,
-      upvotes: [currentUid],
+      upvotes: [effectiveStudentId],
       createdAt: nowIso,
     };
 
     // Optimistic append so student sees their doubt immediately
     setQuestions((prev) => (prev.some((q) => q.id === qId) ? prev : [...prev, newQuestion]));
 
-    try {
-      await setDoc(doc(db, 'liveClasses', liveClass.id, 'questions', qId), newQuestion);
+    let savedInFirestore = false;
+    if (firebaseAuthUid) {
+      try {
+        await setDoc(doc(db, 'liveClasses', liveClass.id, 'questions', qId), newQuestion);
+        savedInFirestore = true;
+      } catch (err: any) {
+        const code = String(err?.code || '');
+        if (code !== 'permission-denied') {
+          console.warn('Firestore live doubt write fallback:', err?.message || err);
+        }
+      }
+    }
 
-      // Non-blocking background smart classification (never blocks or rejects student doubt delivery!)
-      fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/questions`, {
+    // Persist + classify + broadcast through backend API (required for access-code logins and seamless fallback)
+    const token = sessionToken || localStorage.getItem('edunova_session_token') || '';
+    try {
+      const res = await fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/questions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          studentId: currentUid,
+          id: qId,
+          roomId: relayRoomId,
+          studentId: effectiveStudentId,
+          studentName: currentDisplayName,
+          classLevel: classroomData.classLevel || '',
           question: cleanText,
           subject: classroomData.subjectName,
           chapter: chapter || classroomData.chapterTitle,
           classTitle: classroomData.title,
+          createdAt: nowIso,
+          persist: true,
           existingQuestions: questions.slice(-30).map((q) => ({
             id: q.id,
             question: q.question,
@@ -3399,30 +3368,37 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             status: q.status,
           })),
         }),
-      })
-        .then(async (res) => {
-          if (!res.ok) return;
-          const data = await res.json().catch(() => null);
-          const cls = data?.classification;
-          if (!cls) return;
-          await setDoc(
-            doc(db, 'liveClasses', liveClass.id, 'questions', qId),
-            {
-              category: cls.category || 'conceptual',
-              relevanceScore: cls.relevanceScore ?? 70,
-              isDuplicate: Boolean(cls.isDuplicate),
-              duplicateOfId: cls.duplicateOfId || null,
-              isFlagged: Boolean(cls.isFlagged),
-            },
-            { merge: true }
-          ).catch(() => {});
-        })
-        .catch(() => {});
-
+      });
+      const data = res.ok ? await res.json().catch(() => null) : null;
+      if (data?.classification) {
+        const cls = data.classification;
+        const patch = {
+          category: cls.category || 'conceptual',
+          relevanceScore: cls.relevanceScore ?? 70,
+          isDuplicate: Boolean(cls.isDuplicate),
+          duplicateOfId: cls.duplicateOfId || null,
+          isFlagged: Boolean(cls.isFlagged),
+        };
+        setQuestions((prev) =>
+          prev.map((item) => (item.id === qId ? { ...item, ...patch } : item))
+        );
+        if (savedInFirestore) {
+          await setDoc(doc(db, 'liveClasses', liveClass.id, 'questions', qId), patch, {
+            merge: true,
+          }).catch(() => {});
+        }
+      }
+      if (!savedInFirestore && !res.ok) {
+        const errMsg = data?.error || 'Could not save doubt. Check your connection and retry.';
+        setQuestions((prev) => prev.filter((q) => q.id !== qId));
+        return { ok: false, error: errMsg };
+      }
       return { ok: true };
-    } catch (err: any) {
+    } catch {
+      if (savedInFirestore) {
+        return { ok: true };
+      }
       setQuestions((prev) => prev.filter((q) => q.id !== qId));
-      console.error('Firestore live doubt write error:', err);
       return { ok: false, error: 'Could not save doubt. Check your connection and retry.' };
     }
   };
@@ -3455,17 +3431,42 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     extra: Partial<LiveQuestion> = {}
   ) => {
     if (!isTeacher) return;
-    await setDoc(
-      doc(db, 'liveClasses', liveClass.id, 'questions', q.id),
-      { status, ...extra },
-      { merge: true }
+    setQuestions((prev) =>
+      prev.map((item) => (item.id === q.id ? { ...item, status, ...extra } : item))
+    );
+    if (auth.currentUser) {
+      await setDoc(
+        doc(db, 'liveClasses', liveClass.id, 'questions', q.id),
+        { status, ...extra },
+        { merge: true }
+      ).catch(() => {});
+    }
+    const token = sessionToken || localStorage.getItem('edunova_session_token') || '';
+    void fetch(
+      `/api/live/classes/${encodeURIComponent(liveClass.id)}/questions/${encodeURIComponent(q.id)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          status,
+          teacherResponse: extra.teacherResponse,
+          rejectionReason: extra.rejectionReason,
+          answeredAt: extra.answeredAt,
+        }),
+      }
     ).catch(() => {});
     await media
       .sendSignal('question_updated', {
         questionId: q.id,
         studentId: q.studentId,
         status,
+        teacherResponse: extra.teacherResponse,
         rejectionReason: extra.rejectionReason,
+        answeredAt: extra.answeredAt,
       })
       .catch(() => {});
   };
@@ -3603,6 +3604,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       return;
     }
     const prevResponses = poll.responses || {};
+    // Enforce single vote per student per poll (multiple-choice allows toggling before poll ends)
+    if (poll.pollType !== 'multiple' && prevResponses[currentUid]) {
+      showToast('You have already submitted your vote for this poll.', 'info', 2000);
+      return;
+    }
     let nextVal = optionId;
     if (poll.pollType === 'multiple') {
       const currentPicked = prevResponses[currentUid]
@@ -3827,7 +3833,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   };
 
   // Helper: create a 1280x720 composited MediaStream capturing Whiteboard + Screen + Camera + continuous Mic audio
-  const startRecordingCompositor = (): { stream: MediaStream; cleanup: () => void } => {
+  const startRecordingCompositor = (): { stream: MediaStream; cleanup: () => void; hasAudioTrack: boolean } => {
     const canvas = document.createElement('canvas');
     canvas.width = 1280;
     canvas.height = 720;
@@ -4294,64 +4300,206 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     };
 
     drawLoop();
-    const timer = setInterval(drawLoop, 66); // smooth ~15fps capture with lower mobile CPU load
+    const timer = setInterval(drawLoop, 42); // smooth 24fps capture
 
-    const outputStream = canvas.captureStream(15);
+    const outputStream = canvas.captureStream(24);
 
-    // Mix continuous live mic audio via AudioContext — resumes immediately & attaches late-arriving mic tracks!
+    // Rock-solid recording audio pipeline:
+    // 1) If AudioContext is already 'running', mix mic (+ optional screen audio) seamlessly across mid-class mute/unmute/device swaps.
+    // 2) If AudioContext is 'suspended' (e.g. auto-record before first user gesture on Chrome/Safari/WebView),
+    //    attach a CLONED live mic track DIRECTLY — hardware track clones NEVER suspend under autoplay policies!
+    //    AND hot-swap the clone whenever the teacher enables or switches their microphone mid-recording!
     let audioCtx: AudioContext | null = null;
     let audioDest: MediaStreamAudioDestinationNode | null = null;
+    let audioGain: GainNode | null = null;
+    let currentMicSrc: MediaStreamAudioSourceNode | null = null;
+    let currentScreenAudioSrc: MediaStreamAudioSourceNode | null = null;
     let connectedMicTrackId: string | null = null;
+    let connectedScreenAudioTrackId: string | null = null;
+    let clonedMicTrack: MediaStreamTrack | null = null;
+    let clonedSourceTrackId: string | null = null;
     let audioWatchTimer: ReturnType<typeof setInterval> | null = null;
+    let hasAudioTrack = false;
 
-    const tryAttachMicTrack = () => {
-      try {
-        if (!audioCtx || !audioDest) return;
-        if (audioCtx.state === 'suspended') {
-          audioCtx.resume().catch(() => {});
-        }
-        const micTrack = liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live');
-        if (micTrack && micTrack.id !== connectedMicTrackId) {
-          const src = audioCtx.createMediaStreamSource(new MediaStream([micTrack]));
-          src.connect(audioDest);
-          connectedMicTrackId = micTrack.id;
-        }
-      } catch {
-        // ignore transient connect error
+    const resumeAudioCtx = () => {
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
       }
     };
 
-    try {
-      const AC = window.AudioContext || (window as any).webkitAudioContext;
-      audioCtx = new AC();
-      if (audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
+    const rawMicTrack =
+      liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+    const rawScreenAudioTrack =
+      liveScreenStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+
+    const AC = window.AudioContext || (window as any).webkitAudioContext;
+    if (AC) {
+      try {
+        audioCtx = new AC();
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
+      } catch {
+        audioCtx = null;
       }
-      audioDest = audioCtx.createMediaStreamDestination();
-      tryAttachMicTrack();
-      audioDest.stream.getAudioTracks().forEach((t) => outputStream.addTrack(t));
-      audioWatchTimer = setInterval(tryAttachMicTrack, 800);
-    } catch {
-      // Fallback: attach mic track directly
-      const micTrack = liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live');
-      if (micTrack) outputStream.addTrack(micTrack);
     }
+
+    const useDirectClone = Boolean((rawMicTrack || rawScreenAudioTrack) && (!audioCtx || audioCtx.state !== 'running'));
+
+    const attachClonedTrack = (sourceTrack: MediaStreamTrack) => {
+      try {
+        const nextClone = sourceTrack.clone();
+        nextClone.enabled = Boolean(liveMicEnabledRef.current);
+        if (clonedMicTrack) {
+          try {
+            outputStream.removeTrack(clonedMicTrack);
+          } catch {}
+          try {
+            clonedMicTrack.stop();
+          } catch {}
+        }
+        outputStream.addTrack(nextClone);
+        clonedMicTrack = nextClone;
+        clonedSourceTrackId = sourceTrack.id;
+        hasAudioTrack = true;
+      } catch {
+        // Ignore clone error
+      }
+    };
+
+    const syncAudioSources = () => {
+      const liveMic =
+        liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+      const liveScreenAudio =
+        liveScreenStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+
+      if (useDirectClone) {
+        if (liveMic) {
+          if (!clonedMicTrack || clonedMicTrack.readyState !== 'live' || clonedSourceTrackId !== liveMic.id) {
+            attachClonedTrack(liveMic);
+          } else {
+            clonedMicTrack.enabled = Boolean(liveMicEnabledRef.current);
+          }
+        } else if (liveScreenAudio && (!clonedMicTrack || clonedMicTrack.readyState !== 'live')) {
+          attachClonedTrack(liveScreenAudio);
+        }
+        return;
+      }
+
+      if (!audioCtx || !audioDest || !audioGain) return;
+      resumeAudioCtx();
+
+      if (liveMic && liveMic.id !== connectedMicTrackId) {
+        try {
+          if (currentMicSrc) currentMicSrc.disconnect();
+        } catch {}
+        try {
+          currentMicSrc = audioCtx.createMediaStreamSource(new MediaStream([liveMic]));
+          currentMicSrc.connect(audioGain);
+          connectedMicTrackId = liveMic.id;
+          hasAudioTrack = true;
+        } catch {
+          currentMicSrc = null;
+        }
+      }
+
+      if (audioGain) {
+        audioGain.gain.value = liveMicEnabledRef.current ? 1 : 0;
+      }
+
+      if (liveScreenAudio && liveScreenAudio.id !== connectedScreenAudioTrackId) {
+        try {
+          if (currentScreenAudioSrc) currentScreenAudioSrc.disconnect();
+        } catch {}
+        try {
+          currentScreenAudioSrc = audioCtx.createMediaStreamSource(
+            new MediaStream([liveScreenAudio])
+          );
+          currentScreenAudioSrc.connect(audioDest);
+          connectedScreenAudioTrackId = liveScreenAudio.id;
+          hasAudioTrack = true;
+        } catch {
+          currentScreenAudioSrc = null;
+        }
+      }
+    };
+
+    if (useDirectClone) {
+      if (rawMicTrack) {
+        attachClonedTrack(rawMicTrack);
+      } else if (rawScreenAudioTrack) {
+        attachClonedTrack(rawScreenAudioTrack);
+      }
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+      }
+    }
+
+    if (!hasAudioTrack && audioCtx) {
+      try {
+        audioDest = audioCtx.createMediaStreamDestination();
+        audioGain = audioCtx.createGain();
+        audioGain.gain.value = liveMicEnabledRef.current ? 1 : 0;
+        audioGain.connect(audioDest);
+        syncAudioSources();
+        audioDest.stream.getAudioTracks().forEach((t) => outputStream.addTrack(t));
+      } catch {
+        if (rawMicTrack) {
+          try {
+            clonedMicTrack = rawMicTrack.clone();
+            outputStream.addTrack(clonedMicTrack);
+            hasAudioTrack = true;
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } else if (!hasAudioTrack && rawScreenAudioTrack) {
+      try {
+        clonedMicTrack = rawScreenAudioTrack.clone();
+        outputStream.addTrack(clonedMicTrack);
+        hasAudioTrack = true;
+      } catch {
+        // ignore
+      }
+    }
+
+    window.addEventListener('pointerdown', resumeAudioCtx, { passive: true });
+    window.addEventListener('keydown', resumeAudioCtx, { passive: true });
+    audioWatchTimer = setInterval(syncAudioSources, 450);
 
     const cleanup = () => {
       clearInterval(timer);
       if (audioWatchTimer) clearInterval(audioWatchTimer);
+      window.removeEventListener('pointerdown', resumeAudioCtx);
+      window.removeEventListener('keydown', resumeAudioCtx);
+      if (clonedMicTrack) {
+        try {
+          clonedMicTrack.stop();
+        } catch {
+          // Only stops the recording clone — teacher's live mic stays untouched!
+        }
+        clonedMicTrack = null;
+      }
       try {
         camVideo.srcObject = null;
         screenVideo.srcObject = null;
       } catch {
         // ignore
       }
+      try {
+        currentMicSrc?.disconnect();
+        currentScreenAudioSrc?.disconnect();
+        audioGain?.disconnect();
+      } catch {}
       if (audioCtx) {
         audioCtx.close().catch(() => {});
+        audioCtx = null;
       }
     };
 
-    return { stream: outputStream, cleanup };
+    return { stream: outputStream, cleanup, hasAudioTrack };
   };
 
   // Recording (Teacher only — captures FULL class: Whiteboard + Camera + Mic audio!)
@@ -4477,7 +4625,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     // Start FULL-CLASS composited recording
     userStoppedRecordingRef.current = false;
     autoRecordStartedRef.current = true;
-    const { stream, cleanup } = startRecordingCompositor();
+    const { stream, cleanup, hasAudioTrack } = startRecordingCompositor();
     const recorder = new ClassroomRecorder();
     const ok = recorder.start(stream);
     if (!ok) {
@@ -4505,10 +4653,16 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       },
       { merge: true }
     ).catch(() => {});
-    showToast('Recording started (Camera + Board + Audio).', 'success', 3200);
+    showToast(
+      hasAudioTrack
+        ? 'Recording started (Camera + Board + Mic Audio).'
+        : 'Recording started — turn on your mic to capture voice.',
+      hasAudioTrack ? 'success' : 'warn',
+      3800
+    );
   };
 
-  // Auto-start class recording once the teacher enters the live classroom
+  // Auto-start class recording once the teacher's mic is live (max 10s wait for silent/board-only classes)
   useEffect(() => {
     if (!isOpen || !isTeacher) {
       autoRecordStartedRef.current = false;
@@ -4518,11 +4672,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     if (autoRecordStartedRef.current || userStoppedRecordingRef.current) return;
     if (recordingStatus === 'RECORDING' || recordingStatus === 'PROCESSING') return;
 
-    const timer = setTimeout(() => {
-      if (autoRecordStartedRef.current || userStoppedRecordingRef.current) return;
+    let cancelled = false;
+    const startedWaitingAt = Date.now();
+    const startAuto = () => {
+      if (cancelled || autoRecordStartedRef.current || userStoppedRecordingRef.current) return;
       if (typeof MediaRecorder === 'undefined') return;
       autoRecordStartedRef.current = true;
-      const { stream, cleanup } = startRecordingCompositor();
+      const { stream, cleanup, hasAudioTrack } = startRecordingCompositor();
       const recorder = new ClassroomRecorder();
       const ok = recorder.start(stream);
       if (!ok) {
@@ -4549,10 +4705,34 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         },
         { merge: true }
       ).catch(() => {});
-      showToast('Auto-recording started. Tap Stop Rec anytime to save.', 'info', 3000);
-    }, 1500);
+      showToast(
+        hasAudioTrack
+          ? 'Auto-recording started with Mic audio.'
+          : 'Auto-recording started. Tap Mic to include your voice.',
+        hasAudioTrack ? 'info' : 'warn',
+        3200
+      );
+    };
 
-    return () => clearTimeout(timer);
+    const waitTimer = setInterval(() => {
+      if (cancelled || autoRecordStartedRef.current || userStoppedRecordingRef.current) {
+        clearInterval(waitTimer);
+        return;
+      }
+      const micReady = Boolean(
+        liveLocalStreamRef.current?.getAudioTracks().some((t) => t.readyState === 'live')
+      );
+      const waitedMs = Date.now() - startedWaitingAt;
+      if (micReady || waitedMs >= 10_000) {
+        clearInterval(waitTimer);
+        startAuto();
+      }
+    }, 450);
+
+    return () => {
+      cancelled = true;
+      clearInterval(waitTimer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, isTeacher, liveClass.id]);
 
@@ -4607,26 +4787,22 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     whiteboardBgRef.current = bg;
   }, []);
 
-  // Post AI Smart Board approved summary to class chat as an announcement
-  const handleShareSmartBoardNote = useCallback(async (text: string) => {
-    if (!isTeacher) return;
-    try {
-      await addDoc(collection(db, 'liveClasses', liveClass.id, 'messages'), {
-        classId: liveClass.id,
-        senderId: currentUid,
-        senderName: currentDisplayName,
-        senderRole: 'teacher',
-        message: text,
-        messageType: 'announcement',
-        isPinned: true,
-        isDeleted: false,
-        createdAt: new Date().toISOString(),
-      });
-      showToast('Approved board summary shared with students.', 'success', 3000);
-    } catch {
-      showToast('Could not share board summary.', 'error');
-    }
-  }, [isTeacher, liveClass.id, currentUid, currentDisplayName, showToast]);
+  const handleTeacherPresenceChange = useCallback(
+    (p: TeacherPresencePayload | null) => {
+      teacherToolPresenceRef.current = p;
+      if (!isTeacher && p) {
+        if (p.teacherPipSize) {
+          setTeacherPipSize((prev) => (prev === p.teacherPipSize ? prev : p.teacherPipSize!));
+        }
+        if (p.teacherPipCorner) {
+          setTeacherPipCorner((prev) => (prev === p.teacherPipCorner ? prev : p.teacherPipCorner!));
+        }
+      }
+    },
+    [isTeacher]
+  );
+
+
 
   // Send written whiteboard page snapshot to ALL students (resources + materials + chat + notification)
   const handleSendBoardNotes = useCallback(async (payload: {
@@ -4713,7 +4889,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     onClose();
   };
 
-  // End class for everyone IMMEDIATELY (teacher only) — upload recording & generate AI notes in background
+  // End class for everyone IMMEDIATELY (teacher only) — upload recording in background
   const handleConfirmEndClass = async () => {
     if (!isTeacher) return;
     setIsEndConfirmOpen(false);
@@ -4721,29 +4897,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     const token = localStorage.getItem('edunova_session_token') || '';
     const classId = liveClass.id;
     const roomId = relayRoomId;
-    const classTitle = classroomData.title;
-    const subjectName = classroomData.subjectName;
-    const chapterTitle = classroomData.chapterTitle;
-    const boardSummary = boardSummaryRef.current;
-    const savedBoardUrl = lastSavedBoardUrlRef.current;
     const durSec = recordingSecondsRef.current || recordingSeconds || elapsedSeconds;
     const wasRecording = recordingStatus === 'RECORDING';
     const activeRecorder = recorderRef.current;
     const activeCleanup = compositorCleanupRef.current;
-
-    const chatHighlights = messages
-      .slice(-25)
-      .map((m) => `${m.senderName} (${m.senderRole}): ${m.message}`)
-      .join('\n');
-    const qaList = questions
-      .slice(-20)
-      .map((q) => `${q.studentName}: ${q.question} [${q.status}]`)
-      .join('\n');
-    const pollsSummary = polls
-      .slice(-10)
-      .map((p) => `${p.question} (${p.options.map((o) => o.text).join(', ')})`)
-      .join('\n');
-    const transcript = transcriptLinesRef.current.join(' ').slice(0, 8000);
 
     // Stop recording timer and grab buffered video blob fast (capped at ~1.2s in ClassroomRecorder)
     if (recordingTimerRef.current) {
@@ -4883,75 +5040,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           ).catch(() => {});
         }
       }
-
-      try {
-        const res = await fetch('/api/notes/generate', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-edunova-role': 'teacher',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({
-            role: 'teacher',
-            classId,
-            title: classTitle,
-            subject: subjectName,
-            chapter: chapterTitle,
-            boardSummary,
-            chatHighlights,
-            qaList,
-            pollsSummary,
-            transcript,
-            recordingDurationSeconds: durSec,
-          }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.notes) {
-            await setDoc(
-              doc(db, 'lectureNotes', classId),
-              {
-                ...data.notes,
-                ...(savedBoardUrl ? { boardSnapshotUrl: savedBoardUrl } : {}),
-              },
-              { merge: true }
-            ).catch(() => {});
-            await addDoc(collection(db, 'notifications'), {
-              userId: 'all_students',
-              type: 'new_material',
-              title: `AI Notes Ready: ${classTitle}`,
-              message: `Post-class notes draft generated for ${subjectName}. Available after instructor review.`,
-              relatedId: classId,
-              read: false,
-              createdAt: new Date().toISOString(),
-            }).catch(() => {});
-          }
-        }
-      } catch {
-        // non-fatal background task
-      }
     })();
 
     media.cleanupAll();
     onClassEnded?.();
     onClose();
-  };
-
-  // Bottom bar swipe-up gesture to open Control Sheet
-  const handleBarPointerDown = (e: React.PointerEvent) => {
-    barSwipeStartYRef.current = e.clientY;
-  };
-  const handleBarPointerMove = (e: React.PointerEvent) => {
-    if (barSwipeStartYRef.current === null) return;
-    const delta = barSwipeStartYRef.current - e.clientY;
-    if (delta > 36) {
-      barSwipeStartYRef.current = null;
-      setIsControlSheetOpen(true);
-    }
-  };
-  const handleBarPointerUp = () => {
-    barSwipeStartYRef.current = null;
   };
 
   if (!isOpen) return null;
@@ -4988,174 +5081,18 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       ? 'text-emerald-300 bg-emerald-500/15 border-emerald-400/30'
       : connState === 'GOOD'
       ? 'text-sky-300 bg-sky-500/15 border-sky-400/30'
+      : connState === 'MODERATE'
+      ? 'text-yellow-300 bg-yellow-500/15 border-yellow-400/30'
       : connState === 'POOR' || connState === 'RECONNECTING'
       ? 'text-amber-300 bg-amber-500/15 border-amber-400/30'
       : 'text-rose-300 bg-rose-500/15 border-rose-400/30';
 
-  // Determine main stage video / whiteboard source (supports Teacher, Split, and Student Focus layouts)
+  // Main stage video / whiteboard source (simple one-way teacher broadcast only)
   const renderMainStage = () => {
     const syncedMode = ((classroomData as any).teachingMode as TeachingMode) || teachingMode;
     // Students always follow the teacher's synced mode; only teacher can preview their own mode directly
     const rawEffectiveMode: TeachingMode = isTeacher ? teachingMode : syncedMode;
     const effectiveMode: TeachingMode = rawEffectiveMode === 'screen' ? 'camera' : rawEffectiveMode;
-    const effectiveStageLayout: StageLayoutMode = (classroomData.stageLayout as StageLayoutMode) || 'teacher';
-
-    // Student/Teacher DVR playback overlay keeps live connection running underneath while showing historical state
-    const renderDvrOverlay = () => {
-      if (!dvrBehindLive) return null;
-      const behindMs = Math.max(0, dvrBounds.newest - dvrCursorTs);
-      const showWbHistory =
-        dvrWbSnapshot &&
-        Array.isArray(dvrWbSnapshot.pages) &&
-        dvrWbSnapshot.pages.length > 0 &&
-        (!dvrActiveFrame || dvrActiveFrame.mode === 'whiteboard');
-
-      return (
-        <div className="absolute inset-0 z-[25] bg-[#060b14] flex items-center justify-center">
-          {showWbHistory ? (
-            <HistoricalWhiteboardOverlay snapshot={dvrWbSnapshot!} />
-          ) : dvrActiveFrame ? (
-            <img
-              src={dvrActiveFrame.url}
-              alt="Live DVR playback frame"
-              className={`w-full h-full ${
-                dvrActiveFrame.mode === 'whiteboard' || dvrActiveFrame.mode === 'screen'
-                  ? 'object-contain'
-                  : 'object-cover'
-              }`}
-            />
-          ) : (
-            <div className="flex items-center gap-2 text-slate-300 text-xs font-semibold">
-              <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
-              <span>Loading replay moment...</span>
-            </div>
-          )}
-          <div className="absolute top-14 left-3 px-2.5 py-1 rounded-full bg-amber-500/95 text-slate-950 text-[10.5px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-lg">
-            <History className="w-3 h-3" />
-            <span>
-              {dvrPaused ? 'Paused' : `DVR ${dvrSpeed}x`} · {formatBehindLabel(behindMs)}
-            </span>
-          </div>
-        </div>
-      );
-    };
-
-    const renderSpotlightStageVideo = () => {
-      const spotName = classroomData.spotlightUserName || 'Student';
-      const spotPhoto = classroomData.spotlightPhotoURL;
-      const isMeSpot = !isTeacher && classroomData.spotlightUserId === currentUid;
-      const spotPeer = classroomData.spotlightUserId
-        ? media.remotePeers.find((p) => p.userId === classroomData.spotlightUserId) || null
-        : null;
-      if (isMeSpot && media.cameraEnabled && media.localStream) {
-        return (
-          <MediaVideo
-            stream={media.localStream}
-            muted
-            mirrored={media.mirrorLocalVideo}
-            className="w-full h-full"
-          />
-        );
-      }
-      if (spotPeer?.stream && spotPeer.hasVideo) {
-        return (
-          <MediaVideo
-            stream={spotPeer.stream}
-            audioOutputDevice={media.audioOutputDevice}
-            className="w-full h-full"
-          />
-        );
-      }
-      return (
-        <AvatarStage
-          name={spotName}
-          photoURL={spotPhoto}
-          roleLabel="On Stage"
-          subtitle="Student is live on stage"
-        />
-      );
-    };
-
-    const renderTeacherStageCompact = () => {
-      if (isTeacher && media.cameraEnabled && media.localStream) {
-        return (
-          <MediaVideo
-            stream={media.localStream}
-            muted
-            mirrored={media.mirrorLocalVideo}
-            className="w-full h-full"
-          />
-        );
-      }
-      if (!isTeacher && remoteTeacherPeer?.stream && remoteTeacherPeer.hasVideo) {
-        return (
-          <MediaVideo
-            stream={remoteTeacherPeer.stream}
-            muted
-            className="w-full h-full"
-          />
-        );
-      }
-      if (!isTeacher && relayActive && relayFrameUrl) {
-        return (
-          <img
-            src={relayFrameUrl}
-            alt="Instructor live relay stream"
-            className="w-full h-full object-cover"
-          />
-        );
-      }
-      return (
-        <AvatarStage
-          name={isTeacher ? currentDisplayName : classroomData.teacherName || 'Instructor'}
-          photoURL={isTeacher ? userProfile?.photoURL : classroomData.teacherAvatar}
-          roleLabel="Instructor"
-          compact
-        />
-      );
-    };
-
-    if (classroomData.spotlightUserId && effectiveStageLayout === 'student') {
-      return (
-        <div className="relative w-full h-full bg-[#070d19]">
-          {renderSpotlightStageVideo()}
-          <div className="absolute top-14 left-3 px-2.5 py-1 rounded-full bg-amber-500 text-slate-950 text-[10.5px] font-black uppercase flex items-center gap-1 shadow-lg z-10">
-            <Star className="w-3 h-3 fill-current" />
-            <span>{classroomData.spotlightUserName || 'Student'} · On Stage</span>
-          </div>
-          <div className="absolute bottom-16 right-3 w-28 h-20 sm:w-40 sm:h-28 rounded-2xl overflow-hidden border-2 border-white/30 bg-[#0d1424] shadow-2xl z-10">
-            {renderTeacherStageCompact()}
-            <span className="absolute bottom-1 left-1.5 px-1.5 py-0.5 rounded bg-black/65 text-[9px] font-semibold text-white">
-              Instructor
-            </span>
-          </div>
-          {renderDvrOverlay()}
-        </div>
-      );
-    }
-
-    if (classroomData.spotlightUserId && effectiveStageLayout === 'split') {
-      return (
-        <div className="relative w-full h-full grid grid-cols-1 sm:grid-cols-2 gap-1 p-1 bg-[#050912]">
-          <div className="relative rounded-2xl overflow-hidden border border-white/10 bg-[#0d1424] min-h-0">
-            {renderTeacherStageCompact()}
-            <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-black/70 text-[10px] font-bold text-white">
-              {isTeacher ? `${currentDisplayName} (You)` : classroomData.teacherName || 'Instructor'}
-            </span>
-          </div>
-          <div className="relative rounded-2xl overflow-hidden border-2 border-amber-400/70 bg-[#0d1424] min-h-0">
-            {renderSpotlightStageVideo()}
-            <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-amber-500 text-slate-950 text-[10px] font-black uppercase flex items-center gap-1">
-              <Star className="w-2.5 h-2.5 fill-current" /> On Stage
-            </span>
-            <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-black/70 text-[10px] font-bold text-white">
-              {classroomData.spotlightUserName || 'Student'}
-            </span>
-          </div>
-          {renderDvrOverlay()}
-        </div>
-      );
-    }
 
     if (effectiveMode === 'whiteboard') {
       return (
@@ -5168,7 +5105,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             forceRotated={false}
             classResources={boardClassResources}
             externalActivePanel={isCreatingPoll || editingPoll ? 'poll' : null}
-            onShareSmartNote={handleShareSmartBoardNote}
             onSendBoardNotes={isTeacher ? handleSendBoardNotes : undefined}
             onBoardTextChange={handleBoardTextChange}
             onCanvasReady={handleCanvasReady}
@@ -5177,19 +5113,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             teacherPipCorner={teacherPipCorner}
             sessionToken={sessionToken}
             actorRole={role}
-            onTeacherPresenceChange={(p) => {
-              teacherToolPresenceRef.current = p;
-              if (!isTeacher && p) {
-                if (p.teacherPipSize && p.teacherPipSize !== teacherPipSize) {
-                  setTeacherPipSize(p.teacherPipSize);
-                }
-                if (p.teacherPipCorner && p.teacherPipCorner !== teacherPipCorner) {
-                  setTeacherPipCorner(p.teacherPipCorner);
-                }
-              }
-            }}
+            onTeacherPresenceChange={handleTeacherPresenceChange}
           />
-          {renderDvrOverlay()}
           {/* Floating resizable & corner-movable teacher camera bubble over whiteboard (synced 1:1 to students) */}
           {((isTeacher && media.cameraEnabled && media.localStream) ||
             (!isTeacher && remoteTeacherPeer?.stream && remoteTeacherPeer.hasVideo)) ? (() => {
@@ -5269,7 +5194,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       );
     }
 
-    if (syncedMode === 'audio-only') {
+    if (effectiveMode === 'audio-only') {
       return (
         <AvatarStage
           name={isTeacher ? currentDisplayName : classroomData.teacherName || 'Instructor'}
@@ -5303,6 +5228,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           <div className="relative w-full h-full bg-black">
             <MediaVideo
               stream={remoteScreenPeer.stream}
+              muted={
+                media.transportMode === 'livekit' ||
+                Boolean(remoteTeacherPeer?.stream && remoteScreenPeer.userId === remoteTeacherPeer.userId)
+              }
               audioOutputDevice={media.audioOutputDevice}
               objectFit="contain"
               className="w-full h-full"
@@ -5583,6 +5512,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     }
 
     if (activeDrawer === 'participants') {
+      if (!isTeacher) return null;
       return (
         <div className="flex flex-col h-full">
           {isTeacher ? (
@@ -5599,13 +5529,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 >
                   <Download className="w-3.5 h-3.5" /> CSV
                 </button>
-                <button
-                  type="button"
-                  onClick={handleMuteAll}
-                  className="h-9 px-3 rounded-xl bg-rose-500/20 border border-rose-400/40 text-rose-200 text-xs font-semibold flex items-center gap-1.5 hover:bg-rose-500/30"
-                >
-                  <VolumeX className="w-3.5 h-3.5" /> Mute All
-                </button>
+                {raisedHandParticipants.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={handleLowerAllHands}
+                    className="h-9 px-2.5 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-200 text-xs font-semibold flex items-center gap-1 hover:bg-amber-500/30 cursor-pointer"
+                  >
+                    <Hand className="w-3.5 h-3.5" /> Lower All
+                  </button>
+                ) : null}
               </div>
             </div>
           ) : null}
@@ -5632,7 +5564,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 <div className="space-y-1.5">
                   {raisedHandParticipants.map((p, idx) => (
                     <div
-                      key={`hand-${p.userId}`}
+                      key={`hand-${p.userId || p.id || idx}`}
                       className="flex items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-amber-500/15 border border-amber-400/30"
                     >
                       <div className="min-w-0 flex items-center gap-2">
@@ -5664,16 +5596,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   ? true
                   : (p.displayName || '').toLowerCase().includes(participantSearch.toLowerCase())
               )
-              .map((p) => {
+              .map((p, idx) => {
               const isSelf = p.userId === currentUid;
+              const isRoleTeacher = p.role === 'teacher';
               const liveMuted = isSelf ? !media.microphoneEnabled : Boolean(p.isMuted);
               const liveVideo = isSelf ? media.cameraEnabled : Boolean(p.hasVideo);
-              const camAllowed = Boolean(p.cameraAllowed);
-              const micAllowed = Boolean(p.micAllowed);
-              const isOnStage = classroomData.spotlightUserId === p.userId;
               return (
                 <div
-                  key={p.userId}
+                  key={p.userId || p.id || `part-${idx}`}
                   className="px-3 py-2.5 rounded-2xl bg-white/[0.05] border border-white/[0.08] space-y-2"
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -5693,24 +5623,26 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                         </p>
                         <p className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                           <span className="capitalize">{p.role}</span>
-                          {isOnStage ? <span className="text-amber-300 font-semibold">• On Stage</span> : null}
-                          {!liveVideo && camAllowed ? <span className="text-sky-300">• Cam allowed</span> : null}
-                          {liveMuted && micAllowed ? <span className="text-emerald-300">• Mic allowed</span> : null}
+                          {!isRoleTeacher ? <span>• Listening</span> : null}
                         </p>
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
                       {p.isHandRaised ? <Hand className="w-4 h-4 text-amber-300" /> : null}
-                      {liveMuted ? (
-                        <MicOff className="w-4 h-4 text-rose-400" />
-                      ) : (
-                        <Mic className="w-4 h-4 text-emerald-400" />
-                      )}
-                      {liveVideo ? (
-                        <Video className="w-4 h-4 text-blue-300" />
-                      ) : (
-                        <VideoOff className="w-4 h-4 text-slate-500" />
-                      )}
+                      {isRoleTeacher ? (
+                        <>
+                          {liveMuted ? (
+                            <MicOff className="w-4 h-4 text-rose-400" />
+                          ) : (
+                            <Mic className="w-4 h-4 text-emerald-400" />
+                          )}
+                          {liveVideo ? (
+                            <Video className="w-4 h-4 text-blue-300" />
+                          ) : (
+                            <VideoOff className="w-4 h-4 text-slate-500" />
+                          )}
+                        </>
+                      ) : null}
                     </div>
                   </div>
                   {isTeacher && !isSelf && p.role !== 'teacher' ? (
@@ -5823,8 +5755,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             </button>
           </div>
 
-          {/* Real Cumulative + Per-Poll Top 10 Leaderboard (shows even 1 participant & averages across all polls!) */}
-          {(() => {
+          {/* Teacher-only Top 10 Leaderboard (prevents leaking other students' names to students) */}
+          {isTeacher && (() => {
             const chronologicalPolls = [...polls]
               .filter((p) => Object.keys(p.responses || {}).length > 0)
               .sort(
@@ -6135,7 +6067,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                     </div>
                   </div>
                   <div className="space-y-1.5">
-                    {poll.options.map((opt) => {
+                    {poll.options.map((opt, optIdx) => {
                       const count = Object.values(responses).filter((v) =>
                         poll.pollType === 'multiple'
                           ? String(v || '').split(',').includes(opt.id)
@@ -6146,14 +6078,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                       const isCorrectOpt = correctIds.includes(opt.id);
                       const showCorrectGreen = isRevealed && isCorrectOpt;
                       const showWrongRed = !isTeacher && isRevealed && selected && !isCorrectOpt;
-                      const showResultsBar = isTeacher || poll.status === 'ended';
+                      const showResultsBar = isTeacher || poll.status === 'ended' || Boolean(poll.showResultsToStudents);
+                      const hasVotedSingle = !isTeacher && poll.pollType !== 'multiple' && myVotes.length > 0;
 
                       return (
                         <button
-                          key={opt.id}
+                          key={`${poll.id}-${opt.id || 'opt'}-${optIdx}`}
                           type="button"
                           dir="ltr"
-                          disabled={poll.status === 'ended' || isExpired || isTeacher}
+                          disabled={poll.status === 'ended' || isExpired || isTeacher || hasVotedSingle}
                           onClick={() => handleVotePoll(poll, opt.id)}
                           className={`relative w-full overflow-hidden text-left px-3 py-2.5 rounded-xl border text-xs font-semibold transition-all ${
                             showCorrectGreen
@@ -6281,11 +6214,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                         Select the correct answer to reveal:
                       </p>
                       <div className="space-y-1.5">
-                        {poll.options.map((opt) => {
+                        {poll.options.map((opt, optIdx) => {
                           const picked = endingPollCorrectId === opt.id;
                           return (
                             <button
-                              key={opt.id}
+                              key={`${poll.id}-end-${opt.id || 'opt'}-${optIdx}`}
                               type="button"
                               dir="ltr"
                               onClick={() => setEndingPollCorrectId(opt.id)}
@@ -6386,6 +6319,33 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                             <Trash2 className="w-3 h-3" />
                           </button>
                         )}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await updateDoc(doc(db, 'liveClasses', liveClass.id, 'polls', poll.id), {
+                                showResultsToStudents: !poll.showResultsToStudents,
+                              });
+                              showToast(
+                                poll.showResultsToStudents
+                                  ? 'Poll results hidden from students.'
+                                  : 'Live poll results visible to students.',
+                                'info',
+                                2000
+                              );
+                            } catch (err: any) {
+                              showToast(err?.message || 'Could not update poll visibility.', 'error');
+                            }
+                          }}
+                          className={`px-2 py-1 rounded-lg border text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
+                            poll.showResultsToStudents
+                              ? 'bg-sky-500/20 border-sky-400/35 text-sky-200'
+                              : 'bg-white/[0.06] border-white/10 text-slate-300 hover:bg-white/[0.12]'
+                          }`}
+                          title="Toggle whether students can see live vote counts and percentages"
+                        >
+                          {poll.showResultsToStudents ? 'Results On' : 'Results Off'}
+                        </button>
                         {poll.status === 'active' ? (
                           <button
                             type="button"
@@ -6545,11 +6505,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   };
 
   const myParticipant = participants.find((p) => p.userId === currentUid);
-  const isStudentOnStage = false;
   // STRICT: Only teacher & admin can control camera/mic (also enforced server-side in LiveKit token!)
   const canControlOwnCamera = isTeacher;
-  const canControlOwnMic = isTeacher;
-  const spotlightPeer = null;
 
   const drawerTitle: Record<DrawerTab, string> = {
     chat: 'Class Chat',
@@ -6561,9 +6518,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
   const overlayActive =
     Boolean(activeDrawer && !chatMinimized) ||
-    Boolean(dockGroupOpen) ||
-    isStageControlOpen ||
-    isControlSheetOpen ||
     isReactionsOpen ||
     isSettingsOpen ||
     isConnectionInfoOpen ||
@@ -6740,7 +6694,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   className="h-8 px-2.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-[10.5px] font-bold flex items-center gap-1 transition-colors cursor-pointer"
                 >
                   <RotateCw className="w-3 h-3" />
-                  <span className="hidden xs:inline">Rotate</span>
+                  <span className="inline">Rotate</span>
                 </button>
               ) : null}
 
@@ -6757,15 +6711,17 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 )}
               </button>
 
-              <button
-                type="button"
-                onClick={() => setActiveDrawer(activeDrawer === 'participants' ? null : 'participants')}
-                aria-label="View participants"
-                className="h-7 sm:h-8 px-2 rounded-full bg-slate-950/60 backdrop-blur-xl hover:bg-white/[0.18] border border-white/15 text-[11px] font-semibold flex items-center gap-1 tabular-nums cursor-pointer"
-              >
-                <Users className="w-3.5 h-3.5" />
-                {participantCount}
-              </button>
+              {isTeacher ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveDrawer(activeDrawer === 'participants' ? null : 'participants')}
+                  aria-label="View participants"
+                  className="h-7 sm:h-8 px-2 rounded-full bg-slate-950/60 backdrop-blur-xl hover:bg-white/[0.18] border border-white/15 text-[11px] font-semibold flex items-center gap-1 tabular-nums cursor-pointer"
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  {participantCount}
+                </button>
+              ) : null}
 
               <button
                 type="button"
@@ -6781,10 +6737,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setIsEndConfirmOpen(true)}
-                  disabled={generatingNotes}
-                  className="h-7 sm:h-8 px-2.5 rounded-full bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                  className="h-7 sm:h-8 px-2.5 rounded-full bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                 >
-                  {generatingNotes ? <Loader2 className="w-3 h-3 animate-spin" /> : <PhoneOff className="w-3 h-3" />}
+                  <PhoneOff className="w-3 h-3" />
                   <span className="hidden sm:inline">End</span>
                 </button>
               ) : null}
@@ -6838,14 +6793,20 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             {!isTeacher ? (
               <>
                 <RemoteAudioTrack
-                  stream={!dvrBehindLive ? remoteTeacherPeer?.stream || null : null}
+                  stream={!dvrBehindLive && media.transportMode !== 'livekit' ? remoteTeacherPeer?.stream || null : null}
                   muted={teacherAudioMuted}
                   volume={teacherAudioVolume}
                   audioOutputDevice={media.audioOutputDevice}
                   audioRef={remoteTeacherAudioRef}
                   onAutoplayChange={setAudioAutoplayBlocked}
                 />
-                <audio ref={relayAudioElRef} playsInline muted={teacherAudioMuted} className="hidden" aria-hidden="true" />
+                <audio
+                  ref={relayAudioElRef}
+                  playsInline
+                  muted={teacherAudioMuted}
+                  className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none overflow-hidden"
+                  aria-hidden="true"
+                />
               </>
             ) : null}
             {!isTeacher && (audioAutoplayBlocked || media.audioPlaybackBlocked) && !dvrBehindLive ? (
@@ -6858,6 +6819,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 <Volume2 className="w-4 h-4" />
                 Tap to hear
               </button>
+            ) : !isTeacher && !dvrBehindLive && media.transportMode === 'livekit' && remoteTeacherPeer && !media.teacherAudioLive && remoteTeacherPeer.isMuted ? (
+              <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-[44] px-3 py-1 rounded-full bg-[#091224]/90 border border-white/15 text-slate-200 text-[11px] font-semibold flex items-center gap-1.5 shadow-lg">
+                <MicOff className="w-3.5 h-3.5 text-rose-300" />
+                <span>Teacher mic muted</span>
+              </div>
             ) : null}
             {(media.isInitializing || connState === 'RECONNECTING') && !dvrBehindLive ? (
               <div className="pointer-events-none absolute top-14 right-3 z-[40] px-3 py-1 rounded-full bg-[#091224]/92 border border-amber-400/40 text-amber-200 text-[10.5px] font-bold flex items-center gap-1.5 shadow-lg">
@@ -6866,25 +6832,42 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               </div>
             ) : null}
             {renderMainStage()}
-            {dvrBehindLive && dvrActiveFrame && (classroomData.stageLayout || 'teacher') === 'teacher' ? (
-              <div className="absolute inset-0 z-[24] bg-[#060b14] flex items-center justify-center">
-                <img
-                  src={dvrActiveFrame.url}
-                  alt="Live DVR playback frame"
-                  className={`w-full h-full ${
-                    dvrActiveFrame.mode === 'whiteboard' || dvrActiveFrame.mode === 'screen'
-                      ? 'object-contain'
-                      : 'object-cover'
-                  }`}
-                />
-                <div className="absolute top-14 left-3 px-2.5 py-1 rounded-full bg-amber-500/90 text-slate-950 text-[10.5px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-lg">
-                  <History className="w-3 h-3" />
-                  <span>
-                    {dvrPaused ? 'Paused' : `DVR ${dvrSpeed}x`} · -{Math.floor(Math.max(0, Math.round((dvrBounds.newest - dvrCursorTs) / 1000)) / 60)}:{String(Math.max(0, Math.round((dvrBounds.newest - dvrCursorTs) / 1000)) % 60).padStart(2, '0')}
-                  </span>
+            {dvrBehindLive ? (() => {
+              const behindMs = Math.max(0, dvrBounds.newest - dvrCursorTs);
+              const showWbHistory =
+                dvrWbSnapshot &&
+                Array.isArray(dvrWbSnapshot.pages) &&
+                dvrWbSnapshot.pages.length > 0 &&
+                (!dvrActiveFrame || dvrActiveFrame.mode === 'whiteboard');
+              return (
+                <div className="absolute inset-0 z-[25] bg-[#060b14] flex items-center justify-center">
+                  {showWbHistory ? (
+                    <HistoricalWhiteboardOverlay snapshot={dvrWbSnapshot!} />
+                  ) : dvrActiveFrame ? (
+                    <img
+                      src={dvrActiveFrame.url}
+                      alt="Live DVR playback frame"
+                      className={`w-full h-full ${
+                        dvrActiveFrame.mode === 'whiteboard' || dvrActiveFrame.mode === 'screen'
+                          ? 'object-contain'
+                          : 'object-cover'
+                      }`}
+                    />
+                  ) : (
+                    <div className="flex items-center gap-2 text-slate-300 text-xs font-semibold">
+                      <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                      <span>Loading replay moment...</span>
+                    </div>
+                  )}
+                  <div className="absolute top-14 left-3 px-2.5 py-1 rounded-full bg-amber-500/95 text-slate-950 text-[10.5px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-lg">
+                    <History className="w-3 h-3" />
+                    <span>
+                      {dvrPaused ? 'Paused' : `DVR ${dvrSpeed}x`} · {formatBehindLabel(behindMs)}
+                    </span>
+                  </div>
                 </div>
-              </div>
-            ) : null}
+              );
+            })() : null}
 
             {/* Teacher Question Presentation Mode Overlay (visible to ALL students) */}
             {classroomData.presentedQuestion ? (
@@ -6988,9 +6971,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
             {/* Grouped Floating Reactions (never block whiteboard) */}
             <div className="pointer-events-none absolute bottom-20 right-4 flex flex-col items-end gap-2 z-20">
-              {floatingReactions.map((r) => (
+              {floatingReactions.map((r, idx) => (
                 <div
-                  key={r.id}
+                  key={`${r.id || r.emoji}-${idx}`}
                   className="animate-float-reaction flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#0a1120]/92 border border-white/15 shadow-lg"
                 >
                   <span className="text-xl leading-none">{r.emoji}</span>
@@ -7156,7 +7139,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   </p>
 
                   <div className="space-y-1.5" dir="ltr">
-                    {popupPoll.options.map((opt) => {
+                    {popupPoll.options.map((opt, optIdx) => {
                       const popupCorrectIds =
                         popupPoll.correctOptionIds && popupPoll.correctOptionIds.length > 0
                           ? popupPoll.correctOptionIds
@@ -7179,7 +7162,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
                       return (
                         <button
-                          key={opt.id}
+                          key={`${popupPoll.id}-pop-${opt.id || 'opt'}-${optIdx}`}
                           type="button"
                           dir="ltr"
                           disabled={popupPoll.status === 'ended' || isExpired}
@@ -7311,91 +7294,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             })()}
           </div>
 
-          {/* Horizontal Remote Participant Tiles Strip (reconciles ALL online participants + live video streams) */}
-          {chromeVisible && (() => {
-            const stripParticipants = onlineParticipants.filter((p) => {
-              if (p.userId === currentUid) return false;
-              // Teacher sees ALL joined students; students see other peers/teacher
-              return true;
-            });
-            if (stripParticipants.length === 0) return null;
-            return (
-              <div
-                data-no-autohide
-                className={`absolute left-3 right-3 z-20 flex items-center gap-2 overflow-x-auto scrollbar-none snap-x pointer-events-auto transition-all duration-200 ${
-                  isPortraitSplitOpen
-                    ? 'bottom-2'
-                    : !isTeacher && classroomData.dvrEnabled !== false
-                    ? 'bottom-[96px]'
-                    : dvrBarVisible
-                    ? 'bottom-[114px]'
-                    : 'bottom-[68px]'
-                }`}
-                style={{ touchAction: 'pan-x' }}
-              >
-                {stripParticipants.map((part) => {
-                  const peer = media.remotePeers.find((rp) => rp.userId === part.userId);
-                  const hasLiveVideo = Boolean(peer?.stream && peer.hasVideo);
-                  return (
-                    <div
-                      key={part.userId}
-                      onClick={() => isTeacher && setActiveDrawer('participants')}
-                      className={`snap-start shrink-0 relative w-24 h-16 sm:w-32 sm:h-20 rounded-xl overflow-hidden bg-[#0d1424]/92 border shadow-lg ${
-                        classroomData.spotlightUserId === part.userId
-                          ? 'border-amber-400'
-                          : hasLiveVideo
-                          ? 'border-blue-400/70'
-                          : 'border-white/15'
-                      } ${isTeacher ? 'cursor-pointer' : ''}`}
-                    >
-                      {hasLiveVideo && peer?.stream ? (
-                        <MediaVideo
-                          stream={peer.stream}
-                          audioOutputDevice={media.audioOutputDevice}
-                          className="w-full h-full"
-                        />
-                      ) : (
-                        <AvatarStage
-                          name={part.displayName || 'Student'}
-                          photoURL={part.photoURL}
-                          compact
-                        />
-                      )}
-                      <div className="absolute top-1 left-1 flex items-center gap-1">
-                        <span className="w-2 h-2 rounded-full bg-emerald-400 shadow" />
-                        {part.isHandRaised ? (
-                          <Hand className="w-3 h-3 text-amber-300 drop-shadow" />
-                        ) : null}
-                      </div>
-                      <div className="absolute bottom-1 left-1.5 right-1.5 flex items-center justify-between gap-1">
-                        <span className="px-1.5 py-0.5 rounded bg-black/65 text-[9px] font-semibold truncate text-white">
-                          {part.displayName || 'Student'}
-                        </span>
-                        {part.isMuted ? (
-                          <MicOff className="w-3 h-3 text-rose-400 shrink-0" />
-                        ) : (
-                          <Mic className="w-3 h-3 text-emerald-400 shrink-0" />
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            );
-          })()}
-
-          {/* BOTTOM-EDGE INVISIBLE SWIPE-UP ZONE (Scoped inside stage; hidden in portrait split mode) */}
-          {!isPortraitSplitOpen ? (
-            <div
-              onPointerDown={handleBarPointerDown}
-              onPointerMove={handleBarPointerMove}
-              onPointerUp={handleBarPointerUp}
-              onPointerCancel={handleBarPointerUp}
-              className="absolute bottom-0 inset-x-0 h-5 z-20"
-              style={{ touchAction: 'none' }}
-            />
-          ) : null}
-
           {/* Teacher-Only Rolling Live DVR Bar (Students use the integrated YouTube-style scrubber inside LiveStudentDock!) */}
           {isTeacher && (
             <LiveDvrBar
@@ -7423,13 +7321,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             />
           )}
 
-          {/* FLOATING AUTO-HIDING BOTTOM CONTROL DOCK (Scoped inside stage; hidden in portrait split mode so drawer input is 100% unobstructed!) */}
+          {/* FLOATING AUTO-HIDING BOTTOM CONTROL DOCK (No swipe-up gestures; dedicated teacher & student bars) */}
           <footer
             data-no-autohide
-            onPointerDown={handleBarPointerDown}
-            onPointerMove={handleBarPointerMove}
-            onPointerUp={handleBarPointerUp}
-            onPointerCancel={handleBarPointerUp}
             className={`absolute bottom-0 inset-x-0 pb-safe px-2 sm:px-3.5 pb-2 sm:pb-2.5 pt-2 z-30 transition-all duration-150 items-center justify-center pointer-events-none ${
               isPortraitSplitOpen
                 ? 'hidden'
@@ -7437,7 +7331,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 ? 'flex translate-y-0 opacity-100'
                 : 'flex translate-y-full opacity-0'
             }`}
-            style={{ touchAction: 'none' }}
           >
             {!isTeacher ? (
               <LiveStudentDock
@@ -7453,10 +7346,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 resumePromptMs={dvrResumePromptMs}
                 teacherAudioMuted={teacherAudioMuted}
                 teacherAudioVolume={teacherAudioVolume}
-                canControlOwnMic={canControlOwnMic}
-                micEnabled={media.microphoneEnabled}
-                canControlOwnCamera={canControlOwnCamera}
-                cameraEnabled={media.cameraEnabled}
                 isHandRaised={isHandRaised}
                 activeDrawer={activeDrawer}
                 chatMinimized={chatMinimized}
@@ -7488,11 +7377,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                     return next;
                   });
                 }}
-                onToggleMic={media.toggleMicrophone}
-                onToggleCamera={media.toggleCamera}
                 onToggleHand={handleToggleHand}
                 onToggleChat={() => {
-                  setDockGroupOpen(null);
                   if (activeDrawer === 'chat' && !chatMinimized) {
                     setActiveDrawer(null);
                   } else {
@@ -7501,103 +7387,179 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   }
                 }}
                 onToggleDoubts={() => {
-                  setDockGroupOpen(null);
                   setActiveDrawer(activeDrawer === 'qa' ? null : 'qa');
                 }}
                 onTogglePolls={() => {
-                  setDockGroupOpen(null);
                   setActiveDrawer(activeDrawer === 'polls' ? null : 'polls');
                 }}
                 onOpenReactions={() => {
-                  setDockGroupOpen(null);
                   setIsReactionsOpen(true);
                 }}
                 onOpenSettings={() => {
-                  setDockGroupOpen(null);
                   setIsSettingsOpen(true);
                 }}
               />
             ) : (
-              <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 rounded-2xl bg-[#080f1e]/92 border border-white/15 shadow-[0_12px_36px_rgba(0,0,0,0.55)]">
-                {/* Mic (Teacher) */}
-                {canControlOwnMic ? (
-                  <button
-                    type="button"
-                    onClick={media.toggleMicrophone}
-                    aria-label={media.microphoneEnabled ? 'Mute microphone' : 'Unmute microphone'}
-                    className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
-                      media.microphoneEnabled
-                        ? 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
-                        : 'bg-rose-600 hover:bg-rose-500 text-white'
-                    }`}
-                  >
-                    {media.microphoneEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-                  </button>
-                ) : null}
-
-                {/* Camera (Teacher) */}
-                {canControlOwnCamera ? (
-                  <button
-                    type="button"
-                    onClick={media.toggleCamera}
-                    aria-label={media.cameraEnabled ? 'Turn off camera' : 'Turn on camera'}
-                    className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
-                      media.cameraEnabled
-                        ? 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
-                        : 'bg-rose-600 hover:bg-rose-500 text-white'
-                    }`}
-                  >
-                    {media.cameraEnabled ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
-                  </button>
-                ) : null}
-
-                {/* Grouped TEACH button */}
+              /* Dedicated Single-Row Professional Teacher Toolbar (Zero swipe-up panel, every tool 1-tap!) */
+              <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 max-w-full overflow-x-auto scrollbar-none rounded-2xl bg-[#080f1e]/94 border border-white/15 shadow-[0_12px_36px_rgba(0,0,0,0.55)]">
+                {/* Mic (with live speech activity ring so teacher immediately verifies audio capture) */}
                 <button
                   type="button"
-                  onClick={() => setDockGroupOpen((g) => (g === 'teach' ? null : 'teach'))}
-                  aria-label="Teaching tools"
-                  title="Teach & Share"
-                  className={`h-9 sm:h-10 px-3 rounded-full flex items-center gap-1.5 text-xs font-bold transition-all active:scale-95 cursor-pointer ${
-                    dockGroupOpen === 'teach' || recordingStatus === 'RECORDING'
+                  onClick={media.toggleMicrophone}
+                  aria-label={media.microphoneEnabled ? 'Mute microphone' : 'Unmute microphone'}
+                  title={
+                    !media.canPublishAudio
+                      ? 'Sign in again as Teacher to enable microphone'
+                      : media.microphoneEnabled
+                      ? media.localAudioLevel > 8
+                        ? 'Mic Active (Voice Detected) — Tap to Mute'
+                        : 'Mute Mic'
+                      : 'Unmute Mic'
+                  }
+                  className={`relative shrink-0 w-9 h-9 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+                    !media.canPublishAudio
+                      ? 'bg-amber-600/80 hover:bg-amber-500 text-white ring-2 ring-amber-300/60'
+                      : media.microphoneEnabled
+                      ? media.localAudioLevel > 8
+                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white ring-2 ring-emerald-300/80 shadow-[0_0_14px_rgba(16,185,129,0.55)]'
+                        : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+                      : 'bg-rose-600 hover:bg-rose-500 text-white'
+                  }`}
+                >
+                  {media.microphoneEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+                  {media.microphoneEnabled && media.localAudioLevel > 8 ? (
+                    <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-300 border border-[#080f1e]" />
+                  ) : null}
+                </button>
+
+                {/* Camera */}
+                <button
+                  type="button"
+                  onClick={media.toggleCamera}
+                  aria-label={media.cameraEnabled ? 'Turn off camera' : 'Turn on camera'}
+                  title={media.cameraEnabled ? 'Camera Off' : 'Camera On'}
+                  className={`shrink-0 w-9 h-9 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+                    media.cameraEnabled
+                      ? 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+                      : 'bg-rose-600 hover:bg-rose-500 text-white'
+                  }`}
+                >
+                  {media.cameraEnabled ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
+                </button>
+
+                {/* Whiteboard */}
+                <button
+                  type="button"
+                  onClick={() => handleSwitchTeachingMode(teachingMode === 'whiteboard' ? 'camera' : 'whiteboard')}
+                  aria-label="Toggle whiteboard"
+                  title={teachingMode === 'whiteboard' ? 'Switch to Camera' : 'Open Whiteboard'}
+                  className={`shrink-0 h-9 px-2.5 rounded-full flex items-center gap-1.5 text-[11px] font-bold transition-all active:scale-95 cursor-pointer ${
+                    teachingMode === 'whiteboard'
                       ? 'bg-blue-600 text-white'
                       : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
                   }`}
                 >
-                  {recordingStatus === 'RECORDING' ? (
-                    <span className="w-2 h-2 rounded-full bg-rose-400 animate-pulse" />
-                  ) : (
-                    <PenTool className="w-3.5 h-3.5" />
-                  )}
-                  <span className="hidden sm:inline">Teach</span>
+                  <PenTool className="w-3.5 h-3.5" />
+                  <span className="hidden lg:inline">Board</span>
                 </button>
 
+                {/* Screen Share */}
                 <button
                   type="button"
-                  onClick={() => {
-                    setDockGroupOpen(null);
-                    setIsStageControlOpen(true);
-                  }}
-                  aria-label="Stage and DVR control"
-                  title="Stage Control"
-                  className={`h-9 sm:h-10 px-3 rounded-full flex items-center gap-1.5 text-xs font-bold transition-all active:scale-95 cursor-pointer ${
-                    isStageControlOpen ||
-                    classroomData.spotlightUserId ||
-                    (classroomData.stageLayout && classroomData.stageLayout !== 'teacher')
-                      ? 'bg-amber-500 text-slate-950'
+                  onClick={media.toggleScreenShare}
+                  aria-label={media.screenShareEnabled ? 'Stop screen share' : 'Share screen'}
+                  title={media.screenShareEnabled ? 'Stop Sharing' : 'Share Screen'}
+                  className={`shrink-0 w-9 h-9 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+                    media.screenShareEnabled
+                      ? 'bg-blue-600 text-white'
                       : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
                   }`}
                 >
-                  <Star className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Stage</span>
+                  <Monitor className="w-4 h-4" />
                 </button>
 
-                <div className="w-px h-5 bg-white/15 mx-0.5" />
+                {/* Record */}
+                <button
+                  type="button"
+                  onClick={handleToggleRecording}
+                  aria-label={recordingStatus === 'RECORDING' ? 'Stop recording' : 'Start recording'}
+                  title={recordingStatus === 'RECORDING' ? `Stop REC (${formatDuration(recordingSeconds)})` : 'Record Class'}
+                  className={`shrink-0 h-9 px-2.5 rounded-full flex items-center gap-1 text-[11px] font-bold transition-all active:scale-95 cursor-pointer ${
+                    recordingStatus === 'RECORDING'
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+                  }`}
+                >
+                  {recordingStatus === 'RECORDING' ? (
+                    <>
+                      <Square className="w-3 h-3 fill-current" />
+                      <span className="tabular-nums">{formatDuration(recordingSeconds)}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Circle className="w-3.5 h-3.5 text-rose-400 fill-rose-400" />
+                      <span className="hidden xl:inline">Rec</span>
+                    </>
+                  )}
+                </button>
 
-                {/* Dedicated Poll Button (Teacher) */}
+                <div className="shrink-0 w-px h-5 bg-white/15 mx-0.5" />
+
+                {/* Chat */}
                 <button
                   type="button"
                   onClick={() => {
-                    setDockGroupOpen(null);
+                    if (activeDrawer === 'chat' && !chatMinimized) {
+                      setActiveDrawer(null);
+                    } else {
+                      setChatMinimized(false);
+                      setActiveDrawer('chat');
+                    }
+                  }}
+                  aria-label="Open chat"
+                  title="Class Chat"
+                  className={`relative shrink-0 h-9 px-2.5 rounded-full flex items-center gap-1 text-[11px] font-bold transition-all active:scale-95 cursor-pointer ${
+                    activeDrawer === 'chat' && !chatMinimized
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+                  }`}
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Chat</span>
+                  {unreadChatCount > 0 ? (
+                    <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold flex items-center justify-center">
+                      {unreadChatCount > 99 ? '99+' : unreadChatCount}
+                    </span>
+                  ) : null}
+                </button>
+
+                {/* Doubts */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveDrawer(activeDrawer === 'qa' ? null : 'qa');
+                  }}
+                  aria-label="Open doubts"
+                  title="Student Doubts"
+                  className={`relative shrink-0 h-9 px-2.5 rounded-full flex items-center gap-1 text-[11px] font-bold transition-all active:scale-95 cursor-pointer ${
+                    activeDrawer === 'qa'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+                  }`}
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Doubts</span>
+                  {pendingQuestions.length > 0 ? (
+                    <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-amber-400 text-slate-950 text-[9px] font-black flex items-center justify-center">
+                      {pendingQuestions.length > 99 ? '99+' : pendingQuestions.length}
+                    </span>
+                  ) : null}
+                </button>
+
+                {/* Polls */}
+                <button
+                  type="button"
+                  onClick={() => {
                     if (activeDrawer === 'polls') {
                       setActiveDrawer(null);
                     } else {
@@ -7609,65 +7571,18 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                     }
                   }}
                   aria-label="Open polls"
-                  title="Launch or manage polls"
-                  className={`relative h-9 sm:h-10 px-3 rounded-full flex items-center gap-1.5 text-xs font-bold transition-all active:scale-95 cursor-pointer ${
+                  title="Live Polls"
+                  className={`relative shrink-0 h-9 px-2.5 rounded-full flex items-center gap-1 text-[11px] font-bold transition-all active:scale-95 cursor-pointer ${
                     activeDrawer === 'polls' || activePollsCount > 0
-                      ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-900/40'
+                      ? 'bg-indigo-600 text-white'
                       : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
                   }`}
                 >
                   <BarChart2 className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Poll</span>
+                  <span className="hidden md:inline">Poll</span>
                   {activePollsCount > 0 ? (
-                    <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-emerald-500 text-slate-950 text-[9px] font-black flex items-center justify-center">
+                    <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-emerald-400 text-slate-950 text-[9px] font-black flex items-center justify-center">
                       {activePollsCount}
-                    </span>
-                  ) : null}
-                </button>
-
-                {/* Grouped CLASSROOM button (Polls, Q&A, People, Files) */}
-                <button
-                  type="button"
-                  onClick={() => setDockGroupOpen((g) => (g === 'classroom' ? null : 'classroom'))}
-                  aria-label="Classroom tools"
-                  title="Classroom features"
-                  className={`relative h-9 sm:h-10 px-3 rounded-full flex items-center gap-1.5 text-xs font-bold transition-all active:scale-95 cursor-pointer ${
-                    dockGroupOpen === 'classroom'
-                      ? 'bg-blue-600 text-white'
-                      : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
-                  }`}
-                >
-                  <LayoutGrid className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Classroom</span>
-                  {pendingQuestions.length > 0 ? (
-                    <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-[#0b1325]" />
-                  ) : null}
-                </button>
-
-                {/* Chat Shortcut */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDockGroupOpen(null);
-                    if (activeDrawer === 'chat' && !chatMinimized) {
-                      setActiveDrawer(null);
-                    } else {
-                      setChatMinimized(false);
-                      setActiveDrawer('chat');
-                    }
-                  }}
-                  aria-label="Open chat"
-                  title="Chat"
-                  className={`relative w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
-                    activeDrawer === 'chat' && !chatMinimized
-                      ? 'bg-blue-600 text-white'
-                      : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
-                  }`}
-                >
-                  <MessageSquare className="w-4 h-4" />
-                  {unreadChatCount > 0 ? (
-                    <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold flex items-center justify-center">
-                      {unreadChatCount > 99 ? '99+' : unreadChatCount}
                     </span>
                   ) : null}
                 </button>
@@ -7675,13 +7590,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 {/* Reactions */}
                 <button
                   type="button"
-                  onClick={() => {
-                    setDockGroupOpen(null);
-                    setIsReactionsOpen(true);
-                  }}
-                  aria-label="Send reaction"
-                  title={classroomData.reactionsEnabled === false ? 'Reactions paused' : 'React'}
-                  className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+                  onClick={() => setIsReactionsOpen(true)}
+                  aria-label="Reactions and feedback"
+                  title={classroomData.reactionsEnabled === false ? 'Reactions paused' : 'Reactions & Feedback'}
+                  className={`shrink-0 w-9 h-9 rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
                     classroomData.reactionsEnabled === false
                       ? 'bg-white/[0.04] text-slate-500 border border-white/10'
                       : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
@@ -7690,18 +7602,31 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   <SmilePlus className="w-4 h-4" />
                 </button>
 
-                {/* Settings & More */}
+                {/* Participants & Attendance (Teacher Only) */}
                 <button
                   type="button"
-                  onClick={() => {
-                    setDockGroupOpen(null);
-                    setIsControlSheetOpen(true);
-                  }}
-                  aria-label="More classroom controls"
-                  title="Settings & More"
-                  className="relative w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/[0.14] hover:bg-white/[0.22] text-white flex items-center justify-center transition-all active:scale-95 cursor-pointer"
+                  onClick={() => setActiveDrawer(activeDrawer === 'participants' ? null : 'participants')}
+                  aria-label="Participants and attendance"
+                  title="Participants & Attendance"
+                  className={`shrink-0 h-9 px-2.5 rounded-full flex items-center gap-1 text-[11px] font-bold tabular-nums transition-all active:scale-95 cursor-pointer ${
+                    activeDrawer === 'participants'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-white/[0.12] hover:bg-white/[0.2] text-white'
+                  }`}
                 >
-                  <MoreHorizontal className="w-4 h-4" />
+                  <Users className="w-3.5 h-3.5" />
+                  <span>{participantCount}</span>
+                </button>
+
+                {/* Settings */}
+                <button
+                  type="button"
+                  onClick={() => setIsSettingsOpen(true)}
+                  aria-label="Classroom settings"
+                  title="Settings"
+                  className="shrink-0 w-9 h-9 rounded-full bg-white/[0.12] hover:bg-white/[0.2] text-white flex items-center justify-center transition-all active:scale-95 cursor-pointer"
+                >
+                  <Settings className="w-4 h-4" />
                 </button>
               </div>
             )}
@@ -7716,13 +7641,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           >
             {/* Clean 4-tab switcher header (File & Shrink buttons removed for maximum clarity) */}
             <div className="px-2.5 pt-2.5 pb-2 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0 bg-[#080e1a]">
-              <div className="grid grid-cols-4 gap-1 flex-1 min-w-0 p-0.5 rounded-xl bg-black/40 border border-white/[0.06]">
+              <div className={`grid gap-1 flex-1 min-w-0 p-0.5 rounded-xl bg-black/40 border border-white/[0.06] ${isTeacher ? 'grid-cols-4' : 'grid-cols-3'}`}>
                 {(
                   [
                     { id: 'chat' as DrawerTab, label: 'Chat', badge: unreadChatCount },
                     { id: 'qa' as DrawerTab, label: 'Doubts', badge: pendingQuestions.length },
                     { id: 'polls' as DrawerTab, label: 'Polls', badge: activePollsCount },
-                    { id: 'participants' as DrawerTab, label: 'People', badge: participantCount },
+                    ...(isTeacher ? [{ id: 'participants' as DrawerTab, label: 'People', badge: participantCount }] : []),
                   ]
                 ).map((tab) => {
                   const isActive = activeDrawer === tab.id;
@@ -7778,13 +7703,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             className="flex-1 min-h-0 w-full bg-[#0a1120] border-t border-white/12 flex flex-col overflow-hidden z-30 pb-safe"
           >
             <div className="px-2.5 pt-2 pb-1.5 border-b border-white/[0.08] flex items-center justify-between shrink-0 gap-2 bg-[#080e1a]">
-              <div className="grid grid-cols-4 gap-1 flex-1 min-w-0 p-0.5 rounded-xl bg-black/40 border border-white/[0.06]">
+              <div className={`grid gap-1 flex-1 min-w-0 p-0.5 rounded-xl bg-black/40 border border-white/[0.06] ${isTeacher ? 'grid-cols-4' : 'grid-cols-3'}`}>
                 {(
                   [
                     { id: 'chat' as DrawerTab, label: 'Chat', badge: unreadChatCount },
                     { id: 'qa' as DrawerTab, label: 'Doubts', badge: pendingQuestions.length },
                     { id: 'polls' as DrawerTab, label: 'Polls', badge: activePollsCount },
-                    { id: 'participants' as DrawerTab, label: 'People', badge: participantCount },
+                    ...(isTeacher ? [{ id: 'participants' as DrawerTab, label: 'People', badge: participantCount }] : []),
                   ]
                 ).map((tab) => {
                   const isActive = activeDrawer === tab.id;
@@ -7844,228 +7769,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         />
       ) : null}
 
-      {/* GROUPED POPOVER MENUS ABOVE BOTTOM DOCK */}
-      {dockGroupOpen ? (
-        <div
-          data-no-autohide
-          className="fixed inset-0 z-[55]"
-          onClick={() => setDockGroupOpen(null)}
-        >
-          <div
-            className="fixed bottom-16 left-1/2 -translate-x-1/2 w-[310px] max-w-[92vw] rounded-3xl bg-[#0b1325] border border-white/15 shadow-2xl p-3 space-y-2"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between px-1">
-              <span className="text-xs font-bold uppercase tracking-wider text-blue-300">
-                {dockGroupOpen === 'teach' ? 'Teach & Share' : 'Classroom'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setDockGroupOpen(null)}
-                className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            {dockGroupOpen === 'teach' && isTeacher ? (
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleSwitchTeachingMode('camera');
-                    setDockGroupOpen(null);
-                  }}
-                  className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-[11px] font-semibold ${
-                    teachingMode === 'camera'
-                      ? 'bg-blue-600/35 border-blue-400 text-white'
-                      : 'bg-white/[0.06] border-white/10 text-slate-100 hover:bg-white/[0.12]'
-                  }`}
-                >
-                  <Video className="w-4 h-4" />
-                  <span>Camera</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleSwitchTeachingMode('whiteboard');
-                    setDockGroupOpen(null);
-                  }}
-                  className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-[11px] font-semibold ${
-                    teachingMode === 'whiteboard'
-                      ? 'bg-blue-600/35 border-blue-400 text-white'
-                      : 'bg-white/[0.06] border-white/10 text-slate-100 hover:bg-white/[0.12]'
-                  }`}
-                >
-                  <PenTool className="w-4 h-4" />
-                  <span>Board</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDockGroupOpen(null);
-                    liveFileInputRef.current?.click();
-                  }}
-                  className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-100"
-                >
-                  <ImagePlus className="w-4 h-4 text-sky-300" />
-                  <span>Add File</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleToggleRecording();
-                    setDockGroupOpen(null);
-                  }}
-                  className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-[11px] font-semibold ${
-                    recordingStatus === 'RECORDING'
-                      ? 'bg-rose-600/35 border-rose-400 text-rose-100'
-                      : 'bg-white/[0.06] border-white/10 text-slate-100 hover:bg-white/[0.12]'
-                  }`}
-                >
-                  {recordingStatus === 'RECORDING' ? (
-                    <Square className="w-4 h-4 fill-current" />
-                  ) : (
-                    <Circle className="w-4 h-4 text-rose-400 fill-rose-400" />
-                  )}
-                  <span>{recordingStatus === 'RECORDING' ? 'Stop Rec' : 'Record'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleTogglePauseClass();
-                    setDockGroupOpen(null);
-                  }}
-                  className={`flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl border text-[11px] font-semibold ${
-                    classroomData.isPaused
-                      ? 'bg-amber-500/30 border-amber-400 text-amber-100'
-                      : 'bg-white/[0.06] border-white/10 text-slate-100 hover:bg-white/[0.12]'
-                  }`}
-                >
-                  {classroomData.isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
-                  <span>{classroomData.isPaused ? 'Resume' : 'Pause'}</span>
-                </button>
-              </div>
-            ) : (
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveDrawer('qa');
-                    setDockGroupOpen(null);
-                  }}
-                  className="relative flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-100"
-                >
-                  <HelpCircle className="w-4 h-4 text-amber-300" />
-                  <span>Q&amp;A</span>
-                  {isTeacher && pendingQuestions.length > 0 ? (
-                    <span className="absolute top-1 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold flex items-center justify-center">
-                      {pendingQuestions.length}
-                    </span>
-                  ) : null}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveDrawer('participants');
-                    setDockGroupOpen(null);
-                  }}
-                  className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-100"
-                >
-                  <Users className="w-4 h-4 text-emerald-300" />
-                  <span>People ({participantCount})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveDrawer('resources');
-                    setDockGroupOpen(null);
-                  }}
-                  className="flex flex-col items-center justify-center gap-1 py-2.5 px-2 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] font-semibold text-slate-100"
-                >
-                  <FolderDown className="w-4 h-4 text-sky-300" />
-                  <span>Files ({resources.length})</span>
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      ) : null}
-
-      {/* Teacher Stage & Live DVR Control Panel */}
-      {isTeacher && (
-        <StageControlPanel
-          isOpen={isStageControlOpen}
-          onClose={() => setIsStageControlOpen(false)}
-          teachingMode={teachingMode}
-          stageLayout={(classroomData.stageLayout as StageLayoutMode) || 'teacher'}
-          stageLocked={Boolean(classroomData.stageLocked)}
-          dvrEnabled={classroomData.dvrEnabled !== false}
-          isClassPaused={Boolean(classroomData.isPaused)}
-          spotlightUserId={classroomData.spotlightUserId}
-          spotlightUserName={classroomData.spotlightUserName}
-          participants={onlineParticipants}
-          currentUid={currentUid}
-          onSwitchTeachingMode={handleSwitchTeachingMode}
-          onChangeStageLayout={handleChangeStageLayout}
-          onToggleStageLock={handleToggleStageLock}
-          onToggleDvrEnabled={handleToggleDvrEnabled}
-          onTogglePauseClass={handleTogglePauseClass}
-          onSpotlightParticipant={handleSpotlightParticipant}
-          onClearSpotlight={handleClearSpotlight}
-          onToggleParticipantMic={handleToggleParticipantMic}
-          onToggleParticipantCamera={handleToggleParticipantCamera}
-          onMuteAllStudents={handleMuteAll}
-          onLowerAllHands={handleLowerAllHands}
-        />
-      )}
-
-      {/* SWIPE-UP EXPANDED CONTROL SHEET (Clean, zero repetition) */}
-      <LiveControlSheet
-        isOpen={isControlSheetOpen}
-        onClose={() => setIsControlSheetOpen(false)}
-        isTeacher={isTeacher}
-        canControlOwnCamera={canControlOwnCamera}
-        cameraEnabled={media.cameraEnabled}
-        cameraFacingMode={media.cameraFacingMode}
-        canSwitchCamera={media.canSwitchCamera}
-        isSwitchingCamera={media.isSwitchingCamera}
-        screenShareEnabled={media.screenShareEnabled}
-        hasRemoteScreenShare={Boolean(remoteScreenPeer)}
-        viewingSharedScreen={viewingSharedScreen}
-        videoQuality={media.videoQuality}
-        connectionState={media.connectionState}
-        pendingQuestionsCount={pendingQuestions.length}
-        participantCount={participantCount}
-        isFullscreen={isFullscreen}
-        isRecording={recordingStatus === 'RECORDING'}
-        onToggleCamera={media.toggleCamera}
-        onSwitchCamera={media.switchCamera}
-        onCycleVideoQuality={handleCycleVideoQuality}
-        onOpenParticipants={() => setActiveDrawer('participants')}
-        onOpenQA={() => setActiveDrawer('qa')}
-        onOpenPolls={() => setActiveDrawer('polls')}
-        onToggleScreenShare={media.toggleScreenShare}
-        onToggleViewSharedScreen={() => setViewingSharedScreen((v) => !v)}
-        onOpenResources={() => setActiveDrawer('resources')}
-        onOpenSettings={() => setIsSettingsOpen(true)}
-        onOpenConnectionInfo={() => setIsConnectionInfoOpen(true)}
-        onToggleFullscreen={handleToggleFullscreen}
-        onToggleRecording={isTeacher ? handleToggleRecording : undefined}
-        onEndClass={isTeacher ? () => setIsEndConfirmOpen(true) : undefined}
-        isPaused={Boolean(classroomData.isPaused)}
-        entryLocked={Boolean(classroomData.entryLocked)}
-        chatEnabled={!classroomData.chatDisabled}
-        reactionsEnabled={classroomData.reactionsEnabled !== false}
-        questionsEnabled={classroomData.questionsEnabled !== false}
-        onTogglePauseClass={isTeacher ? handleTogglePauseClass : undefined}
-        onToggleEntryLock={isTeacher ? handleToggleEntryLock : undefined}
-        onToggleChatEnabled={isTeacher ? handleToggleChatEnabled : undefined}
-        onToggleReactionsEnabled={isTeacher ? handleToggleReactionsEnabled : undefined}
-        onToggleQuestionsEnabled={isTeacher ? handleToggleQuestionsEnabled : undefined}
-      />
-
-      {/* REACTIONS PICKER SHEET (with Teacher Understanding Feedback Summary) */}
+      {/* REACTIONS PICKER SHEET (with Teacher Understanding Feedback Summary — exact 5 reactions) */}
       {isReactionsOpen ? (
         <div className="fixed inset-0 z-[80] flex items-end sm:items-center justify-center p-4" data-no-autohide>
           <div className="absolute inset-0 bg-black/55" onClick={() => setIsReactionsOpen(false)} />
@@ -8089,31 +7793,22 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 <p className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
                   Understanding Feedback
                 </p>
-                <div className="grid grid-cols-3 gap-2 text-center">
-                  <div className="p-2 rounded-xl bg-emerald-500/15 border border-emerald-400/25">
-                    <div className="text-lg font-bold text-emerald-200 tabular-nums">
-                      {reactionCountsSession['💡'] || 0}
+                <div className="grid grid-cols-5 gap-1.5 text-center">
+                  {REACTION_OPTIONS.map((opt) => (
+                    <div key={opt.emoji} className="p-1.5 rounded-xl bg-white/[0.06] border border-white/10">
+                      <div className="text-base font-bold text-white tabular-nums">
+                        {reactionCountsSession[opt.emoji] || 0}
+                      </div>
+                      <div className="text-sm leading-none mt-0.5">{opt.emoji}</div>
+                      <div className="text-[8.5px] text-slate-300 truncate mt-0.5">{opt.label}</div>
                     </div>
-                    <div className="text-[10px] text-emerald-100/80">💡 Understood</div>
-                  </div>
-                  <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-400/25">
-                    <div className="text-lg font-bold text-amber-200 tabular-nums">
-                      {reactionCountsSession['❓'] || 0}
-                    </div>
-                    <div className="text-[10px] text-amber-100/80">❓ Confused</div>
-                  </div>
-                  <div className="p-2 rounded-xl bg-blue-500/15 border border-blue-400/25">
-                    <div className="text-lg font-bold text-blue-200 tabular-nums">
-                      {reactionCountsSession['👍'] || 0}
-                    </div>
-                    <div className="text-[10px] text-blue-100/80">👍 Like</div>
-                  </div>
+                  ))}
                 </div>
                 <div className="flex items-center gap-2 pt-0.5">
                   <button
                     type="button"
                     onClick={handleToggleReactionsEnabled}
-                    className={`flex-1 h-8 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 ${
+                    className={`flex-1 h-8 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
                       classroomData.reactionsEnabled === false
                         ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
                         : 'bg-white/[0.06] border-white/10 text-slate-200'
@@ -8132,7 +7827,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   <button
                     type="button"
                     onClick={handleClearReactions}
-                    className="h-8 px-3 rounded-xl bg-rose-500/20 border border-rose-400/35 text-rose-200 text-[11px] font-semibold"
+                    className="h-8 px-3 rounded-xl bg-rose-500/20 border border-rose-400/35 text-rose-200 text-[11px] font-semibold cursor-pointer"
                   >
                     Clear
                   </button>
@@ -8144,7 +7839,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               </p>
             ) : null}
 
-            <div className="grid grid-cols-4 gap-2">
+            <div className="grid grid-cols-5 gap-2">
               {REACTION_OPTIONS.map((r) => (
                 <button
                   key={r.label}
@@ -8154,7 +7849,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   className="min-h-[68px] rounded-2xl bg-white/[0.06] hover:bg-white/[0.14] disabled:opacity-35 disabled:pointer-events-none border border-white/[0.08] flex flex-col items-center justify-center gap-1 transition-transform active:scale-95 cursor-pointer"
                 >
                   <span className="text-2xl leading-none">{r.emoji}</span>
-                  <span className="text-[10px] font-medium text-slate-200">{r.label}</span>
+                  <span className="text-[9px] font-medium text-slate-200 text-center leading-tight px-0.5">{r.label}</span>
                 </button>
               ))}
             </div>
@@ -8275,9 +7970,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                       className="w-full h-9 px-3 rounded-xl bg-white/[0.06] border border-white/15 text-xs text-white focus:outline-none focus:border-blue-400"
                     >
                       <option value="default" className="bg-[#0e1627]">Default Speaker</option>
-                      {media.devices.audioOutputs.map((d) => (
-                        <option key={d.deviceId} value={d.deviceId} className="bg-[#0e1627]">
-                          {d.label || `Speaker ${d.deviceId.slice(0, 6)}`}
+                      {media.devices.audioOutputs.map((d, idx) => (
+                        <option key={`${d.deviceId || 'out'}-${idx}`} value={d.deviceId} className="bg-[#0e1627]">
+                          {d.label || `Speaker ${(d.deviceId || String(idx + 1)).slice(0, 6)}`}
                         </option>
                       ))}
                     </select>
@@ -8308,12 +8003,104 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   onChange={(e) => void media.setAudioInput(e.target.value)}
                   className="w-full h-9 px-3 rounded-xl bg-white/[0.06] border border-white/15 text-xs text-white focus:outline-none focus:border-blue-400"
                 >
-                  {media.devices.audioInputs.map((d) => (
-                    <option key={d.deviceId} value={d.deviceId} className="bg-[#0e1627]">
-                      {d.label || `Microphone ${d.deviceId.slice(0, 6)}`}
+                  {media.devices.audioInputs.map((d, idx) => (
+                    <option key={`${d.deviceId || 'in'}-${idx}`} value={d.deviceId} className="bg-[#0e1627]">
+                      {d.label || `Microphone ${(d.deviceId || String(idx + 1)).slice(0, 6)}`}
                     </option>
                   ))}
                 </select>
+              </div>
+            ) : null}
+            {isTeacher ? (
+              <div className="space-y-2 pt-2 border-t border-white/10">
+                <label className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-sky-300" /> Classroom Controls
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={handleToggleChatEnabled}
+                    className={`h-10 px-2.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                      classroomData.chatDisabled
+                        ? 'bg-rose-500/20 border-rose-400/40 text-rose-200'
+                        : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                    }`}
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    {classroomData.chatDisabled ? 'Chat Off' : 'Chat On'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleQuestionsEnabled}
+                    className={`h-10 px-2.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                      classroomData.questionsEnabled === false
+                        ? 'bg-rose-500/20 border-rose-400/40 text-rose-200'
+                        : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                    }`}
+                  >
+                    <HelpCircle className="w-3.5 h-3.5" />
+                    {classroomData.questionsEnabled === false ? 'Doubts Off' : 'Doubts On'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleReactionsEnabled}
+                    className={`h-10 px-2.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                      classroomData.reactionsEnabled === false
+                        ? 'bg-rose-500/20 border-rose-400/40 text-rose-200'
+                        : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                    }`}
+                  >
+                    <SmilePlus className="w-3.5 h-3.5" />
+                    {classroomData.reactionsEnabled === false ? 'React Off' : 'React On'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleTogglePauseClass}
+                    className={`h-10 px-2.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                      classroomData.isPaused
+                        ? 'bg-amber-500/25 border-amber-400/45 text-amber-100'
+                        : 'bg-white/[0.06] border-white/10 text-slate-200'
+                    }`}
+                  >
+                    {classroomData.isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                    {classroomData.isPaused ? 'Resume Class' : 'Pause Class'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleEntryLock}
+                    className={`h-10 px-2.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                      classroomData.entryLocked
+                        ? 'bg-amber-500/25 border-amber-400/45 text-amber-100'
+                        : 'bg-white/[0.06] border-white/10 text-slate-200'
+                    }`}
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    {classroomData.entryLocked ? 'Entry Locked' : 'Entry Open'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleDvrEnabled}
+                    className={`h-10 px-2.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                      classroomData.dvrEnabled === false
+                        ? 'bg-white/[0.06] border-white/10 text-slate-300'
+                        : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                    }`}
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    {classroomData.dvrEnabled === false ? 'Rewind Off' : 'Rewind On'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsSettingsOpen(false);
+                      setIsEndConfirmOpen(true);
+                    }}
+                    className="h-10 px-2.5 rounded-xl bg-rose-600/85 hover:bg-rose-500 border border-rose-400/40 text-white text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer col-span-2"
+                  >
+                    <PhoneOff className="w-3.5 h-3.5" />
+                    End Class
+                  </button>
+                </div>
               </div>
             ) : null}
           </div>
@@ -8352,6 +8139,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   {media.connectionStats.packetLossPct !== null
                     ? `${media.connectionStats.packetLossPct}%`
                     : '0%'}
+                </span>
+              </div>
+              <div className="flex justify-between py-2 border-b border-white/[0.07]">
+                <span className="text-slate-400">Jitter</span>
+                <span className="font-semibold text-white tabular-nums">
+                  {media.connectionStats.jitterMs !== null && media.connectionStats.jitterMs !== undefined
+                    ? `${media.connectionStats.jitterMs} ms`
+                    : '—'}
                 </span>
               </div>
               <div className="flex justify-between py-2 border-b border-white/[0.07]">

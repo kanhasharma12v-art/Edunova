@@ -4,37 +4,18 @@ import {
   Pause,
   RotateCcw,
   RotateCw,
-  Radio,
-  Star,
-  LayoutGrid,
-  User,
-  Users,
-  Monitor,
-  PenTool,
-  Video,
-  VideoOff,
-  Mic,
-  MicOff,
   Volume2,
   VolumeX,
   Hand,
-  Lock,
-  Unlock,
   X,
   History,
-  UserMinus,
-  SkipBack,
   BookmarkCheck,
-  AlertTriangle,
   MessageSquare,
   HelpCircle,
   BarChart2,
   SmilePlus,
   Settings,
 } from 'lucide-react';
-import type { LiveParticipant, TeachingMode } from '../types';
-
-export type StageLayoutMode = 'teacher' | 'split' | 'student';
 
 export interface DvrFrameEntry {
   ts: number;
@@ -345,251 +326,6 @@ export const LiveDvrBar: React.FC<LiveDvrBarProps> = ({
   );
 };
 
-export interface StageControlPanelProps {
-  isOpen: boolean;
-  onClose: () => void;
-  teachingMode: TeachingMode;
-  stageLayout: StageLayoutMode;
-  stageLocked: boolean;
-  dvrEnabled: boolean;
-  isClassPaused: boolean;
-  spotlightUserId?: string | null;
-  spotlightUserName?: string | null;
-  participants: LiveParticipant[];
-  currentUid: string;
-  onSwitchTeachingMode: (mode: TeachingMode) => void;
-  onChangeStageLayout: (layout: StageLayoutMode) => void;
-  onToggleStageLock: () => void;
-  onToggleDvrEnabled: () => void;
-  onTogglePauseClass: () => void;
-  onSpotlightParticipant: (target: LiveParticipant) => void;
-  onClearSpotlight: () => void;
-  onToggleParticipantMic: (target: LiveParticipant) => void;
-  onToggleParticipantCamera: (target: LiveParticipant) => void;
-  onMuteAllStudents: () => void;
-  onLowerAllHands: () => void;
-}
-
-export const StageControlPanel: React.FC<StageControlPanelProps> = ({
-  isOpen,
-  onClose,
-  teachingMode,
-  stageLayout,
-  stageLocked,
-  dvrEnabled,
-  isClassPaused,
-  spotlightUserId,
-  spotlightUserName,
-  participants,
-  currentUid,
-  onSwitchTeachingMode,
-  onChangeStageLayout,
-  onToggleStageLock,
-  onToggleDvrEnabled,
-  onTogglePauseClass,
-  onSpotlightParticipant,
-  onClearSpotlight,
-  onToggleParticipantMic,
-  onToggleParticipantCamera,
-  onMuteAllStudents,
-  onLowerAllHands,
-}) => {
-  if (!isOpen) return null;
-
-  const students = participants.filter((p) => !p.removed && p.role !== 'teacher' && p.userId !== currentUid);
-  const raisedCount = students.filter((p) => p.isHandRaised).length;
-  const activeSpotlightStudent = students.find((p) => p.userId === spotlightUserId) || null;
-
-  return (
-    <div
-      data-no-autohide
-      className="fixed inset-0 z-[72] flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-[2px] p-0 sm:p-4"
-      onClick={onClose}
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full sm:max-w-lg max-h-[84dvh] bg-[#0b1325] border-t sm:border border-white/15 rounded-t-[26px] sm:rounded-3xl shadow-2xl flex flex-col overflow-hidden text-white"
-      >
-        <header className="px-4 py-3 border-b border-white/10 flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-300 flex items-center justify-center">
-              <LayoutGrid className="w-4 h-4" />
-            </div>
-            <div>
-              <h2 className="text-sm font-extrabold leading-tight">Stage &amp; Live DVR Control</h2>
-              <p className="text-[11px] text-slate-400">Synced live to every student in this class</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close stage control"
-            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </header>
-
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
-          <section className="space-y-2">
-            <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Main Stage Source</h3>
-            <div className="grid grid-cols-3 gap-2">
-              {(
-                [
-                  { id: 'camera', label: 'Camera', icon: <Video className="w-4 h-4" /> },
-                  { id: 'whiteboard', label: 'Board', icon: <PenTool className="w-4 h-4" /> },
-                  { id: 'audio-only', label: 'Audio', icon: <Mic className="w-4 h-4" /> },
-                ] as Array<{ id: TeachingMode; label: string; icon: React.ReactNode }>
-              ).map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => onSwitchTeachingMode(m.id)}
-                  className={`py-2.5 px-2 rounded-xl border text-[11px] font-bold flex flex-col items-center gap-1 cursor-pointer transition ${
-                    teachingMode === m.id
-                      ? 'bg-blue-600 border-blue-400 text-white'
-                      : 'bg-white/[0.06] border-white/10 text-slate-200 hover:bg-white/[0.12]'
-                  }`}
-                >
-                  {m.icon}
-                  <span>{m.label}</span>
-                </button>
-              ))}
-            </div>
-          </section>
-
-          <section className="space-y-2">
-            <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Stage Layout</h3>
-            <div className="grid grid-cols-3 gap-2">
-              {(
-                [
-                  { id: 'teacher', label: 'Teacher Focus', desc: 'Full stage teacher', icon: <User className="w-4 h-4" /> },
-                  { id: 'split', label: 'Split Stage', desc: 'Teacher + student', icon: <Users className="w-4 h-4" /> },
-                  { id: 'student', label: 'Student Focus', desc: 'Spotlight full stage', icon: <Star className="w-4 h-4" /> },
-                ] as Array<{ id: StageLayoutMode; label: string; desc: string; icon: React.ReactNode }>
-              ).map((l) => (
-                <button
-                  key={l.id}
-                  type="button"
-                  onClick={() => onChangeStageLayout(l.id)}
-                  className={`p-2.5 rounded-xl border text-left space-y-1 cursor-pointer transition ${
-                    stageLayout === l.id
-                      ? 'bg-amber-500/25 border-amber-400 text-amber-100'
-                      : 'bg-white/[0.05] border-white/10 text-slate-200 hover:bg-white/[0.1]'
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5 text-xs font-bold">
-                    {l.icon}
-                    <span className="truncate">{l.label}</span>
-                  </div>
-                  <p className="text-[10px] text-slate-400 leading-tight">{l.desc}</p>
-                </button>
-              ))}
-            </div>
-          </section>
-
-          <section className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={onTogglePauseClass}
-              className={`h-10 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
-                isClassPaused
-                  ? 'bg-amber-500/30 border-amber-400 text-amber-100'
-                  : 'bg-white/[0.06] border-white/10 text-slate-200 hover:bg-white/[0.12]'
-              }`}
-            >
-              {isClassPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-              <span>{isClassPaused ? 'Resume Class' : 'Pause Class'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleDvrEnabled}
-              className={`h-10 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
-                dvrEnabled
-                  ? 'bg-emerald-600/25 border-emerald-400/60 text-emerald-200'
-                  : 'bg-white/[0.06] border-white/10 text-slate-300'
-              }`}
-            >
-              <History className="w-3.5 h-3.5" />
-              <span>DVR {dvrEnabled ? 'ON' : 'OFF'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleStageLock}
-              className={`h-10 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
-                stageLocked
-                  ? 'bg-rose-600/25 border-rose-400/60 text-rose-200'
-                  : 'bg-white/[0.06] border-white/10 text-slate-200'
-              }`}
-            >
-              {stageLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-              <span>{stageLocked ? 'Stage Locked' : 'Stage Open'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onMuteAllStudents}
-              className="h-10 px-3 rounded-xl border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer text-slate-200"
-            >
-              <VolumeX className="w-3.5 h-3.5 text-rose-300" />
-              <span>Mute All</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onLowerAllHands}
-              disabled={raisedCount === 0}
-              className="h-10 px-3 rounded-xl border border-white/10 bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-40 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer text-slate-200 col-span-1 sm:col-span-2"
-            >
-              <Hand className="w-3.5 h-3.5 text-amber-300" />
-              <span>Lower Hands ({raisedCount})</span>
-            </button>
-          </section>
-
-          <section className="space-y-2">
-            <div className="flex items-center justify-between">
-              <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Connected Students ({students.length})</h3>
-            </div>
-            <p className="text-[11px] text-slate-400 rounded-xl bg-white/[0.04] border border-white/[0.08] px-3 py-2">
-              Students join in receive-only mode (no student camera or microphone). Only teachers and admins can broadcast audio/video.
-            </p>
-            <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
-              {students.length === 0 ? (
-                <p className="text-xs text-slate-500 text-center py-3">No students currently connected.</p>
-              ) : (
-                students.map((s) => (
-                  <div
-                    key={s.userId}
-                    className="rounded-xl bg-white/[0.04] border border-white/[0.08] px-3 py-2 flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0 flex items-center gap-2 flex-1">
-                      <span className="w-7 h-7 rounded-full bg-indigo-600/60 text-xs font-bold flex items-center justify-center shrink-0">
-                        {(s.displayName || 'S').charAt(0).toUpperCase()}
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold truncate">{s.displayName}</p>
-                        <p className="text-[10px] text-slate-400 flex items-center gap-1.5">
-                          {s.isHandRaised ? (
-                            <span className="text-amber-300 font-bold">Hand Raised</span>
-                          ) : (
-                            <span>{s.isOnline === false ? 'Connecting' : 'Listening'}</span>
-                          )}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </section>
-        </div>
-      </div>
-    </div>
-  );
-};
-
 export interface LiveStudentDockProps {
   dvrEnabled: boolean;
   isBehindLive: boolean;
@@ -603,10 +339,6 @@ export interface LiveStudentDockProps {
   resumePromptMs?: number | null;
   teacherAudioMuted: boolean;
   teacherAudioVolume: number;
-  canControlOwnMic: boolean;
-  micEnabled: boolean;
-  canControlOwnCamera: boolean;
-  cameraEnabled: boolean;
   isHandRaised: boolean;
   activeDrawer: string | null;
   chatMinimized: boolean;
@@ -622,8 +354,6 @@ export interface LiveStudentDockProps {
   onResumeSavedProgress?: () => void;
   onDismissResumePrompt?: () => void;
   onToggleMute: () => void;
-  onToggleMic: () => void;
-  onToggleCamera: () => void;
   onToggleHand: () => void;
   onToggleChat: () => void;
   onToggleDoubts: () => void;
@@ -650,10 +380,6 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
   resumePromptMs = null,
   teacherAudioMuted,
   teacherAudioVolume,
-  canControlOwnMic,
-  micEnabled,
-  canControlOwnCamera,
-  cameraEnabled,
   isHandRaised,
   activeDrawer,
   chatMinimized,
@@ -669,8 +395,6 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
   onResumeSavedProgress,
   onDismissResumePrompt,
   onToggleMute,
-  onToggleMic,
-  onToggleCamera,
   onToggleHand,
   onToggleChat,
   onToggleDoubts,
@@ -835,7 +559,7 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
 
       {/* Ultra-simple Single-Row Controls */}
       <div className="px-2 sm:px-3 py-1.5 flex items-center justify-between gap-1 sm:gap-2">
-        {/* Left: Playback + Audio + Optional Mic/Cam */}
+        {/* Left: Playback + Audio */}
         <div className="flex items-center gap-1 min-w-0">
           {dvrEnabled ? (
             <>

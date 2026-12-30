@@ -262,9 +262,9 @@ export const FastChatMessageList = memo<FastChatMessageListProps>(
               </p>
             </div>
           ) : (
-            messages.map((m) => (
+            messages.map((m, idx) => (
               <FastChatMessageRow
-                key={m.id}
+                key={m.id || `msg-${idx}`}
                 message={m}
                 isMine={m.senderId === currentUid}
                 isTeacher={isTeacher}

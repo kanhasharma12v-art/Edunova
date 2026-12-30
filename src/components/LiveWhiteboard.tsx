@@ -5,7 +5,6 @@ import {
   Pencil,
   Highlighter,
   Eraser,
-  Sparkles,
   Minus,
   ArrowUpRight,
   MoveHorizontal,
@@ -83,7 +82,6 @@ import {
   Magnet,
 } from 'lucide-react';
 import { doc, onSnapshot, setDoc } from 'firebase/firestore';
-import { humanizeAIText } from '../lib/humanizeText';
 import { db } from '../lib/firebase';
 import {
   InteractiveRuler,
@@ -109,6 +107,7 @@ import {
   TableAndNumberLineModal,
   StickerAndDiagramPicker,
   KeyboardShortcutsModal,
+  type CalculatorSyncState,
 } from './WhiteboardProWidgets';
 import { FloatingToolPanel } from './whiteboard/FloatingToolPanel';
 import { GeometryPanel, drawExtendedGeometry, EXTENDED_GEOMETRY_SET, GEOMETRY_TOOLS } from './whiteboard/GeometryEngine';
@@ -160,6 +159,7 @@ export interface TeacherPresenceOverlays {
   spotlight?: SpotlightState | null;
   curtain?: CurtainState | null;
   timer?: TimerSyncState | null;
+  calculator?: CalculatorSyncState | null;
   calculatorOpen?: boolean;
   graphOpen?: boolean;
   tableOpen?: boolean;
@@ -234,7 +234,6 @@ export interface LiveWhiteboardProps {
   chromeVisible?: boolean;
   forceRotated?: boolean;
   classResources?: BoardClassResource[];
-  onShareSmartNote?: (text: string) => void;
   onBoardTextChange?: (summary: string) => void;
   onSendBoardNotes?: (payload: {
     imageUrl: string;
@@ -1437,7 +1436,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   chromeVisible = false,
   forceRotated = false,
   classResources = [],
-  onShareSmartNote,
   onBoardTextChange,
   onSendBoardNotes,
   onCanvasReady,
@@ -1514,6 +1512,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     alarmActive: false,
   });
   const [showCalculator, setShowCalculator] = useState(false);
+  const [calculatorState, setCalculatorState] = useState<CalculatorSyncState | null>(null);
   const [showFunctionPlotter, setShowFunctionPlotter] = useState(false);
   const [showTableModal, setShowTableModal] = useState(false);
   const [showStickersModal, setShowStickersModal] = useState(false);
@@ -1675,13 +1674,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   const lastPanPointerRef = useRef<{ x: number; y: number } | null>(null);
   const isDrawingRef = useRef(false);
 
-  // AI Smart Board panel
-  const [isSmartOpen, setIsSmartOpen] = useState(false);
-  const [smartLoading, setSmartLoading] = useState(false);
-  const [smartOutput, setSmartOutput] = useState<string>('');
-  const [smartError, setSmartError] = useState<string | null>(null);
-  const [smartShared, setSmartShared] = useState(false);
-
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1780,6 +1772,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       spotlight: showSpotlight ? spotlightState : null,
       curtain: showCurtain ? curtainState : null,
       timer: showTimer ? timerState : null,
+      calculator: showCalculator ? calculatorState : null,
       calculatorOpen: Boolean(showCalculator),
       graphOpen: Boolean(showFunctionPlotter),
       tableOpen: Boolean(showTableModal),
@@ -1799,6 +1792,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       showTimer,
       timerState,
       showCalculator,
+      calculatorState,
       showFunctionPlotter,
       showTableModal,
       showStickersModal,
@@ -1818,12 +1812,29 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     return headers;
   }, [sessionToken, actorRole, isTeacher]);
 
+  const onTeacherPresenceChangeRef = useRef(onTeacherPresenceChange);
+  onTeacherPresenceChangeRef.current = onTeacherPresenceChange;
+  const pagesLengthRef = useRef(pages.length);
+  pagesLengthRef.current = pages.length;
+  const pendingRemotePageIndexRef = useRef<number | null>(null);
+  const lastCursorSentRef = useRef<{ x: number; y: number; down: boolean } | null>(null);
+
   const publishTeacherPresence = useCallback(
     (cursor?: { x: number; y: number; down: boolean }, force = false) => {
       if (!isTeacher || !classId) return;
       const now = Date.now();
-      if (!force && now - lastPresenceEmitRef.current < 140) return;
+      if (!force && now - lastPresenceEmitRef.current < 180) return;
+      if (cursor && !force && lastCursorSentRef.current) {
+        const dx = Math.abs(cursor.x - lastCursorSentRef.current.x);
+        const dy = Math.abs(cursor.y - lastCursorSentRef.current.y);
+        if (dx < 0.004 && dy < 0.004 && cursor.down === lastCursorSentRef.current.down) {
+          return;
+        }
+      }
       lastPresenceEmitRef.current = now;
+      if (cursor) {
+        lastCursorSentRef.current = { x: cursor.x, y: cursor.y, down: cursor.down };
+      }
       const activeSt = toolStyles[styleKey] || DEFAULT_TOOL_STYLES.pen;
       const normalizedEraserMode: 'stroke' | 'pixel' = eraserMode === 'pixel' ? 'pixel' : 'stroke';
       const rawPayload: TeacherPresencePayload = {
@@ -1859,7 +1870,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         headers: buildBoardAuthHeaders(),
         body: JSON.stringify(payload),
       }).catch(() => {});
-      onTeacherPresenceChange?.(payload);
+      onTeacherPresenceChangeRef.current?.(payload);
     },
     [
       isTeacher,
@@ -1877,7 +1888,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       teacherPipSize,
       teacherPipCorner,
       currentOverlays,
-      onTeacherPresenceChange,
       buildBoardAuthHeaders,
     ]
   );
@@ -1921,12 +1931,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     const id = window.setTimeout(() => publishTeacherPresence(undefined, false), 140);
     return () => window.clearTimeout(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isTeacher, rulerState, protractorState, setSquareState, spotlightState, curtainState, timerState]);
-
-  const onTeacherPresenceChangeRef = useRef(onTeacherPresenceChange);
-  onTeacherPresenceChangeRef.current = onTeacherPresenceChange;
-  const pagesLengthRef = useRef(pages.length);
-  pagesLengthRef.current = pages.length;
+  }, [isTeacher, rulerState, protractorState, setSquareState, spotlightState, curtainState, timerState, calculatorState]);
 
   // Students subscribe read-only to teacher's active tool, panel, color, zoom, pan, pip, overlays, and live cursor
   useEffect(() => {
@@ -1940,7 +1945,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       onTeacherPresenceChangeRef.current?.(raw);
       if (typeof raw.zoom === 'number' && Number.isFinite(raw.zoom)) {
         const clampedZoom = Math.max(0.5, Math.min(3, raw.zoom));
-        setZoom(clampedZoom);
+        setZoom((prev) => (Math.abs(prev - clampedZoom) > 0.005 ? clampedZoom : prev));
       }
       if (
         typeof raw.panX === 'number' &&
@@ -1948,14 +1953,20 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         typeof raw.panY === 'number' &&
         Number.isFinite(raw.panY)
       ) {
-        setPan({ x: raw.panX, y: raw.panY });
+        setPan((prev) =>
+          Math.abs(prev.x - raw.panX!) > 0.5 || Math.abs(prev.y - raw.panY!) > 0.5
+            ? { x: raw.panX!, y: raw.panY! }
+            : prev
+        );
       }
       if (typeof raw.activePageIndex === 'number' && Number.isFinite(raw.activePageIndex)) {
-        setActivePageIndex((prevIdx) => {
-          const maxIdx = Math.max(0, pagesLengthRef.current - 1);
-          const nextIdx = Math.max(0, Math.min(maxIdx, Math.round(raw.activePageIndex!)));
-          return prevIdx === nextIdx ? prevIdx : nextIdx;
-        });
+        const targetIdx = Math.max(0, Math.round(raw.activePageIndex));
+        if (targetIdx >= pagesLengthRef.current) {
+          pendingRemotePageIndexRef.current = targetIdx;
+        } else {
+          pendingRemotePageIndexRef.current = null;
+          setActivePageIndex((prevIdx) => (prevIdx === targetIdx ? prevIdx : targetIdx));
+        }
       }
     };
 
@@ -2001,6 +2012,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       pages?: WhiteboardPage[];
       activePageIndex?: number;
       importedResourceIds?: string[];
+      updatedAt?: number | string;
     }) => {
       if (cancelled) return;
       if (Array.isArray(data.importedResourceIds)) {
@@ -2019,16 +2031,45 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         if (hasHydratedRemoteRef.current && (recentlyEdited || isSavingRef.current || saveTimerRef.current)) {
           return;
         }
-        if (!hasHydratedRemoteRef.current && lastLocalEditAtRef.current > 0) {
-          hasHydratedRemoteRef.current = true;
-          setBoardHydratedTick((v) => v + 1);
-          return;
+        if (!hasHydratedRemoteRef.current) {
+          if (lastLocalEditAtRef.current > 0) {
+            hasHydratedRemoteRef.current = true;
+            setBoardHydratedTick((v) => v + 1);
+            return;
+          }
+          try {
+            const rawDraft = localStorage.getItem(localDraftKey);
+            if (rawDraft) {
+              const parsedDraft = JSON.parse(rawDraft);
+              const draftTs = Number(parsedDraft?.updatedAt) || 0;
+              const remoteTs =
+                typeof data.updatedAt === 'number'
+                  ? data.updatedAt
+                  : typeof data.updatedAt === 'string'
+                  ? Date.parse(data.updatedAt) || 0
+                  : 0;
+              if (
+                draftTs > remoteTs + 2000 &&
+                Array.isArray(parsedDraft?.pages) &&
+                parsedDraft.pages.length > 0
+              ) {
+                hasHydratedRemoteRef.current = true;
+                setBoardHydratedTick((v) => v + 1);
+                return;
+              }
+            }
+          } catch {}
         }
         hasHydratedRemoteRef.current = true;
         setBoardHydratedTick((v) => v + 1);
       }
 
-      const idx = Math.min(data.pages.length - 1, Math.max(0, Number(data.activePageIndex) || 0));
+      const pendingIdx = !isTeacher ? pendingRemotePageIndexRef.current : null;
+      const desiredIdx = pendingIdx !== null ? pendingIdx : Number(data.activePageIndex) || 0;
+      const idx = Math.min(data.pages.length - 1, Math.max(0, desiredIdx));
+      if (!isTeacher && pendingIdx !== null && pendingIdx < data.pages.length) {
+        pendingRemotePageIndexRef.current = null;
+      }
       setPages(data.pages);
       setActivePageIndex(idx);
       try {
@@ -2561,9 +2602,9 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     };
     const scheduleSettleRepaints = () => {
       clearTimers();
-      repaintNow(true);
-      [0, 60, 160, 320, 600, 950].forEach((ms) => {
-        timers.push(window.setTimeout(() => repaintNow(ms === 160 || ms === 600), ms));
+      repaintNow(false);
+      [60, 260].forEach((ms) => {
+        timers.push(window.setTimeout(() => repaintNow(false), ms));
       });
     };
     const onResize = () => {
@@ -2587,19 +2628,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     const vv = window.visualViewport;
     vv?.addEventListener?.('resize', scheduleSettleRepaints);
 
-    const cStatic = canvasRef.current;
-    const cActive = activeCanvasRef.current;
-    const onContextLost = (e: Event) => {
-      e.preventDefault();
-    };
-    const onContextRestored = () => {
-      scheduleSettleRepaints();
-    };
-    cStatic?.addEventListener('webglcontextlost', onContextLost);
-    cStatic?.addEventListener('webglcontextrestored', onContextRestored);
-    cActive?.addEventListener('webglcontextlost', onContextLost);
-    cActive?.addEventListener('webglcontextrestored', onContextRestored);
-
     scheduleSettleRepaints();
     const el = containerRef.current;
     let ro: ResizeObserver | null = null;
@@ -2616,10 +2644,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
       screenOrientation?.removeEventListener?.('change', scheduleSettleRepaints);
       vv?.removeEventListener?.('resize', scheduleSettleRepaints);
-      cStatic?.removeEventListener('webglcontextlost', onContextLost);
-      cStatic?.removeEventListener('webglcontextrestored', onContextRestored);
-      cActive?.removeEventListener('webglcontextlost', onContextLost);
-      cActive?.removeEventListener('webglcontextrestored', onContextRestored);
       ro?.disconnect();
     };
   }, [renderCanvas, scheduleActiveOverlay, forceRotated]);
@@ -3698,10 +3722,9 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     if (!isTeacher) return;
     const remainingSlots = MAX_PAGES - pages.length;
     if (remainingSlots <= 0) {
-      setSmartError(`Maximum ${MAX_PAGES} board pages reached. Delete unused pages first.`);
+      flashToast(`Maximum ${MAX_PAGES} board pages reached. Delete unused pages first.`);
       return;
     }
-    setSmartError(null);
     setImportingStatus('Reading PDF...');
     try {
       const { renderPdfPagesToLandscapeFrames, computeImageFitBox } = await import('../lib/whiteboardPdf');
@@ -3713,7 +3736,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         onProgress: (curr, total) => setImportingStatus(`Importing PDF page ${curr} of ${total}...`),
       });
       if (rendered.length === 0) {
-        setSmartError('Could not read any pages from this PDF.');
+        flashToast('Could not read any pages from this PDF.');
         return;
       }
 
@@ -3767,11 +3790,11 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       persistBoard(nextPages, firstNewIdx, true);
 
       if (truncated) {
-        setSmartError(`Imported first ${rendered.length} of ${totalPdfPages} PDF pages (board limit: ${MAX_PAGES} pages).`);
+        flashToast(`Imported first ${rendered.length} of ${totalPdfPages} PDF pages (limit: ${MAX_PAGES}).`);
       }
     } catch (err: any) {
       console.error('PDF import failed:', err);
-      setSmartError(err?.message || 'Could not import PDF file. Try another PDF or images.');
+      flashToast(err?.message || 'Could not import PDF file.');
     } finally {
       setImportingStatus(null);
     }
@@ -3791,7 +3814,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       await importPdfFile(file, res.id);
     } catch (err: any) {
       console.warn('Pre-class PDF auto-import error:', err);
-      setSmartError(`Could not auto-load "${res.name}" onto pages. Open it from Class Notes or import manually.`);
+      flashToast(`Could not auto-load "${res.name}" onto pages.`);
       setImportingStatus(null);
     } finally {
       importingResourceRef.current = false;
@@ -3821,14 +3844,13 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   const uploadBoardImageFile = async (file: File, addOnNewPage = false) => {
     if (!isTeacher) return;
     if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) {
-      setSmartError('Only PDF, PNG, JPEG, WebP, or GIF files can be imported.');
+      flashToast('Only PDF, PNG, JPEG, WebP, or GIF files can be imported.');
       return;
     }
     if (file.size > 10 * 1024 * 1024) {
-      setSmartError('Image must be smaller than 10 MB.');
+      flashToast('Image must be smaller than 10 MB.');
       return;
     }
-    setSmartError(null);
     try {
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
@@ -3883,7 +3905,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         setSelectedId(imgEl.id);
       }
     } catch (err: any) {
-      setSmartError(err?.message || 'Failed to import image onto the whiteboard.');
+      flashToast(err?.message || 'Failed to import image onto the whiteboard.');
     }
   };
 
@@ -3898,7 +3920,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       } else if (f.type.startsWith('image/')) {
         await uploadBoardImageFile(f, i > 0);
       } else {
-        setSmartError(`Unsupported file: ${f.name}. Choose a PDF or image.`);
+        flashToast(`Unsupported file: ${f.name}. Choose a PDF or image.`);
       }
     }
   };
@@ -4082,7 +4104,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     const dataUrl = await renderFlatSnapshotDataUrl();
     if (!dataUrl) return;
     setSendingNotes(true);
-    setSmartError(null);
     try {
       const res = await fetch('/api/upload/media', {
         method: 'POST',
@@ -4106,50 +4127,9 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       setSentBadge(true);
       setTimeout(() => setSentBadge(false), 3000);
     } catch {
-      setSmartError('Could not send board notes. Check connection and try again.');
+      flashToast('Could not send board notes. Check connection and try again.');
     } finally {
       setSendingNotes(false);
-    }
-  };
-
-  const handleRunSmartBoard = async () => {
-    setOpenMenu(null);
-    setIsSmartOpen(true);
-    setSmartLoading(true);
-    setSmartError(null);
-    setSmartShared(false);
-    const boardText = buildTextSummary(pages);
-    if (!boardText) {
-      setSmartLoading(false);
-      setSmartError('Add some text or equations on the board using the Text tool first.');
-      return;
-    }
-    try {
-      const token = localStorage.getItem('edunova_session_token') || '';
-      const res = await fetch('/api/notes/smart-board', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-edunova-role': 'teacher',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          role: 'teacher',
-          boardText,
-          subject,
-          pageTitle: activePage.title || `Page ${safePageIndex + 1}`,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setSmartError(data?.error || 'AI Smart Board could not process the board.');
-        return;
-      }
-      setSmartOutput(data.suggestion || '');
-    } catch {
-      setSmartError('Network error calling AI Smart Board.');
-    } finally {
-      setSmartLoading(false);
     }
   };
 
@@ -4704,6 +4684,14 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                   readOnly
                 />
               )}
+              {teacherPresence.overlays?.calculator && (
+                <FloatingCalculatorWidget
+                  state={teacherPresence.overlays.calculator}
+                  onClose={() => {}}
+                  forceRotated={forceRotated}
+                  readOnly
+                />
+              )}
 
               {typeof teacherPresence.cursorX === 'number' &&
                 typeof teacherPresence.cursorY === 'number' &&
@@ -4745,7 +4733,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                 )}
 
               {(teacherPresence.activePanel === 'poll' ||
-                teacherPresence.overlays?.calculatorOpen ||
+                (teacherPresence.overlays?.calculatorOpen && !teacherPresence.overlays?.calculator) ||
                 teacherPresence.overlays?.graphOpen ||
                 teacherPresence.overlays?.tableOpen ||
                 teacherPresence.overlays?.stickersOpen) && (
@@ -4754,7 +4742,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                   <span>
                     {teacherPresence.activePanel === 'poll'
                       ? 'Teacher is running a poll'
-                      : teacherPresence.overlays?.calculatorOpen
+                      : teacherPresence.overlays?.calculatorOpen && !teacherPresence.overlays?.calculator
                       ? 'Teacher is using Calculator'
                       : teacherPresence.overlays?.graphOpen
                       ? 'Teacher is using Graph Plotter'
@@ -4782,15 +4770,13 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                   const activeCol = teacherPresence?.activeColor || '#2563eb';
                   const btnBase =
                     'h-9 px-2 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 whitespace-nowrap transition-colors';
-                  return toolbarPrefs.order
-                    .filter((id) => !toolbarPrefs.hidden.includes(id))
-                    .map((id) => {
+                  return DEFAULT_TOOLBAR_ORDER.map((id) => {
                       const meta = TOOLBAR_META[id];
                       if (id === 'select') {
                         return (
                           <span key={id} className={`${btnBase} ${tRaw === 'select' ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
-                            <MousePointer2 className="w-4 h-4" />
-                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                            <MousePointer2 className="w-4 h-4 shrink-0" />
+                            <span>{meta.shortLabel}</span>
                           </span>
                         );
                       }
@@ -4800,8 +4786,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                           ['pen', 'pencil', 'calligraphy', 'marker', 'brush', 'finepen', 'thickpen', 'highlighter', 'laser'].includes(tRaw);
                         return (
                           <span key={id} className={`${btnBase} relative ${active ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
-                            <Pen className="w-4 h-4" />
-                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                            <Pen className="w-4 h-4 shrink-0" />
+                            <span>{meta.shortLabel}</span>
                             <span
                               className="absolute bottom-1 right-1 w-1.5 h-1.5 rounded-full border border-white/80"
                               style={{ backgroundColor: activeCol }}
@@ -4813,15 +4799,16 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                         const active = pRaw === 'eraser' || tRaw === 'eraser' || tRaw === 'areaeraser';
                         return (
                           <span key={id} className={`${btnBase} ${active ? 'bg-rose-600 text-white' : 'text-slate-200'}`}>
-                            <Eraser className="w-4 h-4" />
-                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                            <Eraser className="w-4 h-4 shrink-0" />
+                            <span>{meta.shortLabel}</span>
                           </span>
                         );
                       }
                       if (id === 'undo') {
                         return (
                           <span key={id} className={`${btnBase} text-slate-200/75`}>
-                            <Undo2 className="w-4 h-4" />
+                            <Undo2 className="w-4 h-4 shrink-0" />
+                            <span className="hidden sm:inline">{meta.shortLabel}</span>
                           </span>
                         );
                       }
@@ -4829,7 +4816,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                         return (
                           <React.Fragment key={id}>
                             <span className={`${btnBase} text-slate-200/50`}>
-                              <Redo2 className="w-4 h-4" />
+                              <Redo2 className="w-4 h-4 shrink-0" />
+                              <span className="hidden sm:inline">{meta.shortLabel}</span>
                             </span>
                             <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
                           </React.Fragment>
@@ -4843,8 +4831,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                           Boolean(ov?.ruler || ov?.protractor || ov?.setSquare);
                         return (
                           <span key={id} className={`${btnBase} ${active ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
-                            <Shapes className="w-4 h-4" />
-                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                            <Shapes className="w-4 h-4 shrink-0" />
+                            <span>{meta.shortLabel}</span>
                           </span>
                         );
                       }
@@ -4852,8 +4840,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                         const active = pRaw === 'math' || pRaw === 'equation' || Boolean(ov?.tableOpen);
                         return (
                           <span key={id} className={`${btnBase} ${active ? 'bg-indigo-600 text-white' : 'text-amber-300'}`}>
-                            <Sigma className="w-4 h-4" />
-                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                            <Sigma className="w-4 h-4 shrink-0" />
+                            <span>{meta.shortLabel}</span>
                           </span>
                         );
                       }
@@ -4861,54 +4849,73 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                         const active = Boolean(ov?.calculatorOpen || pRaw.includes('calc'));
                         return (
                           <span key={id} className={`${btnBase} ${active ? 'bg-cyan-600 text-white' : 'text-cyan-300'}`}>
-                            <Calculator className="w-4 h-4" />
-                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                            <Calculator className="w-4 h-4 shrink-0" />
+                            <span>{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      if (id === 'timer') {
+                        const active = Boolean(ov?.timer || pRaw === 'timer');
+                        return (
+                          <span key={id} className={`${btnBase} ${active ? 'bg-emerald-600 text-white' : 'text-emerald-300'}`}>
+                            <Timer className="w-4 h-4 shrink-0" />
+                            <span>{meta.shortLabel}</span>
                           </span>
                         );
                       }
                       if (id === 'text') {
                         return (
                           <span key={id} className={`${btnBase} ${tRaw === 'text' ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
-                            <Type className="w-4 h-4" />
-                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                            <Type className="w-4 h-4 shrink-0" />
+                            <span>{meta.shortLabel}</span>
                           </span>
                         );
                       }
                       if (id === 'insert') {
                         return (
                           <span key={id} className={`${btnBase} ${pRaw === 'insert' ? 'bg-teal-600 text-white' : 'text-teal-300'}`}>
-                            <Plus className="w-4 h-4" />
-                            <span className="hidden xl:inline">{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'enhancer') {
-                        return (
-                          <span key={id} className={`${btnBase} ${pRaw === 'enhancer' ? 'bg-indigo-600 text-white' : 'text-indigo-300'}`}>
-                            <Wand2 className="w-4 h-4" />
-                            <span className="hidden xl:inline">{meta.shortLabel}</span>
-                          </span>
-                        );
-                      }
-                      if (id === 'viewMode') {
-                        return (
-                          <span key={id} className={`${btnBase} text-slate-200`}>
-                            <Eye className="w-4 h-4" />
+                            <Plus className="w-4 h-4 shrink-0" />
+                            <span>{meta.shortLabel}</span>
                           </span>
                         );
                       }
                       if (id === 'pages') {
                         return (
                           <span key={id} className={`${btnBase} ${pRaw === 'pages' ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
-                            <Layers className="w-4 h-4" />
+                            <Layers className="w-4 h-4 shrink-0" />
+                            <span>{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      if (id === 'addPage') {
+                        return (
+                          <span key={id} className={`${btnBase} bg-blue-600/80 text-white/95`}>
+                            <Plus className="w-4 h-4 shrink-0 stroke-[2.5]" />
+                            <span>{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      if (id === 'enhancer') {
+                        return (
+                          <span key={id} className={`${btnBase} ${pRaw === 'enhancer' ? 'bg-indigo-600 text-white' : 'text-indigo-300'}`}>
+                            <Wand2 className="w-4 h-4 shrink-0" />
+                            <span>{meta.shortLabel}</span>
+                          </span>
+                        );
+                      }
+                      if (id === 'viewMode') {
+                        return (
+                          <span key={id} className={`${btnBase} text-slate-200`}>
+                            <Eye className="w-4 h-4 shrink-0" />
+                            <span className="hidden sm:inline">{meta.shortLabel}</span>
                           </span>
                         );
                       }
                       if (id === 'more') {
                         return (
                           <span key={id} className={`${btnBase} ${pRaw === 'more' ? 'bg-blue-600 text-white' : 'text-slate-200'}`}>
-                            <SlidersHorizontal className="w-4 h-4" />
-                            <span className="hidden xl:inline">{meta.shortLabel}</span>
+                            <SlidersHorizontal className="w-4 h-4 shrink-0" />
+                            <span>{meta.shortLabel}</span>
                           </span>
                         );
                       }
@@ -4916,11 +4923,13 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                     });
                 })()}
                 <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
-                <span className={`h-9 px-2 rounded-xl flex items-center justify-center shrink-0 ${(teacherPresence?.activePanel || '').toLowerCase() === 'layers' ? 'bg-purple-600 text-white' : 'text-slate-200'}`}>
-                  <Layers className="w-4 h-4" />
+                <span className={`h-9 px-2 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 whitespace-nowrap ${(teacherPresence?.activePanel || '').toLowerCase() === 'layers' ? 'bg-purple-600 text-white' : 'text-slate-200'}`}>
+                  <Layers className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">Layers</span>
                 </span>
-                <span className="h-9 px-2 rounded-xl flex items-center justify-center shrink-0 text-sky-300">
-                  <SearchIcon className="w-4 h-4" />
+                <span className="h-9 px-2 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 whitespace-nowrap text-sky-300">
+                  <SearchIcon className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">Search</span>
                 </span>
               </div>
             </div>
@@ -4978,6 +4987,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       )}
       {showCalculator && (
         <FloatingCalculatorWidget
+          onSyncChange={setCalculatorState}
           onClose={() => setShowCalculator(false)}
           onInsertResult={(text) => handleInsertFormulaStamp(text)}
           forceRotated={forceRotated}
@@ -5175,20 +5185,26 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
             >
               <ChevronRight className="w-4 h-4" />
             </button>
-            {isTeacher && (
-              <>
-                <div className="w-px h-5 bg-white/15 mx-0.5" />
-                <button
-                  type="button"
-                  onClick={handleAddPage}
-                  disabled={pages.length >= MAX_PAGES}
-                  className="h-7 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  title="Add new page"
-                >
-                  <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
-                  <span>Add</span>
-                </button>
-              </>
+            <div className="w-px h-5 bg-white/15 mx-0.5" />
+            {isTeacher ? (
+              <button
+                type="button"
+                onClick={handleAddPage}
+                disabled={pages.length >= MAX_PAGES}
+                className="h-7 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                title="Add new page"
+              >
+                <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+                <span>Add</span>
+              </button>
+            ) : (
+              <span
+                className="pointer-events-none h-7 px-2.5 rounded-xl bg-blue-600/80 text-white/95 text-[11px] font-bold flex items-center gap-1 whitespace-nowrap"
+                aria-hidden="true"
+              >
+                <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+                <span>Add</span>
+              </span>
             )}
           </div>
 
@@ -5373,13 +5389,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                       className="w-full h-8 px-2.5 rounded-xl hover:bg-white/10 text-xs font-medium flex items-center gap-2 cursor-pointer"
                     >
                       <FileUp className="w-3.5 h-3.5 text-sky-300" /> Import PDF / Images
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleRunSmartBoard}
-                      className="w-full h-8 px-2.5 rounded-xl bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-100 text-xs font-semibold flex items-center gap-2 cursor-pointer"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-indigo-300" /> AI Smart Board Notes
                     </button>
                     <div className="h-px bg-white/10 my-1" />
                     <button
@@ -5604,7 +5613,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
 
       {/* =====================================================================
           REORGANIZED MAIN PROFESSIONAL TOOLBAR
-          Select | Drawing | Eraser | Undo | Redo | Geometry | Math | Calc | Text | Insert | Enhancer | View | Pages | More + Layers + Search
+          Select | Draw | Eraser | Undo | Redo | Shapes | Math | Calc | Timer | Text | Insert | Pages | Add Page | Enhance | View | More + Layers + Search
          ===================================================================== */}
       {isTeacher && !focusZenMode && !viewMode && (
         <div
@@ -5616,13 +5625,13 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
               .filter((id) => !toolbarPrefs.hidden.includes(id))
               .map((id) => {
                 const meta = TOOLBAR_META[id];
-                const btnBase = "h-9 px-2 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 cursor-pointer transition whitespace-nowrap";
+                const btnBase = "h-9 px-2.5 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 cursor-pointer transition whitespace-nowrap";
 
                 if (id === "select") {
                   return (
                     <button key={id} type="button" title={meta.tooltip} onClick={() => switchTool("select")} className={`${btnBase} ${tool === "select" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
-                      <MousePointer2 className="w-4 h-4" />
-                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                      <MousePointer2 className="w-4 h-4 shrink-0" />
+                      <span>{meta.shortLabel}</span>
                     </button>
                   );
                 }
@@ -5650,8 +5659,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                       }
                       className={`${btnBase} ${active ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}
                     >
-                      <Pen className="w-4 h-4" />
-                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                      <Pen className="w-4 h-4 shrink-0" />
+                      <span>{meta.shortLabel}</span>
                     </button>
                   );
                 }
@@ -5674,15 +5683,16 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                       }
                       className={`${btnBase} ${active ? "bg-rose-600 text-white" : "text-slate-200 hover:bg-white/10"}`}
                     >
-                      <Eraser className="w-4 h-4" />
-                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                      <Eraser className="w-4 h-4 shrink-0" />
+                      <span>{meta.shortLabel}</span>
                     </button>
                   );
                 }
                 if (id === "undo") {
                   return (
                     <button key={id} type="button" title={meta.tooltip} disabled={activePage.elements.length === 0} onClick={handleUndo} className={`${btnBase} text-slate-200 hover:bg-white/10 disabled:opacity-30`}>
-                      <Undo2 className="w-4 h-4" />
+                      <Undo2 className="w-4 h-4 shrink-0" />
+                      <span className="hidden sm:inline">{meta.shortLabel}</span>
                     </button>
                   );
                 }
@@ -5690,7 +5700,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                   return (
                     <React.Fragment key={id}>
                       <button type="button" title={meta.tooltip} disabled={(redoStack[activePage.id] || []).length === 0} onClick={handleRedo} className={`${btnBase} text-slate-200 hover:bg-white/10 disabled:opacity-30`}>
-                        <Redo2 className="w-4 h-4" />
+                        <Redo2 className="w-4 h-4 shrink-0" />
+                        <span className="hidden sm:inline">{meta.shortLabel}</span>
                       </button>
                       <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
                     </React.Fragment>
@@ -5715,70 +5726,95 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
                       }
                       className={`${btnBase} ${active ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}
                     >
-                      <Shapes className="w-4 h-4" />
-                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                      <Shapes className="w-4 h-4 shrink-0" />
+                      <span>{meta.shortLabel}</span>
                     </button>
                   );
                 }
                 if (id === "math") {
                   return (
                     <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("math")} className={`${btnBase} ${activePanel === "math" ? "bg-indigo-600 text-white" : "text-amber-300 hover:bg-white/10"}`}>
-                      <Sigma className="w-4 h-4" />
-                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                      <Sigma className="w-4 h-4 shrink-0" />
+                      <span>{meta.shortLabel}</span>
                     </button>
                   );
                 }
                 if (id === "calculator") {
                   return (
                     <button key={id} type="button" title={meta.tooltip} onClick={() => setShowCalculator((v) => !v)} className={`${btnBase} ${showCalculator ? "bg-cyan-600 text-white" : "text-cyan-300 hover:bg-white/10"}`}>
-                      <Calculator className="w-4 h-4" />
-                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                      <Calculator className="w-4 h-4 shrink-0" />
+                      <span>{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                if (id === "timer") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => setShowTimer((v) => !v)} className={`${btnBase} ${showTimer ? "bg-emerald-600 text-white" : "text-emerald-300 hover:bg-white/10"}`}>
+                      <Timer className="w-4 h-4 shrink-0" />
+                      <span>{meta.shortLabel}</span>
                     </button>
                   );
                 }
                 if (id === "text") {
                   return (
                     <button key={id} type="button" title={meta.tooltip} onClick={() => switchTool("text")} className={`${btnBase} ${tool === "text" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
-                      <Type className="w-4 h-4" />
-                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                      <Type className="w-4 h-4 shrink-0" />
+                      <span>{meta.shortLabel}</span>
                     </button>
                   );
                 }
                 if (id === "insert") {
                   return (
                     <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("insert")} className={`${btnBase} ${activePanel === "insert" ? "bg-teal-600 text-white" : "text-teal-300 hover:bg-white/10"}`}>
-                      <Plus className="w-4 h-4" />
-                      <span className="hidden xl:inline">{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "enhancer") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("enhancer")} className={`${btnBase} ${activePanel === "enhancer" ? "bg-indigo-600 text-white" : "text-indigo-300 hover:bg-white/10"}`}>
-                      <Wand2 className="w-4 h-4" />
-                      <span className="hidden xl:inline">{meta.shortLabel}</span>
-                    </button>
-                  );
-                }
-                if (id === "viewMode") {
-                  return (
-                    <button key={id} type="button" title={meta.tooltip} onClick={() => setViewMode(true)} className={`${btnBase} text-slate-200 hover:bg-amber-500/20 hover:text-amber-200`}>
-                      <Eye className="w-4 h-4" />
+                      <Plus className="w-4 h-4 shrink-0" />
+                      <span>{meta.shortLabel}</span>
                     </button>
                   );
                 }
                 if (id === "pages") {
                   return (
                     <button key={id} type="button" title={meta.tooltip} onClick={() => setOpenMenu((m) => (m === "pages" ? null : "pages"))} className={`${btnBase} ${openMenu === "pages" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
-                      <Layers className="w-4 h-4" />
+                      <Layers className="w-4 h-4 shrink-0" />
+                      <span>{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                if (id === "addPage") {
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      title={meta.tooltip}
+                      disabled={pages.length >= MAX_PAGES}
+                      onClick={handleAddPage}
+                      className={`${btnBase} bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-40`}
+                    >
+                      <Plus className="w-4 h-4 shrink-0 stroke-[2.5]" />
+                      <span>{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                if (id === "enhancer") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("enhancer")} className={`${btnBase} ${activePanel === "enhancer" ? "bg-indigo-600 text-white" : "text-indigo-300 hover:bg-white/10"}`}>
+                      <Wand2 className="w-4 h-4 shrink-0" />
+                      <span>{meta.shortLabel}</span>
+                    </button>
+                  );
+                }
+                if (id === "viewMode") {
+                  return (
+                    <button key={id} type="button" title={meta.tooltip} onClick={() => setViewMode(true)} className={`${btnBase} text-slate-200 hover:bg-amber-500/20 hover:text-amber-200`}>
+                      <Eye className="w-4 h-4 shrink-0" />
+                      <span className="hidden sm:inline">{meta.shortLabel}</span>
                     </button>
                   );
                 }
                 if (id === "more") {
                   return (
                     <button key={id} type="button" title={meta.tooltip} onClick={() => openOrTogglePanel("more")} className={`${btnBase} ${activePanel === "more" ? "bg-blue-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
-                      <SlidersHorizontal className="w-4 h-4" />
-                      <span className="hidden xl:inline">{meta.shortLabel}</span>
+                      <SlidersHorizontal className="w-4 h-4 shrink-0" />
+                      <span>{meta.shortLabel}</span>
                     </button>
                   );
                 }
@@ -5787,12 +5823,14 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
 
             <div className="w-px h-5 bg-white/15 mx-0.5 shrink-0" />
 
-            <button type="button" title="Layers & Object Properties" onClick={() => openOrTogglePanel("layers")} className={`h-9 px-2 rounded-xl flex items-center justify-center shrink-0 cursor-pointer ${activePanel === "layers" ? "bg-purple-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
-              <Layers className="w-4 h-4" />
+            <button type="button" title="Layers & Object Properties" onClick={() => openOrTogglePanel("layers")} className={`h-9 px-2.5 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 cursor-pointer whitespace-nowrap ${activePanel === "layers" ? "bg-purple-600 text-white" : "text-slate-200 hover:bg-white/10"}`}>
+              <Layers className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Layers</span>
             </button>
 
-            <button type="button" title="Search any tool, shape, formula or command" onClick={() => { setToolSearchOpen((v) => !v); setToolSearchQuery(""); }} className={`h-9 px-2 rounded-xl flex items-center justify-center shrink-0 cursor-pointer ${toolSearchOpen ? "bg-sky-600 text-white" : "text-sky-300 hover:bg-white/10"}`}>
-              <SearchIcon className="w-4 h-4" />
+            <button type="button" title="Search any tool, shape, formula or command" onClick={() => { setToolSearchOpen((v) => !v); setToolSearchQuery(""); }} className={`h-9 px-2.5 rounded-xl flex items-center justify-center gap-1 text-[10px] font-bold shrink-0 cursor-pointer whitespace-nowrap ${toolSearchOpen ? "bg-sky-600 text-white" : "text-sky-300 hover:bg-white/10"}`}>
+              <SearchIcon className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Search</span>
             </button>
           </div>
         </div>
@@ -6369,63 +6407,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
               </button>
             </div>
           </div>
-        </div>
-      )}
-
-      {/* Inline error toast */}
-      {smartError && !isSmartOpen && (
-        <div
-          data-no-autohide
-          className={`absolute ${chromeVisible ? 'top-[98px]' : 'top-14'} right-2.5 z-30 max-w-xs px-3 py-2 rounded-xl bg-rose-900/95 text-rose-100 text-xs font-medium shadow-xl flex items-center gap-2`}
-        >
-          <span className="flex-1">{smartError}</span>
-          <button type="button" onClick={() => setSmartError(null)} className="cursor-pointer">
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
-
-      {/* AI Smart Board Side Drawer */}
-      {isSmartOpen && isTeacher && (
-        <div
-          data-no-autohide
-          className={`absolute ${chromeVisible ? 'top-[98px]' : 'top-12'} right-2.5 bottom-16 w-[300px] max-w-[88%] bg-slate-900 text-white rounded-2xl border border-white/15 shadow-2xl flex flex-col z-40`}
-        >
-          <div className="px-3.5 py-2.5 border-b border-white/10 flex items-center justify-between">
-            <span className="text-xs font-bold flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-indigo-300" /> AI Smart Board Notes
-            </span>
-            <button type="button" onClick={() => setIsSmartOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-          <div className="flex-1 overflow-y-auto p-3.5 text-xs leading-relaxed space-y-2">
-            {smartLoading ? (
-              <div className="flex items-center gap-2 text-slate-300 py-6 justify-center">
-                <Loader2 className="w-4 h-4 animate-spin" /> Understanding board...
-              </div>
-            ) : smartError ? (
-              <p className="text-rose-300">{smartError}</p>
-            ) : (
-              <div className="whitespace-pre-wrap text-slate-100">{humanizeAIText(smartOutput)}</div>
-            )}
-          </div>
-          {smartOutput && onShareSmartNote && (
-            <div className="p-3 border-t border-white/10">
-              <button
-                type="button"
-                onClick={() => {
-                  onShareSmartNote(`AI Board Notes (Page ${safePageIndex + 1}):\n${smartOutput}`);
-                  setSmartShared(true);
-                }}
-                disabled={smartShared}
-                className="w-full h-9 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-70 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                {smartShared ? 'Shared to Students' : 'Send to Students'}
-              </button>
-            </div>
-          )}
         </div>
       )}
     </div>
