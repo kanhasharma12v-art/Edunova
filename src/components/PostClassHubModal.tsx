@@ -20,10 +20,8 @@ import {
   Trash2,
   ExternalLink,
   Paperclip,
-  RotateCcw,
-  RotateCw,
-  BookmarkCheck,
 } from 'lucide-react';
+import { CustomVideoPlayer } from './CustomVideoPlayer';
 import {
   collection,
   doc,
@@ -33,7 +31,7 @@ import {
   setDoc,
   updateDoc,
 } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
 import {
   LiveClass,
   LiveResource,
@@ -57,7 +55,7 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
   liveClass,
   onClose,
 }) => {
-  const { userProfile, currentUser, role } = useAuth();
+  const { userProfile, currentUser, role, sessionToken } = useAuth();
   const isTeacher = role === 'teacher' || role === 'admin';
   const currentUid = currentUser?.uid || userProfile?.id || '';
 
@@ -83,89 +81,6 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
   const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
   const fileUploadInputRef = React.useRef<HTMLInputElement | null>(null);
-
-  // Recorded lecture video player state (speed, skip, Resume Watching, error recovery, source resolution)
-  const videoRef = React.useRef<HTMLVideoElement | null>(null);
-  const lastVideoProgressSaveRef = React.useRef<number>(0);
-  const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
-  const [videoError, setVideoError] = useState<string | null>(null);
-  const [sourceResolution, setSourceResolution] = useState<string | null>(null);
-  const [savedResumeSec, setSavedResumeSec] = useState<number | null>(null);
-  const [videoReloadKey, setVideoReloadKey] = useState<number>(0);
-
-  const formatSec = (sec: number) => {
-    const s = Math.max(0, Math.floor(sec));
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const r = s % 60;
-    return h > 0
-      ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
-      : `${m}:${String(r).padStart(2, '0')}`;
-  };
-
-  // Load saved student playback progress for this recorded lecture
-  useEffect(() => {
-    if (!isOpen || !liveClass.id || !currentUid) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const res = await fetch(
-          `/api/live/dvr/${encodeURIComponent(liveClass.id)}/progress?userId=${encodeURIComponent(currentUid)}`,
-          { cache: 'no-store' }
-        );
-        if (!res.ok || cancelled) return;
-        const data = await res.json();
-        const posMs = Number(data?.progress?.positionMs || 0);
-        const durMs = Number(data?.progress?.durationMs || 0);
-        if (posMs >= 5000 && (!durMs || posMs < durMs - 5000)) {
-          setSavedResumeSec(posMs / 1000);
-        }
-      } catch {}
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, liveClass.id, currentUid]);
-
-  const persistVideoProgress = (currentTimeSec: number, durationSec: number, force = false) => {
-    if (!currentUid || !liveClass.id) return;
-    const now = Date.now();
-    if (!force && now - lastVideoProgressSaveRef.current < 8000) return;
-    lastVideoProgressSaveRef.current = now;
-    void (async () => {
-      try {
-        const token = await currentUser?.getIdToken?.();
-        await fetch(`/api/live/dvr/${encodeURIComponent(liveClass.id)}/progress`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({
-            userId: currentUid,
-            positionMs: Math.round(currentTimeSec * 1000),
-            durationMs: Number.isFinite(durationSec) ? Math.round(durationSec * 1000) : 0,
-            cursorTs: 0,
-          }),
-        });
-      } catch {}
-    })();
-  };
-
-  const applyPlaybackSpeed = (rate: number) => {
-    setPlaybackSpeed(rate);
-    if (videoRef.current) {
-      videoRef.current.playbackRate = rate;
-    }
-  };
-
-  const skipVideoBy = (deltaSec: number) => {
-    const v = videoRef.current;
-    if (!v) return;
-    const next = Math.max(0, Math.min(Number.isFinite(v.duration) ? v.duration : Infinity, v.currentTime + deltaSec));
-    v.currentTime = next;
-    persistVideoProgress(next, v.duration, true);
-  };
 
   // Real-time synchronization
   useEffect(() => {
@@ -243,19 +158,18 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
       setPublishing(true);
       setHubError(null);
       const publishedAt = new Date().toISOString();
-      await setDoc(
-        doc(db, 'liveClasses', liveClass.id),
-        {
-          recordingStatus: 'PUBLISHED',
-          status: 'AVAILABLE',
-          publishedAt,
-          updatedAt: publishedAt,
-        },
-        { merge: true }
-      );
-      const token = localStorage.getItem('edunova_session_token') || '';
-      fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/recording`, {
+      const token =
+        sessionToken ||
+        (() => {
+          try {
+            return localStorage.getItem('edunova_session_token') || '';
+          } catch {
+            return '';
+          }
+        })();
+      const recRes = await fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/recording`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           'x-edunova-role': role || 'teacher',
@@ -268,7 +182,30 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
           status: 'AVAILABLE',
           publishedAt,
         }),
-      }).catch(() => {});
+      });
+      if (!recRes.ok && !auth.currentUser) {
+        const errData = await recRes.json().catch(() => ({}));
+        throw new Error(errData?.error || 'Could not publish recording.');
+      }
+      if (auth.currentUser) {
+        await setDoc(
+          doc(db, 'liveClasses', liveClass.id),
+          {
+            recordingStatus: 'PUBLISHED',
+            status: 'AVAILABLE',
+            publishedAt,
+            updatedAt: publishedAt,
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
+      setCurrentClass((prev) => ({
+        ...prev,
+        recordingStatus: 'PUBLISHED',
+        status: 'AVAILABLE',
+        publishedAt,
+        updatedAt: publishedAt,
+      }));
       setUploadSuccess('Recording published! Students can now watch the replay.');
       setTimeout(() => setUploadSuccess(null), 5000);
     } catch (err: any) {
@@ -287,9 +224,18 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
     setHubError(null);
     setUploadSuccess(null);
     try {
-      const token = localStorage.getItem('edunova_session_token') || '';
+      const token =
+        sessionToken ||
+        (() => {
+          try {
+            return localStorage.getItem('edunova_session_token') || '';
+          } catch {
+            return '';
+          }
+        })();
       const res = await fetch('/api/upload/media-binary?folder=live_recordings', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': file.type || 'video/webm',
           'x-edunova-role': role || 'teacher',
@@ -304,17 +250,10 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
       const data = await res.json();
       if (!data?.url) throw new Error('Server did not return a video URL.');
       const nowIso = new Date().toISOString();
-      await setDoc(
-        doc(db, 'liveClasses', liveClass.id),
-        {
-          recordingStatus: 'READY',
-          recordingUrl: data.url,
-          updatedAt: nowIso,
-        },
-        { merge: true }
-      );
-      fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/recording`, {
+
+      const recRes = await fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/recording`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           'x-edunova-role': role || 'teacher',
@@ -323,8 +262,39 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
         body: JSON.stringify({
           recordingStatus: 'READY',
           recordingUrl: data.url,
+          title: currentClass.title,
+          classLevel: currentClass.classLevel,
+          subjectId: currentClass.subjectId,
+          subjectName: currentClass.subjectName,
+          teacherId: currentClass.teacherId,
+          teacherName: currentClass.teacherName,
+          chapterTitle: currentClass.chapterTitle,
+          subjectFolderId: currentClass.subjectFolderId,
+          chapterFolderId: currentClass.chapterFolderId,
         }),
-      }).catch(() => {});
+      });
+      if (!recRes.ok && !auth.currentUser) {
+        const errData = await recRes.json().catch(() => ({}));
+        throw new Error(errData?.error || 'Could not save recording metadata.');
+      }
+
+      if (auth.currentUser) {
+        await setDoc(
+          doc(db, 'liveClasses', liveClass.id),
+          {
+            recordingStatus: 'READY',
+            recordingUrl: data.url,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
+      setCurrentClass((prev) => ({
+        ...prev,
+        recordingStatus: 'READY',
+        recordingUrl: data.url,
+        updatedAt: nowIso,
+      }));
       setUploadSuccess('Recording uploaded and ready to preview & publish!');
     } catch (err: any) {
       setHubError(err?.message || 'Could not upload recording file.');
@@ -353,9 +323,22 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
         reader.readAsDataURL(file);
       });
 
+      const token =
+        sessionToken ||
+        (() => {
+          try {
+            return localStorage.getItem('edunova_session_token') || '';
+          } catch {
+            return '';
+          }
+        })();
+
       const res = await fetch('/api/upload/media', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify({
           fileBase64: dataUrl,
           fileName: file.name,
@@ -369,16 +352,56 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
       }
 
       const displayName = attachmentTitle.trim() || file.name;
-      await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
-        classId: liveClass.id,
-        name: displayName,
-        fileUrl: data.url,
-        fileType: file.type || 'application/octet-stream',
-        fileSize: file.size,
-        uploadedBy: currentUid || 'teacher',
-        uploadedByName: userProfile?.displayName || liveClass.teacherName || 'Teacher',
-        createdAt: new Date().toISOString(),
-      });
+      const createdAt = new Date().toISOString();
+      const isPdf = (file.type || '').toLowerCase().includes('pdf') || file.name.toLowerCase().endsWith('.pdf');
+      const srvPromise = fetch('/api/library/materials', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          id: `mat-hub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          title: displayName.replace(/\.pdf$/i, ''),
+          subject: currentClass.subjectName || 'General',
+          chapter: currentClass.chapterTitle || 'General',
+          topic: currentClass.title,
+          ...(currentClass.subjectFolderId ? { subjectFolderId: currentClass.subjectFolderId } : {}),
+          ...(currentClass.chapterFolderId ? { chapterFolderId: currentClass.chapterFolderId } : {}),
+          category: 'note',
+          classLevels: currentClass.classLevel ? [currentClass.classLevel] : ['All Classes'],
+          type: isPdf ? 'pdf' : 'note',
+          content: `Attached to class replay: ${currentClass.title}`,
+          fileUrl: data.url,
+          fileName: file.name,
+          fileSizeBytes: file.size,
+          relatedClassId: liveClass.id,
+          createdAt,
+        }),
+      })
+        .then((r) => r.ok)
+        .catch(() => false);
+
+      let fsOk = false;
+      if (auth.currentUser) {
+        fsOk = await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
+          classId: liveClass.id,
+          name: displayName,
+          fileUrl: data.url,
+          fileType: file.type || 'application/octet-stream',
+          fileSize: file.size,
+          uploadedBy: currentUid || 'teacher',
+          uploadedByName: userProfile?.displayName || liveClass.teacherName || 'Teacher',
+          createdAt,
+        })
+          .then(() => true)
+          .catch(() => false);
+      }
+
+      const srvOk = await srvPromise;
+      if (!fsOk && !srvOk) {
+        throw new Error('Could not save attachment.');
+      }
       setAttachmentTitle('');
       setUploadSuccess(`Added "${displayName}" to this class replay.`);
       setTimeout(() => setUploadSuccess(null), 4000);
@@ -398,15 +421,61 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
       return;
     }
     try {
-      await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
-        classId: liveClass.id,
-        name,
-        fileUrl: url,
-        fileType: 'link',
-        uploadedBy: currentUid || 'teacher',
-        uploadedByName: userProfile?.displayName || liveClass.teacherName || 'Teacher',
-        createdAt: new Date().toISOString(),
-      });
+      const token =
+        sessionToken ||
+        (() => {
+          try {
+            return localStorage.getItem('edunova_session_token') || '';
+          } catch {
+            return '';
+          }
+        })();
+      const createdAt = new Date().toISOString();
+      const srvPromise = fetch('/api/library/materials', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          id: `mat-hublink-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          title: name,
+          subject: currentClass.subjectName || 'General',
+          chapter: currentClass.chapterTitle || 'General',
+          topic: currentClass.title,
+          ...(currentClass.subjectFolderId ? { subjectFolderId: currentClass.subjectFolderId } : {}),
+          ...(currentClass.chapterFolderId ? { chapterFolderId: currentClass.chapterFolderId } : {}),
+          category: 'note',
+          classLevels: currentClass.classLevel ? [currentClass.classLevel] : ['All Classes'],
+          type: 'link',
+          content: `Resource link for ${currentClass.title}`,
+          fileUrl: url,
+          relatedClassId: liveClass.id,
+          createdAt,
+        }),
+      })
+        .then((r) => r.ok)
+        .catch(() => false);
+
+      let fsOk = false;
+      if (auth.currentUser) {
+        fsOk = await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
+          classId: liveClass.id,
+          name,
+          fileUrl: url,
+          fileType: 'link',
+          uploadedBy: currentUid || 'teacher',
+          uploadedByName: userProfile?.displayName || liveClass.teacherName || 'Teacher',
+          createdAt,
+        })
+          .then(() => true)
+          .catch(() => false);
+      }
+
+      const srvOk = await srvPromise;
+      if (!fsOk && !srvOk) {
+        throw new Error('Could not add link.');
+      }
       setAttachmentTitle('');
       setAttachmentLink('');
       setShowLinkForm(false);
@@ -420,7 +489,10 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
   const handleDeleteAttachment = async (resId: string) => {
     if (!isTeacher) return;
     try {
-      await deleteDoc(doc(db, 'liveClasses', liveClass.id, 'resources', resId));
+      if (auth.currentUser) {
+        await deleteDoc(doc(db, 'liveClasses', liveClass.id, 'resources', resId)).catch(() => {});
+      }
+      setResources((prev) => prev.filter((r) => r.id !== resId));
     } catch {
       setHubError('Could not remove attachment.');
     }
@@ -434,7 +506,15 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 50_000);
     try {
-      const token = localStorage.getItem('edunova_session_token') || '';
+      const token =
+        sessionToken ||
+        (() => {
+          try {
+            return localStorage.getItem('edunova_session_token') || '';
+          } catch {
+            return '';
+          }
+        })();
       const chatHighlights = questions
         .slice(-12)
         .map((q) => `${q.studentName}: ${q.question}`)
@@ -458,7 +538,9 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data?.error || 'Could not generate AI notes.');
       if (data?.notes) {
-        await setDoc(doc(db, 'lectureNotes', liveClass.id), data.notes, { merge: true });
+        if (auth.currentUser) {
+          await setDoc(doc(db, 'lectureNotes', liveClass.id), data.notes, { merge: true }).catch(() => {});
+        }
         setLectureNotes(data.notes as LectureNoteRecord);
       }
     } catch (err: any) {
@@ -477,11 +559,18 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
     if (!isTeacher || !lectureNotes) return;
     setHubError(null);
     try {
-      await updateDoc(doc(db, 'lectureNotes', liveClass.id), {
-        approvedByTeacher: true,
-        teacherEditedBy: userProfile?.displayName || 'Instructor',
-        updatedAt: new Date().toISOString(),
-      });
+      const updatedAt = new Date().toISOString();
+      const teacherEditedBy = userProfile?.displayName || 'Instructor';
+      setLectureNotes((prev) =>
+        prev ? { ...prev, approvedByTeacher: true, teacherEditedBy, updatedAt } : prev
+      );
+      if (auth.currentUser) {
+        await updateDoc(doc(db, 'lectureNotes', liveClass.id), {
+          approvedByTeacher: true,
+          teacherEditedBy,
+          updatedAt,
+        }).catch(() => {});
+      }
     } catch (err: any) {
       setHubError(err?.message || 'Could not approve notes.');
     }
@@ -840,147 +929,33 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
             <div className="space-y-4">
               {currentClass.recordingUrl ? (
                 <div className="space-y-4">
-                  {savedResumeSec !== null && (
-                    <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-xs font-semibold text-amber-900 dark:text-amber-200">
-                        <BookmarkCheck className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                        <span>Resume where you left off ({formatSec(savedResumeSec)})</span>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const v = videoRef.current;
-                            if (v) {
-                              v.currentTime = savedResumeSec;
-                              v.play().catch(() => {});
-                            }
-                            setSavedResumeSec(null);
-                          }}
-                          className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-[11px] cursor-pointer"
-                        >
-                          Resume
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSavedResumeSec(null)}
-                          className="px-2 py-1 rounded-lg text-amber-800 dark:text-amber-300 hover:bg-amber-200/40 text-[11px] font-semibold cursor-pointer"
-                        >
-                          Dismiss
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="relative aspect-video bg-black rounded-2xl overflow-hidden border border-slate-800 shadow-xl">
-                    {videoError ? (
-                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center bg-slate-950 text-slate-200">
-                        <AlertCircle className="w-8 h-8 text-rose-400" />
-                        <p className="text-sm font-bold">{videoError}</p>
-                        <p className="text-xs text-slate-400 max-w-sm">
-                          Check your internet connection and retry, or open the direct file link below.
-                        </p>
-                        <div className="flex flex-wrap items-center justify-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setVideoError(null);
-                              setVideoReloadKey((k) => k + 1);
-                            }}
-                            className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
-                          >
-                            Retry Playback
-                          </button>
-                          <a
-                            href={getSafeHref(currentClass.recordingUrl)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold inline-flex items-center gap-1"
-                          >
-                            Open Video <ExternalLink className="w-3.5 h-3.5" />
-                          </a>
-                        </div>
-                      </div>
-                    ) : (
-                      <video
-                        key={videoReloadKey}
-                        ref={videoRef}
-                        controls
-                        playsInline
-                        preload="metadata"
-                        src={currentClass.recordingUrl}
-                        className="w-full h-full object-contain"
-                        onLoadedMetadata={(e) => {
-                          const v = e.currentTarget;
-                          v.playbackRate = playbackSpeed;
-                          if (v.videoWidth > 0 && v.videoHeight > 0) {
-                            setSourceResolution(`${v.videoWidth}×${v.videoHeight}`);
-                          }
-                        }}
-                        onTimeUpdate={(e) => {
-                          const v = e.currentTarget;
-                          if (!v.paused && v.currentTime > 1) {
-                            persistVideoProgress(v.currentTime, v.duration, false);
-                          }
-                        }}
-                        onPause={(e) => {
-                          const v = e.currentTarget;
-                          if (v.currentTime > 1) {
-                            persistVideoProgress(v.currentTime, v.duration, true);
-                          }
-                        }}
-                        onError={() => {
-                          setVideoError('Could not load this recording stream.');
-                        }}
-                      />
-                    )}
-                  </div>
-
-                  {/* Playback controls strip (honest single-source resolution + 0.5x–2x speed + skip) */}
-                  {!videoError && (
-                    <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => skipVideoBy(-10)}
-                          className="h-8 px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-1 cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800"
-                          title="Back 10 seconds"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" /> 10s
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => skipVideoBy(10)}
-                          className="h-8 px-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-1 cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800"
-                          title="Forward 10 seconds"
-                        >
-                          10s <RotateCw className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        {sourceResolution && (
-                          <span className="text-[10.5px] font-semibold text-slate-500 dark:text-slate-400">
-                            Source: {sourceResolution}
-                          </span>
-                        )}
-                        <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300">
-                          <span>Speed</span>
-                          <select
-                            value={playbackSpeed}
-                            onChange={(e) => applyPlaybackSpeed(Number(e.target.value))}
-                            className="h-8 px-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-100 cursor-pointer"
-                          >
-                            {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((r) => (
-                              <option key={r} value={r}>
-                                {r}x
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      </div>
-                    </div>
-                  )}
+                  <CustomVideoPlayer
+                    classId={currentClass.id}
+                    src={currentClass.recordingUrl}
+                    title={currentClass.title}
+                    subtitle={[currentClass.teacherName, currentClass.subjectName, currentClass.chapterTitle]
+                      .filter(Boolean)
+                      .join(' · ')}
+                    fallbackDurationSec={
+                      Number(currentClass.recordingDurationSeconds) > 0
+                        ? Number(currentClass.recordingDurationSeconds)
+                        : Number(currentClass.expectedDurationMinutes) > 0
+                        ? Number(currentClass.expectedDurationMinutes) * 60
+                        : 0
+                    }
+                    userId={currentUid}
+                    authContext={{
+                      userId: currentUid,
+                      userName:
+                        userProfile?.displayName ||
+                        currentUser?.displayName ||
+                        (isTeacher ? 'Instructor' : 'Student'),
+                      userRole: role || 'student',
+                      userPhoto: userProfile?.photoURL || currentUser?.photoURL || null,
+                      sessionToken,
+                    }}
+                    onToggleNotes={() => setActiveTab('notes')}
+                  />
 
                   {/* Teacher Publish Status & Controls */}
                   {isTeacher && currentClass.recordingStatus !== 'PUBLISHED' && (

@@ -5023,8 +5023,9 @@ app.post('/api/classes/:id/recording', (req: Request, res: Response) => {
   const classId = String(req.params.id);
   const patch: Record<string, any> = { updatedAt: new Date().toISOString() };
   if (req.body?.recordingStatus) patch.recordingStatus = String(req.body.recordingStatus);
-  if (req.body?.recordingUrl) {
-    const candidateUrl = String(req.body.recordingUrl).trim();
+  const rawRecUrl = req.body?.recordingUrl || req.body?.videoUrl;
+  if (rawRecUrl) {
+    const candidateUrl = String(rawRecUrl).trim();
     const isSafeUrl =
       candidateUrl.startsWith('/uploads/') ||
       /^https?:\/\//i.test(candidateUrl);
@@ -5032,9 +5033,17 @@ app.post('/api/classes/:id/recording', (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Invalid recording URL scheme.' });
     }
     patch.recordingUrl = candidateUrl;
+    patch.videoUrl = candidateUrl;
   }
-  if (typeof req.body?.recordingDurationSeconds === 'number') {
-    patch.recordingDurationSeconds = req.body.recordingDurationSeconds;
+  const rawDur =
+    typeof req.body?.recordingDurationSeconds === 'number'
+      ? req.body.recordingDurationSeconds
+      : typeof req.body?.recordedDuration === 'number'
+      ? req.body.recordedDuration
+      : null;
+  if (typeof rawDur === 'number' && Number.isFinite(rawDur)) {
+    patch.recordingDurationSeconds = rawDur;
+    patch.recordedDuration = rawDur;
   }
   if (req.body?.status) patch.status = String(req.body.status);
   else if (patch.recordingStatus === 'READY' && patch.recordingUrl) {

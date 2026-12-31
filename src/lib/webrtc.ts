@@ -24,7 +24,9 @@ export type LiveSignalType =
   | 'class_state_changed'
   | 'poll_updated'
   | 'poll_deleted'
-  | 'poll_voted';
+  | 'poll_voted'
+  | 'wb_presence'
+  | 'wb_sync';
 
 export interface MediaDeviceCheckResult {
   hasCamera: boolean;
@@ -452,8 +454,8 @@ export class ClassroomRecorder {
       }
       const candidates = liveAudioCount > 0
         ? [
-            'video/webm;codecs=vp8,opus',
             'video/webm;codecs=vp9,opus',
+            'video/webm;codecs=vp8,opus',
             'video/webm;codecs=h264,opus',
             'video/webm',
             'video/mp4',

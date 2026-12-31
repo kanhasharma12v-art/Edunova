@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   XCircle,
@@ -11,11 +11,20 @@ import {
   BookOpen,
   ArrowRight,
   X,
+  Volume2,
+  VolumeX,
+  AlertCircle,
 } from 'lucide-react';
-import confetti from 'canvas-confetti';
 import { Quiz, QuizAttempt, QuizQuestion } from '../types';
 import { generateAIQuiz } from '../lib/ai';
 import { SUBJECTS } from '../lib/constants';
+import {
+  celebrateQuizPass,
+  getQuizSoundEnabled,
+  isPassingQuizScore,
+  primeQuizAudio,
+  setQuizSoundEnabled,
+} from '../lib/quizCelebration';
 import { useAuth } from '../context/AuthContext';
 
 interface QuizViewProps {
@@ -44,8 +53,28 @@ export const QuizView: React.FC<QuizViewProps> = ({
   const [genTopic, setGenTopic] = useState<string>('');
   const [genCount, setGenCount] = useState<number>(5);
   const [genLoading, setGenLoading] = useState<boolean>(false);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => getQuizSoundEnabled());
+  const celebrationCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      celebrationCleanupRef.current?.();
+      celebrationCleanupRef.current = null;
+    };
+  }, []);
+
+  const toggleQuizSound = () => {
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    setQuizSoundEnabled(next);
+    if (next) {
+      primeQuizAudio();
+    }
+  };
 
   const startQuiz = (quiz: Quiz) => {
+    celebrationCleanupRef.current?.();
+    celebrationCleanupRef.current = null;
     setActiveQuiz(quiz);
     setCurrentQuestionIndex(0);
     setSelectedAnswers({});
@@ -63,6 +92,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
   const handleSubmitQuiz = async () => {
     if (!activeQuiz) return;
+    primeQuizAudio();
 
     let score = 0;
     const total = activeQuiz.questions.length;
@@ -88,18 +118,8 @@ export const QuizView: React.FC<QuizViewProps> = ({
       answers: answersArr,
     });
 
-    // Trigger celebratory confetti if score is >= 60%
-    if (score / total >= 0.6) {
-      try {
-        confetti({
-          particleCount: 80,
-          spread: 70,
-          origin: { y: 0.6 },
-        });
-      } catch {
-        // ignore in non-browser env
-      }
-    }
+    celebrationCleanupRef.current?.();
+    celebrationCleanupRef.current = celebrateQuizPass(score, total).cleanup;
   };
 
   const handleGenerateQuiz = async (e: React.FormEvent) => {
@@ -147,19 +167,30 @@ export const QuizView: React.FC<QuizViewProps> = ({
       });
     }
 
+    const scorePct = totalQuestions > 0 ? Math.round((finalScore / totalQuestions) * 100) : 0;
+    const passed = isPassingQuizScore(finalScore, totalQuestions);
+
     return (
       <div className="space-y-5 sm:space-y-6 pb-6 lg:pb-8">
         {/* Quiz Header Bar */}
-        <div className="bg-white dark:bg-[#110e2b] rounded-2xl p-5 border border-slate-200 dark:border-violet-400/15 shadow-xs flex items-center justify-between">
-          <div>
-            <span className="text-[11px] font-bold text-indigo-700 bg-indigo-50 px-2.5 py-0.5 rounded-full">
+        <div className="bg-white dark:bg-[#110e2b] rounded-2xl p-5 border border-slate-200 dark:border-violet-400/15 shadow-xs flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <span className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-0.5 rounded-full">
               {activeQuiz.subject} • {activeQuiz.chapter}
             </span>
-            <h2 className="text-base font-black text-slate-900 mt-1">{activeQuiz.title}</h2>
+            <h2 className="text-base font-black text-slate-900 dark:text-white mt-1 truncate">
+              {activeQuiz.title}
+            </h2>
           </div>
           <button
-            onClick={() => setActiveQuiz(null)}
-            className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-full transition"
+            type="button"
+            onClick={() => {
+              celebrationCleanupRef.current?.();
+              celebrationCleanupRef.current = null;
+              setActiveQuiz(null);
+            }}
+            aria-label="Close quiz"
+            className="p-2 text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-full transition cursor-pointer shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
@@ -167,49 +198,87 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
         {/* Results Screen */}
         {isSubmitted ? (
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-xl text-center space-y-6 animate-in fade-in">
-            <div className="w-16 h-16 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto shadow-inner">
-              <Award className="w-8 h-8" />
+          <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 sm:p-8 border border-slate-200 dark:border-slate-800 shadow-xl text-center space-y-6 animate-in fade-in">
+            <div
+              className={`w-16 h-16 rounded-2xl flex items-center justify-center mx-auto ${
+                passed
+                  ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400'
+                  : 'bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {passed ? <Award className="w-8 h-8" /> : <RotateCcw className="w-7 h-7" />}
             </div>
 
-            <div>
-              <h3 className="text-xl font-black text-slate-900">Quiz Completed!</h3>
-              <p className="text-xs text-slate-500 mt-1">
-                You scored <span className="font-bold text-emerald-600">{finalScore}</span> out of {totalQuestions} (
-                {Math.round((finalScore / totalQuestions) * 100)}%)
+            <div className="space-y-1.5">
+              <h3 className="text-xl font-black text-slate-900 dark:text-white">
+                {passed ? 'Passed! Great Job' : 'Quiz Completed — Keep Practicing'}
+              </h3>
+              <p
+                className={`text-xs font-semibold inline-flex items-center justify-center gap-1.5 ${
+                  passed
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-amber-700 dark:text-amber-400'
+                }`}
+              >
+                {passed ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {passed
+                    ? `Passed with ${scorePct}% (60% required)`
+                    : `Scored ${scorePct}% — 60% needed to pass`}
+                </span>
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                You scored{' '}
+                <span
+                  className={`font-bold ${
+                    passed ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {finalScore}
+                </span>{' '}
+                out of {totalQuestions} ({scorePct}%)
               </p>
             </div>
 
             {/* Answer Review list */}
-            <div className="text-left space-y-4 pt-4 border-t border-slate-100 max-h-96 overflow-y-auto">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">Question Review & Explanations</h4>
+            <div className="text-left space-y-4 pt-4 border-t border-slate-100 dark:border-slate-800 max-h-96 overflow-y-auto">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Question Review & Explanations
+              </h4>
               {activeQuiz.questions.map((question, idx) => {
                 const userChoice = selectedAnswers[idx];
                 const isCorrect = userChoice === question.correctOption;
                 return (
-                  <div key={idx} className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-2 text-xs">
+                  <div
+                    key={idx}
+                    className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70 space-y-2 text-xs"
+                  >
                     <div className="flex items-start gap-2">
                       {isCorrect ? (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                       ) : (
-                        <XCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <XCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
                       )}
                       <div>
-                        <p className="font-bold text-slate-900">
+                        <p className="font-bold text-slate-900 dark:text-white">
                           {idx + 1}. {question.question}
                         </p>
-                        <p className="text-[11px] text-slate-500 mt-0.5">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                           Your choice: {userChoice !== undefined ? question.options[userChoice] : 'Unanswered'}
                         </p>
                         {!isCorrect && (
-                          <p className="text-[11px] font-semibold text-emerald-700 mt-0.5">
+                          <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
                             Correct: {question.options[question.correctOption]}
                           </p>
                         )}
                       </div>
                     </div>
-                    <div className="p-2.5 rounded-xl bg-white border border-slate-200 text-slate-700 text-[11px] leading-relaxed">
-                      <span className="font-bold text-indigo-700">Explanation: </span>
+                    <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-[11px] leading-relaxed">
+                      <span className="font-bold text-indigo-700 dark:text-indigo-400">Explanation: </span>
                       {question.explanation}
                     </div>
                   </div>
@@ -217,34 +286,63 @@ export const QuizView: React.FC<QuizViewProps> = ({
               })}
             </div>
 
-            <div className="flex items-center justify-center gap-3 pt-2">
+            <div className="flex items-center justify-center gap-2.5 flex-wrap pt-2">
               <button
+                type="button"
+                onClick={toggleQuizSound}
+                aria-label={soundEnabled ? 'Mute celebration sound' : 'Unmute celebration sound'}
+                className="h-10 px-4 rounded-2xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-xs transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                <span>{soundEnabled ? 'Sound On' : 'Sound Muted'}</span>
+              </button>
+              {passed && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    primeQuizAudio();
+                    celebrationCleanupRef.current?.();
+                    celebrationCleanupRef.current = celebrateQuizPass(finalScore, totalQuestions).cleanup;
+                  }}
+                  className="h-10 px-4 rounded-2xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 font-bold text-xs transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Replay Celebration</span>
+                </button>
+              )}
+              <button
+                type="button"
                 onClick={() => startQuiz(activeQuiz)}
-                className="px-4 py-2.5 rounded-2xl bg-slate-900 text-white font-bold text-xs hover:bg-black transition flex items-center gap-1.5"
+                className="h-10 px-4 rounded-2xl bg-slate-900 dark:bg-slate-800 text-white font-bold text-xs hover:bg-black dark:hover:bg-slate-700 transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <RotateCcw className="w-4 h-4" />
                 <span>Retry Quiz</span>
               </button>
               <button
-                onClick={() => setActiveQuiz(null)}
-                className="px-4 py-2.5 rounded-2xl bg-indigo-600 text-white font-bold text-xs hover:bg-indigo-700 transition"
+                type="button"
+                onClick={() => {
+                  celebrationCleanupRef.current?.();
+                  celebrationCleanupRef.current = null;
+                  setActiveQuiz(null);
+                }}
+                className="h-10 px-4 rounded-2xl bg-indigo-600 text-white font-bold text-xs hover:bg-indigo-700 transition cursor-pointer whitespace-nowrap shrink-0"
               >
                 Done
               </button>
             </div>
           </div>
         ) : (
-          /* Active Question Question Card */
-          <div className="bg-white rounded-3xl p-6 sm:p-7 border border-slate-200 shadow-md space-y-5">
+          /* Active Question Card */
+          <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 sm:p-7 border border-slate-200 dark:border-slate-800 shadow-md space-y-5">
             {/* Question Progress bar */}
             <div>
-              <div className="flex items-center justify-between text-xs text-slate-500 font-semibold mb-2">
+              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-semibold mb-2 tabular-nums">
                 <span>
                   Question {currentQuestionIndex + 1} of {totalQuestions}
                 </span>
                 <span>{Math.round(((currentQuestionIndex + 1) / totalQuestions) * 100)}%</span>
               </div>
-              <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+              <div className="w-full h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-indigo-600 rounded-full transition-all duration-300"
                   style={{ width: `${((currentQuestionIndex + 1) / totalQuestions) * 100}%` }}
@@ -254,7 +352,9 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
             {/* Question Text */}
             <div className="py-2">
-              <h3 className="text-base sm:text-lg font-bold text-slate-900 leading-relaxed">{q.question}</h3>
+              <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white leading-relaxed">
+                {q.question}
+              </h3>
             </div>
 
             {/* 4 MCQ Options */}
@@ -266,16 +366,19 @@ export const QuizView: React.FC<QuizViewProps> = ({
                 return (
                   <button
                     key={optIdx}
+                    type="button"
                     onClick={() => handleSelectOption(optIdx)}
-                    className={`w-full p-3.5 rounded-2xl text-left text-xs font-semibold border transition flex items-center gap-3 ${
+                    className={`w-full p-3.5 rounded-2xl text-left text-xs font-semibold border transition flex items-center gap-3 cursor-pointer ${
                       isSelected
-                        ? 'bg-indigo-50 border-indigo-500 text-indigo-950 shadow-sm'
-                        : 'bg-slate-50/60 border-slate-200 text-slate-800 hover:bg-slate-100 hover:border-slate-300'
+                        ? 'bg-indigo-50 dark:bg-indigo-950/50 border-indigo-500 text-indigo-950 dark:text-indigo-100 shadow-sm'
+                        : 'bg-slate-50/60 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 hover:border-slate-300 dark:hover:border-slate-600'
                     }`}
                   >
                     <span
-                      className={`w-7 h-7 rounded-xl flex items-center justify-center font-bold text-xs ${
-                        isSelected ? 'bg-indigo-600 text-white shadow-sm' : 'bg-white border border-slate-300 text-slate-600'
+                      className={`w-7 h-7 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 ${
+                        isSelected
+                          ? 'bg-indigo-600 text-white shadow-sm'
+                          : 'bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-200'
                       }`}
                     >
                       {optionLetter}
@@ -287,11 +390,12 @@ export const QuizView: React.FC<QuizViewProps> = ({
             </div>
 
             {/* Question Navigation Controls */}
-            <div className="flex items-center justify-between pt-4 border-t border-slate-100">
+            <div className="flex items-center justify-between pt-4 border-t border-slate-100 dark:border-slate-800">
               <button
+                type="button"
                 onClick={() => setCurrentQuestionIndex((prev) => Math.max(0, prev - 1))}
                 disabled={currentQuestionIndex === 0}
-                className="px-4 py-2 text-xs font-bold text-slate-600 disabled:opacity-40 hover:bg-slate-100 rounded-xl transition"
+                className="px-4 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition cursor-pointer"
               >
                 Previous
               </button>

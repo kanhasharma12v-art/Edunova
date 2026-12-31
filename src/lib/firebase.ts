@@ -14,6 +14,7 @@ import {
   User,
 } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
+import { getStorage, type FirebaseStorage } from 'firebase/storage';
 import defaultFirebaseConfig from '../../firebase-applet-config.json';
 
 type PublicFirebaseConfig = {
@@ -74,6 +75,9 @@ const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
 // CRITICAL: Initialize Firestore with the exact database ID from config
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const storage: FirebaseStorage | null = firebaseConfig.storageBucket
+  ? getStorage(app)
+  : null;
 export const auth = getAuth(app);
 auth.languageCode = 'en';
 

@@ -44,7 +44,7 @@ import {
   Table2,
   Wand2,
 } from 'lucide-react';
-import confetti from 'canvas-confetti';
+import { celebrateQuizPass, primeQuizAudio } from '../lib/quizCelebration';
 import { askAITutor, speakText, stopSpeaking, generateAIFlashcards, generateAIQuiz } from '../lib/ai';
 import {
   startVoiceToTextSession,
@@ -825,6 +825,14 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   const [quizSubmitted, setQuizSubmitted] = useState<boolean>(false);
 
   const [autoQzTopicLabel, setAutoQzTopicLabel] = useState<string>('');
+  const quizCelebrationCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      quizCelebrationCleanupRef.current?.();
+      quizCelebrationCleanupRef.current = null;
+    };
+  }, []);
 
   const runQuizSynthesis = async (params: {
     subject: string;
@@ -908,6 +916,7 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
 
   const handleQuizSubmit = async () => {
     if (!activeQuizSession) return;
+    primeQuizAudio();
     let score = 0;
     let wrongCount = 0;
     const total = activeQuizSession.questions.length;
@@ -951,11 +960,8 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
       answers: answersArr,
     });
 
-    if (score / total >= 0.6) {
-      try {
-        confetti({ particleCount: 70, spread: 60, origin: { y: 0.6 } });
-      } catch {}
-    }
+    quizCelebrationCleanupRef.current?.();
+    quizCelebrationCleanupRef.current = celebrateQuizPass(score, total).cleanup;
   };
 
   const handleDiagnoseMisconception = async (idx: number, q: any) => {

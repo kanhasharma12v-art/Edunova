@@ -48,6 +48,7 @@ export interface UseLiveMediaOptions {
   initialAudioEnabled: boolean;
   initialVideoEnabled: boolean;
   sessionToken?: string | null;
+  useRoomAudioRenderer?: boolean;
   onSignalEvent?: (signal: IncomingSignal) => void;
   onMediaStateChange?: (state: {
     isMuted: boolean;
@@ -71,6 +72,7 @@ export interface UseLiveMediaReturn {
   connectionState: LiveConnectionState;
   connectionStats: LiveConnectionStats;
   transportMode: 'livekit' | 'webrtc_p2p';
+  livekitRoom: Room | null;
   builtInTurn: boolean;
   localStream: MediaStream | null;
   screenStream: MediaStream | null;
@@ -99,7 +101,8 @@ export interface UseLiveMediaReturn {
   sendSignal: (
     type: LiveSignalType,
     payload: any,
-    targetUserId?: string
+    targetUserId?: string,
+    opts?: { unreliable?: boolean; livekitOnly?: boolean }
   ) => Promise<{ ok: boolean; status?: number; error?: string }>;
   clearMediaError: () => void;
   retryMedia: () => Promise<void>;
@@ -155,6 +158,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     initialAudioEnabled,
     initialVideoEnabled,
     sessionToken,
+    useRoomAudioRenderer = false,
     onSignalEvent,
     onMediaStateChange,
   } = options;
@@ -198,6 +202,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   const [connectionState, setConnectionState] = useState<LiveConnectionState>('GOOD');
   const [connectionStats, setConnectionStats] = useState<LiveConnectionStats>(DEFAULT_STATS);
   const [transportMode, setTransportMode] = useState<'livekit' | 'webrtc_p2p'>('webrtc_p2p');
+  const [livekitRoom, setLivekitRoom] = useState<Room | null>(null);
   const [builtInTurn, setBuiltInTurn] = useState(false);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
@@ -274,12 +279,16 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       connectionState: connStateRef.current,
     };
     onMediaStateChangeRef.current?.(state);
-    signalingRef.current?.sendSignal('stream_state', {
-      isMuted: state.isMuted,
-      hasVideo: state.hasVideo,
-      isScreenSharing: state.isScreenSharing,
-      facingMode: state.facingMode,
-    });
+    // LiveKit SFU natively broadcasts TrackMuted/TrackUnmuted/Subscribed to all viewers O(1);
+    // avoid spamming HTTP /api/live/signal/send on every mute toggle when on LiveKit.
+    if (transportModeRef.current !== 'livekit') {
+      signalingRef.current?.sendSignal('stream_state', {
+        isMuted: state.isMuted,
+        hasVideo: state.hasVideo,
+        isScreenSharing: state.isScreenSharing,
+        facingMode: state.facingMode,
+      });
+    }
   }, []);
 
   const syncRemotePeersState = useCallback(() => {
@@ -484,7 +493,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
               tracks.push(aTrack);
               activeAudioTrackSids.add(pub.trackSid);
               foundAnyAudioTrack = true;
-              attachLkAudioTrack(pub.track as RemoteTrack, pub.trackSid, room);
+              if (!useRoomAudioRenderer) {
+                attachLkAudioTrack(pub.track as RemoteTrack, pub.trackSid, room);
+              }
               if (!pub.isMuted && (metaRole === 'teacher' || room.remoteParticipants.size === 1)) {
                 foundLiveTeacherAudio = true;
               }
@@ -546,7 +557,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       }
       setRemotePeers(nextPeers);
     },
-    [attachLkAudioTrack, detachLkAudioTrack]
+    [attachLkAudioTrack, detachLkAudioTrack, useRoomAudioRenderer]
   );
 
   const rebuildLocalStreamState = useCallback(() => {
@@ -1002,6 +1013,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     if (livekitRoomRef.current) {
       const lk = livekitRoomRef.current;
       livekitRoomRef.current = null;
+      if (mountedRef.current) setLivekitRoom(null);
       try {
         lk.removeAllListeners();
         void lk.disconnect();
@@ -1682,7 +1694,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
                 readyState: track.mediaStreamTrack?.readyState,
                 canPlaybackAudio: room.canPlaybackAudio,
               });
-              if (track.kind === Track.Kind.Audio) {
+              if (track.kind === Track.Kind.Audio && !useRoomAudioRenderer) {
                 attachLkAudioTrack(track, publication.trackSid, room);
               }
               syncLiveKitParticipants(room);
@@ -1776,6 +1788,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
           room.on(RoomEvent.Disconnected, () => {
             if (isStale()) return;
             livekitRoomRef.current = null;
+            setLivekitRoom(null);
             connStateRef.current = 'DISCONNECTED';
             setConnectionState('DISCONNECTED');
             setConnectionStats((prev) => ({ ...prev, state: 'DISCONNECTED', activePeers: 0 }));
@@ -1817,6 +1830,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
           }
 
           livekitRoomRef.current = room;
+          setLivekitRoom(room);
           transportModeRef.current = 'livekit';
           setTransportMode('livekit');
           setBuiltInTurn(Boolean(tokenData.builtInTurn ?? true));
@@ -1989,6 +2003,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
           }
           livekitRoomRef.current = null;
         }
+        setLivekitRoom(null);
         transportModeRef.current = 'webrtc_p2p';
         if (mountedRef.current) {
           setTransportMode('webrtc_p2p');
@@ -2600,7 +2615,12 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
   }, []);
 
   const sendSignal = useCallback(
-    async (type: LiveSignalType, payload: any, targetUserId?: string) => {
+    async (
+      type: LiveSignalType,
+      payload: any,
+      targetUserId?: string,
+      opts?: { unreliable?: boolean; livekitOnly?: boolean }
+    ) => {
       const lk = livekitRoomRef.current;
       let lkSent = false;
       if (lk && lk.state === 'connected') {
@@ -2616,11 +2636,14 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
               ts: Date.now(),
             })
           );
-          await lk.localParticipant.publishData(encoded, { reliable: true });
+          await lk.localParticipant.publishData(encoded, { reliable: !opts?.unreliable });
           lkSent = true;
         } catch {
-          // Fall through to HTTP signaling
+          // Fall through to HTTP signaling if allowed
         }
+      }
+      if (opts?.livekitOnly || type === 'wb_presence') {
+        return lkSent ? { ok: true } : { ok: false, error: 'LiveKit DataChannel unavailable' };
       }
       if (!signalingRef.current) {
         return lkSent ? { ok: true } : { ok: false, error: 'Not connected to classroom signaling.' };
@@ -2720,6 +2743,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     connectionState,
     connectionStats,
     transportMode,
+    livekitRoom,
     builtInTurn,
     localStream,
     screenStream,

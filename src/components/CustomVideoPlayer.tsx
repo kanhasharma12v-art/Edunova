@@ -181,10 +181,11 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
   const mediaSourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const mediaSourceVideoElRef = useRef<HTMLVideoElement | null>(null);
 
-  // WebM Infinity duration probe guards
+  // WebM Infinity duration probe & autoplay guards
   const probingDurationRef = useRef(false);
   const probedSrcRef = useRef<string>('');
   const maxObservedTimeRef = useRef<number>(0);
+  const autoplayAttemptedKeyRef = useRef<string>('');
 
   // Hold-to-2x refs
   const holdTimerRef = useRef<number | null>(null);
@@ -254,7 +255,9 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
   const [controlsVisible, setControlsVisible] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [maxObservedTime, setMaxObservedTime] = useState(0);
   const [bufferedRanges, setBufferedRanges] = useState<BufferedRangePct[]>([]);
+  const [autoplayMutedFallback, setAutoplayMutedFallback] = useState(false);
 
   const [volume, setVolume] = useState<number>(() => {
     try {
@@ -280,6 +283,11 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
   });
   const [isHolding2x, setIsHolding2x] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isLandscapeViewport, setIsLandscapeViewport] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.innerWidth > window.innerHeight && window.innerHeight <= 620
+      : false
+  );
   const [isDraggingScrub, setIsDraggingScrub] = useState(false);
   const [fitMode, setFitMode] = useState<'contain' | 'cover'>(() => {
     try {
@@ -353,8 +361,8 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
   const effectiveDuration = useMemo(() => {
     const safeFallback =
       Number.isFinite(fallbackDurationSec) && fallbackDurationSec > 0 ? fallbackDurationSec : 0;
-    return Math.max(duration, safeFallback, maxObservedTimeRef.current);
-  }, [duration, fallbackDurationSec]);
+    return Math.max(duration, safeFallback, maxObservedTime);
+  }, [duration, fallbackDurationSec, maxObservedTime]);
 
   currentTimeRef.current = currentTime;
   effectiveDurationRef.current = effectiveDuration;
@@ -456,7 +464,7 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
       probedSrcRef.current = srcKey;
       return;
     }
-    if (!v.paused) return;
+    if (v.readyState < 1 || !v.paused) return;
 
     probedSrcRef.current = srcKey;
     probingDurationRef.current = true;
@@ -595,10 +603,12 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
   // Reset source-bound state when media URL actually changes
   useEffect(() => {
     maxObservedTimeRef.current = 0;
+    setMaxObservedTime(0);
     stallRetryCountRef.current = 0;
     setLoopAState(null);
     setLoopBState(null);
     setHasEnded(false);
+    setAutoplayMutedFallback(false);
   }, [activeSrc]);
 
   // Reset per-element stream metadata on source change or manual/auto reload
@@ -618,6 +628,47 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
       setAudioBoost(1);
     }
   }, [activeSrc, reloadNonce]);
+
+  // Clean autoplay with automatic muted fallback + Tap-to-Unmute prompt when browser blocks audio
+  useEffect(() => {
+    const v = videoRef.current;
+    const key = `${activeSrc}-${reloadNonce}`;
+    if (!v || !activeSrc || autoplayAttemptedKeyRef.current === key) return;
+    autoplayAttemptedKeyRef.current = key;
+
+    let cancelled = false;
+    const startPlayback = async () => {
+      try {
+        v.volume = volume;
+        v.muted = isMuted;
+        const p = v.play();
+        if (p && typeof p.then === 'function') {
+          await p;
+        }
+      } catch (err) {
+        if (cancelled) return;
+        const domErr = err as { name?: string; message?: string } | undefined;
+        const isNotAllowed =
+          domErr?.name === 'NotAllowedError' ||
+          /not allowed|user didn'?t interact|autoplay/i.test(domErr?.message || '');
+        if (isNotAllowed) {
+          v.muted = true;
+          setIsMuted(true);
+          setAutoplayMutedFallback(true);
+          try {
+            await v.play();
+          } catch {
+            // Even muted autoplay blocked; user can tap Play
+          }
+        }
+      }
+    };
+
+    void startPlayback();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSrc, reloadNonce, isMuted, volume]);
 
   // Track real browser offline/online state
   useEffect(() => {
@@ -692,9 +743,20 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
 
   useEffect(() => {
     setIsFullscreen(isNativeFullscreen());
-    return addFullscreenChangeListener(() => {
+    const unsubFs = addFullscreenChangeListener(() => {
       setIsFullscreen(isNativeFullscreen());
     });
+    const updateOrientation = () => {
+      setIsLandscapeViewport(window.innerWidth > window.innerHeight && window.innerHeight <= 620);
+    };
+    updateOrientation();
+    window.addEventListener('resize', updateOrientation);
+    window.addEventListener('orientationchange', updateOrientation);
+    return () => {
+      unsubFs();
+      window.removeEventListener('resize', updateOrientation);
+      window.removeEventListener('orientationchange', updateOrientation);
+    };
   }, []);
 
   // Keyboard shortcuts
@@ -824,10 +886,15 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
       }
     }
     const maxD = effectiveDuration > 0 ? effectiveDuration : Infinity;
-    const next = Math.max(0, Math.min(maxD, v.currentTime + deltaSec));
-    try {
-      v.currentTime = next;
-    } catch {}
+    const baseTime = pendingRestoreRef.current ? pendingRestoreRef.current.time : v.currentTime;
+    const next = Math.max(0, Math.min(maxD, baseTime + deltaSec));
+    if (v.readyState < 1) {
+      pendingRestoreRef.current = { time: next, wasPlaying: !v.paused, rate: speed };
+    } else {
+      try {
+        v.currentTime = next;
+      } catch {}
+    }
     lastPlayTimeRef.current = next;
     playSegmentStartRef.current = v.paused ? null : next;
     setCurrentTime(next);
@@ -848,9 +915,13 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
       }
     }
     const clamped = maxD > 0 ? Math.max(0, Math.min(maxD, targetSec)) : Math.max(0, targetSec);
-    try {
-      v.currentTime = clamped;
-    } catch {}
+    if (v.readyState < 1) {
+      pendingRestoreRef.current = { time: clamped, wasPlaying: !v.paused, rate: speed };
+    } else {
+      try {
+        v.currentTime = clamped;
+      } catch {}
+    }
     lastPlayTimeRef.current = clamped;
     playSegmentStartRef.current = v.paused ? null : clamped;
     setCurrentTime(clamped);
@@ -859,10 +930,51 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     revealControls();
   };
 
+  const resumeSuspendedAudioContext = async () => {
+    try {
+      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+        await audioCtxRef.current.resume().catch(() => {});
+      } else if (!audioCtxRef.current) {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          await ctx.resume().catch(() => {});
+          audioCtxRef.current = ctx;
+        }
+      }
+    } catch {}
+  };
+
+  const handleTapToUnmute = async () => {
+    const v = videoRef.current;
+    if (v) {
+      v.muted = false;
+      v.volume = 1.0;
+    }
+    setIsMuted(false);
+    setVolume(1.0);
+    setAutoplayMutedFallback(false);
+    await resumeSuspendedAudioContext();
+    if (v && v.paused && !errorMsg) {
+      void v.play().catch(() => {});
+    }
+    try {
+      localStorage.setItem('edunova_player_muted', '0');
+      localStorage.setItem('edunova_player_volume', '1');
+    } catch {}
+    showHud('Audio Unmuted');
+  };
+
   const toggleMute = () => {
     const v = videoRef.current;
     const nextMuted = !isMuted;
     setIsMuted(nextMuted);
+    if (!nextMuted) {
+      setAutoplayMutedFallback(false);
+      void resumeSuspendedAudioContext();
+    }
     if (v) v.muted = nextMuted;
     try {
       localStorage.setItem('edunova_player_muted', nextMuted ? '1' : '0');
@@ -875,6 +987,10 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     setVolume(clamped);
     const shouldMute = clamped === 0;
     setIsMuted(shouldMute);
+    if (!shouldMute) {
+      setAutoplayMutedFallback(false);
+      void resumeSuspendedAudioContext();
+    }
     if (videoRef.current) {
       videoRef.current.volume = clamped;
       videoRef.current.muted = shouldMute;
@@ -1118,6 +1234,9 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
 
   const handleScrubberPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
+    if (e.pointerType !== 'mouse') {
+      setHoverTime(null);
+    }
     if (isDraggingScrubRef.current) {
       isDraggingScrubRef.current = false;
       setIsDraggingScrub(false);
@@ -1240,7 +1359,7 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     toggleComments: onToggleComments,
   };
 
-  // Single-tap vs double-tap stage gestures
+  // Single-tap toggles controls smoothly; double-tap left/right seeks ±10s
   const handleStageTap = (e: React.MouseEvent<HTMLDivElement>) => {
     if (suppressClickAfterHoldRef.current) {
       suppressClickAfterHoldRef.current = false;
@@ -1271,13 +1390,16 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
     singleTapTimerRef.current = window.setTimeout(() => {
       singleTapTimerRef.current = null;
-      if (relX > 0.34 && relX < 0.66) {
-        togglePlayPause();
-      } else if (controlsVisible && isPlaying) {
-        setControlsVisible(false);
-      } else {
-        revealControls();
-      }
+      setControlsVisible((prev) => {
+        const next = !prev;
+        if (next) {
+          scheduleAutoHide();
+        } else if (hideTimerRef.current) {
+          window.clearTimeout(hideTimerRef.current);
+          hideTimerRef.current = null;
+        }
+        return next;
+      });
     }, 220);
   };
 
@@ -1295,7 +1417,7 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
     loopB !== null && effectiveDuration > 0 ? Math.max(0, Math.min(100, (loopB / effectiveDuration) * 100)) : null;
   const hasActiveLoop = loopA !== null || loopB !== null;
   const chromeShown =
-    controlsVisible || !isPlaying || isDraggingScrub || settingsOpen !== 'none' || menuOpen || showShortcuts;
+    controlsVisible || isDraggingScrub || settingsOpen !== 'none' || menuOpen || showShortcuts;
 
   const remainingSec = effectiveDuration > 0 ? Math.max(0, effectiveDuration - currentTime) : 0;
   const primaryTimeLabel =
@@ -1328,7 +1450,11 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
         src={activeSrc}
         poster={poster}
         playsInline
-        preload="metadata"
+        preload={
+          activeSrc.includes('.webm') || activeSrc.includes('live_recordings') || activeSrc.includes('recordings')
+            ? 'auto'
+            : 'metadata'
+        }
         className={`w-full h-full bg-black transition-[object-fit] duration-150 ${
           fitMode === 'cover' ? 'object-cover' : 'object-contain'
         }`}
@@ -1454,6 +1580,9 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
           const nowT = v.currentTime;
           if (Number.isFinite(nowT) && nowT > maxObservedTimeRef.current) {
             maxObservedTimeRef.current = nowT;
+            if (Math.floor(nowT) > Math.floor(maxObservedTime)) {
+              setMaxObservedTime(nowT);
+            }
           }
 
           // Smooth A–B segment looping
@@ -1538,8 +1667,8 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
       {/* Top Gradient Scrim Bar */}
       <div
         data-player-control
-        className={`absolute inset-x-0 top-0 z-20 px-2.5 sm:px-4 pt-2.5 pb-10 bg-gradient-to-b from-black/85 via-black/40 to-transparent flex items-center justify-between gap-2 transition-opacity duration-200 ${
-          chromeShown ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        className={`absolute inset-x-0 top-0 z-20 px-2.5 sm:px-4 pt-2.5 pb-10 bg-gradient-to-b from-black/85 via-black/40 to-transparent flex items-center justify-between gap-2 transition-all duration-300 ease-out ${
+          chromeShown ? 'translate-y-0 opacity-100 pointer-events-auto' : '-translate-y-full opacity-0 pointer-events-none'
         }`}
       >
         <div className="flex items-center gap-2 min-w-0">
@@ -1612,7 +1741,7 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
           </button>
 
           {menuOpen && (
-            <div className="absolute top-11 right-0 w-56 rounded-xl bg-neutral-950/95 backdrop-blur-xl border border-white/15 shadow-2xl overflow-hidden text-xs text-slate-100 z-40 py-1">
+            <div className="absolute top-11 right-0 w-56 max-h-[min(58dvh,280px)] overflow-y-auto rounded-xl bg-neutral-950/95 backdrop-blur-xl border border-white/15 shadow-2xl text-xs text-slate-100 z-40 py-1">
               {onToggleDetails && (
                 <button
                   type="button"
@@ -1818,6 +1947,22 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
         </div>
       )}
 
+      {/* Prominent Tap to Unmute Overlay when browser blocked unmuted autoplay */}
+      {autoplayMutedFallback && !errorMsg && (
+        <button
+          type="button"
+          data-player-control
+          onClick={(e) => {
+            e.stopPropagation();
+            void handleTapToUnmute();
+          }}
+          className="absolute bottom-20 left-1/2 -translate-x-1/2 z-30 h-10 px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-neutral-950 font-extrabold text-xs sm:text-sm inline-flex items-center gap-2 shadow-[0_10px_30px_rgba(0,0,0,0.6)] border border-white/40 cursor-pointer active:scale-95 transition-transform animate-pulse"
+        >
+          <VolumeX className="w-4 h-4 shrink-0" />
+          <span>Tap to Unmute</span>
+        </button>
+      )}
+
       {/* Center Play / Replay Button */}
       {!isPlaying && !isBuffering && !errorMsg && !showShortcuts && (
         <button
@@ -1892,8 +2037,8 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
       {/* Clean Full-Width Bottom Cinema Scrim & Controls */}
       <div
         data-player-control
-        className={`absolute inset-x-0 bottom-0 z-20 px-2.5 sm:px-4 pt-8 pb-2 sm:pb-2.5 bg-gradient-to-t from-black/92 via-black/60 to-transparent transition-opacity duration-200 ${
-          chromeShown ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        className={`absolute inset-x-0 bottom-0 z-20 px-2.5 sm:px-4 pt-8 pb-2 sm:pb-2.5 bg-gradient-to-t from-black/92 via-black/60 to-transparent transition-all duration-300 ease-out ${
+          chromeShown ? 'translate-y-0 opacity-100 pointer-events-auto' : 'translate-y-full opacity-0 pointer-events-none'
         }`}
       >
         {/* Interactive Timeline Scrubber */}
@@ -2076,7 +2221,7 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
               <span className="absolute text-[7px] font-black mt-0.5 tabular-nums">10</span>
             </button>
 
-            <div className="flex items-center group/vol shrink-0">
+            <div className="relative flex items-center group/vol shrink-0">
               <button
                 type="button"
                 onClick={toggleMute}
@@ -2094,16 +2239,21 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
                   }`}
                 />
               </button>
-              <input
-                type="range"
-                aria-label="Volume"
-                min={0}
-                max={1}
-                step={0.05}
-                value={isMuted ? 0 : volume}
-                onChange={(e) => handleVolumeChange(Number(e.target.value))}
-                className="hidden sm:block w-0 group-hover/vol:w-18 focus:w-18 transition-[width] duration-150 accent-sky-400 cursor-pointer opacity-0 group-hover/vol:opacity-100 focus:opacity-100"
-              />
+              <div className="hidden sm:flex items-center gap-1.5 absolute bottom-11 left-1/2 -translate-x-1/2 px-2.5 py-2 rounded-xl bg-neutral-950/95 backdrop-blur-xl border border-white/15 shadow-2xl opacity-0 pointer-events-none group-hover/vol:opacity-100 group-hover/vol:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto transition-opacity duration-150 z-40">
+                <input
+                  type="range"
+                  aria-label="Volume"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={isMuted ? 0 : volume}
+                  onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                  className="w-24 accent-sky-400 cursor-pointer"
+                />
+                <span className="text-[10px] font-semibold tabular-nums text-slate-200 w-7 text-right">
+                  {isMuted ? '0%' : `${Math.round(volume * 100)}%`}
+                </span>
+              </div>
             </div>
 
             <button
@@ -2157,7 +2307,7 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
                 onClick={onToggleNotes}
                 aria-label="Notes and materials"
                 title="Notes & Materials"
-                className="hidden sm:flex w-9 h-10 items-center justify-center rounded-lg hover:bg-white/15 active:scale-95 cursor-pointer transition-colors"
+                className="w-9 h-10 flex items-center justify-center rounded-lg hover:bg-white/15 active:scale-95 cursor-pointer transition-colors"
               >
                 <FileText className="w-4.5 h-4.5" />
               </button>
@@ -2207,7 +2357,7 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
 
             {/* Settings Popover */}
             {settingsOpen !== 'none' && (
-              <div className="absolute bottom-12 right-0 w-64 max-h-[65vh] overflow-y-auto rounded-xl bg-neutral-950/95 backdrop-blur-xl border border-white/15 shadow-2xl text-xs text-slate-100 z-40">
+              <div className="absolute bottom-12 right-0 w-64 max-h-[min(58dvh,280px)] overflow-y-auto rounded-xl bg-neutral-950/95 backdrop-blur-xl border border-white/15 shadow-2xl text-xs text-slate-100 z-40">
                 {settingsOpen === 'main' && (
                   <div className="p-1.5 space-y-0.5">
                     <button
@@ -2477,11 +2627,14 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
         </div>
       </div>
 
-      {/* Landscape Fullscreen Slide-Over Drawer */}
-      {isFullscreen && fullscreenDrawerContent && (
+      {/* Landscape / Fullscreen Translucent Slide-Over Drawer (Comments & Notes) */}
+      {(isFullscreen || isLandscapeViewport) && fullscreenDrawerContent && (
         <aside
           data-player-control
-          className="fixed inset-y-0 right-0 z-50 w-[min(36vw,340px)] min-w-[240px] max-w-[360px] bg-neutral-950/94 backdrop-blur-2xl border-l border-white/15 text-slate-100 flex flex-col shadow-2xl"
+          onClick={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+          className="absolute inset-y-0 right-0 z-[70] w-[min(42vw,340px)] min-w-[230px] max-w-[360px] bg-neutral-950/92 backdrop-blur-2xl border-l border-white/15 text-slate-100 flex flex-col shadow-2xl"
         >
           <div className="h-10 px-3 border-b border-white/12 flex items-center justify-between shrink-0">
             <h3 className="text-xs font-bold text-white truncate">
@@ -2489,7 +2642,10 @@ export const CustomVideoPlayer: React.FC<CustomVideoPlayerProps> = ({
             </h3>
             <button
               type="button"
-              onClick={onCloseFullscreenDrawer}
+              onClick={(e) => {
+                e.stopPropagation();
+                onCloseFullscreenDrawer?.();
+              }}
               aria-label="Close panel"
               className="w-7 h-7 rounded-full hover:bg-white/15 flex items-center justify-center cursor-pointer"
             >

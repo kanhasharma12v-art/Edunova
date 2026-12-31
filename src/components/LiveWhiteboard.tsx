@@ -82,7 +82,7 @@ import {
   Magnet,
 } from 'lucide-react';
 import { doc, onSnapshot, setDoc } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
 import {
   InteractiveRuler,
   InteractiveProtractor,
@@ -236,6 +236,23 @@ export function getActiveToolLabel(toolName?: string, eraserMode?: string): stri
   return t.replace(/([A-Z])/g, ' $1').replace(/^./, (c) => c.toUpperCase()).trim();
 }
 
+export interface WhiteboardCompositeSource {
+  bgCanvas: HTMLCanvasElement | null;
+  inkCanvas: HTMLCanvasElement | null;
+  activeCanvas: HTMLCanvasElement | null;
+  background: WhiteboardBackground;
+  customBgColor?: string;
+  elements: WhiteboardElement[];
+  zoom: number;
+  pan: { x: number; y: number };
+  pageIndex: number;
+  totalPages: number;
+  saveState: 'saved' | 'saving' | 'error';
+  hasUndo: boolean;
+  hasRedo: boolean;
+  splitDivider?: { show: boolean; pct: number };
+}
+
 export interface LiveWhiteboardProps {
   classId: string;
   subject?: string;
@@ -250,7 +267,12 @@ export interface LiveWhiteboardProps {
     textSummary: string;
     pageCount: number;
   }) => Promise<void> | void;
-  onCanvasReady?: (canvas: HTMLCanvasElement | null, background: WhiteboardBackground) => void;
+  onCanvasReady?: (
+    canvas: HTMLCanvasElement | null,
+    background: WhiteboardBackground,
+    customBgColor?: string,
+    composite?: WhiteboardCompositeSource
+  ) => void;
   onBoardStateSnapshot?: (snap: {
     pages: WhiteboardPage[];
     activePageIndex: number;
@@ -258,12 +280,30 @@ export interface LiveWhiteboardProps {
     pan: { x: number; y: number };
   }) => void;
   onTeacherPresenceChange?: (presence: TeacherPresencePayload) => void;
+  onBroadcastPresence?: (presence: TeacherPresencePayload, unreliable?: boolean) => void;
+  incomingPresence?: TeacherPresencePayload | null;
+  onBroadcastBoardSync?: (payload: WhiteboardSyncPayload) => void;
+  incomingBoardSync?: WhiteboardSyncPayload | null;
   externalActivePanel?: string | null;
   teacherPipSize?: 'sm' | 'md' | 'lg';
   teacherPipCorner?: 'br' | 'tr' | 'bl' | 'tl';
   sessionToken?: string | null;
   actorRole?: string | null;
 }
+
+export type WhiteboardSyncPayload =
+  | {
+      kind: 'stroke';
+      pageIndex: number;
+      elements: WhiteboardElement[];
+      ts: number;
+    }
+  | {
+      kind: 'state';
+      pages: WhiteboardPage[];
+      activePageIndex: number;
+      ts: number;
+    };
 
 const MAX_PAGES = 30;
 const COLORS = [
@@ -1450,6 +1490,10 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   onCanvasReady,
   onBoardStateSnapshot,
   onTeacherPresenceChange,
+  onBroadcastPresence,
+  incomingPresence = null,
+  onBroadcastBoardSync,
+  incomingBoardSync = null,
   externalActivePanel = null,
   teacherPipSize = 'sm',
   teacherPipCorner = 'br',
@@ -1683,6 +1727,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   const lastPanPointerRef = useRef<{ x: number; y: number } | null>(null);
   const isDrawingRef = useRef(false);
 
+  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1737,15 +1782,55 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     }
   }, [tool]);
 
-  // Report live canvas ref for full-class video recording compositor
+  // Report live composite canvas refs + state for 1:1 full-class video recording compositor
   useEffect(() => {
-    onCanvasReady?.(canvasRef.current, activePage?.background || 'grid');
+    const curElements = activePage?.elements || [];
+    const curRedo = redoStack[activePage?.id || ''] || [];
+    onCanvasReady?.(
+      canvasRef.current,
+      activePage?.background || 'grid',
+      activePage?.customBgColor,
+      {
+        bgCanvas: bgCanvasRef.current,
+        inkCanvas: canvasRef.current,
+        activeCanvas: activeCanvasRef.current,
+        background: activePage?.background || 'grid',
+        customBgColor: activePage?.customBgColor,
+        elements: curElements,
+        zoom,
+        pan,
+        pageIndex: safePageIndex,
+        totalPages: pages.length,
+        saveState,
+        hasUndo: curElements.length > 0,
+        hasRedo: curRedo.length > 0,
+        splitDivider: { show: showSplitDivider, pct: splitPct },
+      }
+    );
+  }, [
+    onCanvasReady,
+    activePage?.id,
+    activePage?.background,
+    activePage?.customBgColor,
+    activePage?.elements,
+    zoom,
+    pan,
+    safePageIndex,
+    pages.length,
+    saveState,
+    redoStack,
+    showSplitDivider,
+    splitPct,
+  ]);
+
+  useEffect(() => {
     return () => onCanvasReady?.(null, 'grid');
-  }, [onCanvasReady, activePage?.background]);
+  }, [onCanvasReady]);
 
   // Real-time teacher presence replica (active tool, color, open panel, overlays, live normalized cursor)
   const [teacherPresence, setTeacherPresence] = useState<TeacherPresencePayload | null>(null);
   const lastPresenceEmitRef = useRef<number>(0);
+  const lastSlowPresenceDbEmitRef = useRef<number>(0);
 
   const resolvedTeacherPanel = externalActivePanel
     ? externalActivePanel
@@ -1829,6 +1914,10 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
 
   const onTeacherPresenceChangeRef = useRef(onTeacherPresenceChange);
   onTeacherPresenceChangeRef.current = onTeacherPresenceChange;
+  const onBroadcastPresenceRef = useRef(onBroadcastPresence);
+  onBroadcastPresenceRef.current = onBroadcastPresence;
+  const onBroadcastBoardSyncRef = useRef(onBroadcastBoardSync);
+  onBroadcastBoardSyncRef.current = onBroadcastBoardSync;
   const pagesLengthRef = useRef(pages.length);
   pagesLengthRef.current = pages.length;
   const pendingRemotePageIndexRef = useRef<number | null>(null);
@@ -1838,7 +1927,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     (cursor?: { x: number; y: number; down: boolean }, force = false) => {
       if (!isTeacher || !classId) return;
       const now = Date.now();
-      if (!force && now - lastPresenceEmitRef.current < 180) return;
+      if (!force && now - lastPresenceEmitRef.current < 90) return;
       if (cursor && !force && lastCursorSentRef.current) {
         const dx = Math.abs(cursor.x - lastCursorSentRef.current.x);
         const dy = Math.abs(cursor.y - lastCursorSentRef.current.y);
@@ -1888,13 +1977,24 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         rawPayload.cursorDown = cursor.down;
       }
       const payload = stripUndefinedDeep(rawPayload);
-      setDoc(doc(db, 'liveClasses', classId, 'whiteboard', 'presence'), payload, { merge: true }).catch(() => {});
-      void fetch(`/api/live/classes/${encodeURIComponent(classId)}/whiteboard-presence`, {
-        method: 'POST',
-        headers: buildBoardAuthHeaders(),
-        body: JSON.stringify(payload),
-      }).catch(() => {});
       onTeacherPresenceChangeRef.current?.(payload);
+      // Fast O(1) LiveKit DataChannel broadcast (zero Firestore write amplification for cursor movement!)
+      onBroadcastPresenceRef.current?.(payload, !force && Boolean(cursor));
+
+      // Throttle Firestore + HTTP presence fallback writes to state changes or >= 1500ms heartbeat
+      const isCursorOnly = Boolean(cursor) && !force;
+      const slowElapsed = now - lastSlowPresenceDbEmitRef.current;
+      if (!isCursorOnly || slowElapsed >= 1500) {
+        lastSlowPresenceDbEmitRef.current = now;
+        if (auth.currentUser) {
+          setDoc(doc(db, 'liveClasses', classId, 'whiteboard', 'presence'), payload, { merge: true }).catch(() => {});
+        }
+        void fetch(`/api/live/classes/${encodeURIComponent(classId)}/whiteboard-presence`, {
+          method: 'POST',
+          headers: buildBoardAuthHeaders(),
+          body: JSON.stringify(payload),
+        }).catch(() => {});
+      }
     },
     [
       isTeacher,
@@ -1972,75 +2072,111 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isTeacher, rulerState, protractorState, setSquareState, spotlightState, curtainState, timerState, calculatorState]);
 
+  const lastRealtimePresenceAtRef = useRef<number>(0);
+  const applyStudentPresence = useCallback((raw: TeacherPresencePayload | null) => {
+    if (!raw || isTeacher) return;
+    lastRealtimePresenceAtRef.current = Date.now();
+    setTeacherPresence(raw);
+    onTeacherPresenceChangeRef.current?.(raw);
+    if (typeof raw.zoom === 'number' && Number.isFinite(raw.zoom)) {
+      const clampedZoom = Math.max(0.5, Math.min(3, raw.zoom));
+      setZoom((prev) => (Math.abs(prev - clampedZoom) > 0.005 ? clampedZoom : prev));
+    }
+    if (
+      typeof raw.panX === 'number' &&
+      Number.isFinite(raw.panX) &&
+      typeof raw.panY === 'number' &&
+      Number.isFinite(raw.panY)
+    ) {
+      setPan((prev) =>
+        Math.abs(prev.x - raw.panX!) > 0.5 || Math.abs(prev.y - raw.panY!) > 0.5
+          ? { x: raw.panX!, y: raw.panY! }
+          : prev
+      );
+    }
+    if (typeof raw.activePageIndex === 'number' && Number.isFinite(raw.activePageIndex)) {
+      const targetIdx = Math.max(0, Math.round(raw.activePageIndex));
+      if (targetIdx >= pagesLengthRef.current) {
+        pendingRemotePageIndexRef.current = targetIdx;
+      } else {
+        pendingRemotePageIndexRef.current = null;
+        setActivePageIndex((prevIdx) => (prevIdx === targetIdx ? prevIdx : targetIdx));
+      }
+    }
+  }, [isTeacher]);
+
+  // Apply fast LiveKit DataChannel presence updates instantaneously on student screens
+  useEffect(() => {
+    if (isTeacher || !incomingPresence) return;
+    applyStudentPresence(incomingPresence);
+  }, [isTeacher, incomingPresence, applyStudentPresence]);
+
+  // Apply instant LiveKit DataChannel stroke & board state updates on student screens
+  useEffect(() => {
+    if (isTeacher || !incomingBoardSync) return;
+    if (incomingBoardSync.kind === 'stroke' && Array.isArray(incomingBoardSync.elements)) {
+      const targetIdx = Math.max(0, Math.round(incomingBoardSync.pageIndex || 0));
+      setPages((prev) => {
+        if (!prev[targetIdx]) return prev;
+        const page = prev[targetIdx];
+        const existingIds = new Set(page.elements.map((el) => el.id));
+        const incomingUnique = incomingBoardSync.elements.filter((el) => el && el.id && !existingIds.has(el.id));
+        if (incomingUnique.length === 0) return prev;
+        return prev.map((p, idx) =>
+          idx === targetIdx ? { ...p, elements: [...p.elements, ...incomingUnique] } : p
+        );
+      });
+      setActivePageIndex((prevIdx) => (prevIdx === targetIdx ? prevIdx : targetIdx));
+    } else if (
+      incomingBoardSync.kind === 'state' &&
+      Array.isArray(incomingBoardSync.pages) &&
+      incomingBoardSync.pages.length > 0
+    ) {
+      const clampedIdx = Math.min(
+        incomingBoardSync.pages.length - 1,
+        Math.max(0, Math.round(incomingBoardSync.activePageIndex || 0))
+      );
+      setPages(incomingBoardSync.pages);
+      setActivePageIndex(clampedIdx);
+    }
+  }, [isTeacher, incomingBoardSync]);
+
   // Students subscribe read-only to teacher's active tool, panel, color, zoom, pan, pip, overlays, and live cursor
   useEffect(() => {
     if (isTeacher || !classId) return;
     let cancelled = false;
-    let lastFsPresenceAt = 0;
-
-    const applyPresence = (raw: TeacherPresencePayload) => {
-      if (cancelled || !raw) return;
-      setTeacherPresence(raw);
-      onTeacherPresenceChangeRef.current?.(raw);
-      if (typeof raw.zoom === 'number' && Number.isFinite(raw.zoom)) {
-        const clampedZoom = Math.max(0.5, Math.min(3, raw.zoom));
-        setZoom((prev) => (Math.abs(prev - clampedZoom) > 0.005 ? clampedZoom : prev));
-      }
-      if (
-        typeof raw.panX === 'number' &&
-        Number.isFinite(raw.panX) &&
-        typeof raw.panY === 'number' &&
-        Number.isFinite(raw.panY)
-      ) {
-        setPan((prev) =>
-          Math.abs(prev.x - raw.panX!) > 0.5 || Math.abs(prev.y - raw.panY!) > 0.5
-            ? { x: raw.panX!, y: raw.panY! }
-            : prev
-        );
-      }
-      if (typeof raw.activePageIndex === 'number' && Number.isFinite(raw.activePageIndex)) {
-        const targetIdx = Math.max(0, Math.round(raw.activePageIndex));
-        if (targetIdx >= pagesLengthRef.current) {
-          pendingRemotePageIndexRef.current = targetIdx;
-        } else {
-          pendingRemotePageIndexRef.current = null;
-          setActivePageIndex((prevIdx) => (prevIdx === targetIdx ? prevIdx : targetIdx));
-        }
-      }
-    };
 
     const unsub = onSnapshot(
       doc(db, 'liveClasses', classId, 'whiteboard', 'presence'),
       (snap) => {
-        if (!snap.exists()) return;
-        lastFsPresenceAt = Date.now();
-        applyPresence(snap.data() as TeacherPresencePayload);
+        if (cancelled || !snap.exists()) return;
+        applyStudentPresence(snap.data() as TeacherPresencePayload);
       },
       () => {}
     );
 
     const fetchServerPresence = async () => {
-      if (Date.now() - lastFsPresenceAt < 2500) return;
+      if (Date.now() - lastRealtimePresenceAtRef.current < 5500) return;
       try {
         const res = await fetch(`/api/live/classes/${encodeURIComponent(classId)}/whiteboard-presence`, {
           cache: 'no-store',
         });
         if (!res.ok) return;
         const json = await res.json();
-        if (json?.presence && Date.now() - lastFsPresenceAt >= 2500) {
-          applyPresence(json.presence as TeacherPresencePayload);
+        if (json?.presence && Date.now() - lastRealtimePresenceAtRef.current >= 5500) {
+          applyStudentPresence(json.presence as TeacherPresencePayload);
         }
       } catch {}
     };
 
     void fetchServerPresence();
-    const poll = window.setInterval(fetchServerPresence, 1800);
+    const poll = window.setInterval(fetchServerPresence, 4500);
     return () => {
       cancelled = true;
       window.clearInterval(poll);
       unsub();
     };
-  }, [isTeacher, classId]);
+  }, [isTeacher, classId, applyStudentPresence]);
 
   // Subscribe to Firestore real-time whiteboard state (echo-protected for teacher) + server backup fallback
   useEffect(() => {
@@ -2135,21 +2271,21 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     );
 
     const fetchServerBoard = async () => {
-      if (Date.now() - lastFsBoardAt < 4000) return;
+      if (Date.now() - lastFsBoardAt < 8000) return;
       try {
         const res = await fetch(`/api/live/classes/${encodeURIComponent(classId)}/whiteboard`, {
           cache: 'no-store',
         });
         if (!res.ok) return;
         const json = await res.json();
-        if (json?.exists && json?.state && Date.now() - lastFsBoardAt >= 4000) {
+        if (json?.exists && json?.state && Date.now() - lastFsBoardAt >= 8000) {
           applyBoardData(json.state);
         }
       } catch {}
     };
 
     void fetchServerBoard();
-    const pollTimer = !isTeacher ? window.setInterval(fetchServerBoard, 3000) : null;
+    const pollTimer = !isTeacher ? window.setInterval(fetchServerBoard, 6500) : null;
 
     return () => {
       cancelled = true;
@@ -2228,8 +2364,24 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
           importedResourceIds: Array.from(importedResourceIdsRef.current),
           updatedAt: new Date().toISOString(),
         });
+
+        // Fast LiveKit DataChannel state sync when compact enough (avoids hitting 64KB packet cap on large image boards)
+        try {
+          const compactJson = JSON.stringify(trimmedPages);
+          if (compactJson.length < 48_000) {
+            onBroadcastBoardSyncRef.current?.({
+              kind: 'state',
+              pages: trimmedPages,
+              activePageIndex: clampedIdx,
+              ts: Date.now(),
+            });
+          }
+        } catch {}
+
         const [fsRes, srvRes] = await Promise.allSettled([
-          setDoc(doc(db, 'liveClasses', classId, 'whiteboard', 'state'), cleanPayload, { merge: true }),
+          auth.currentUser
+            ? setDoc(doc(db, 'liveClasses', classId, 'whiteboard', 'state'), cleanPayload, { merge: true })
+            : Promise.resolve(),
           fetch(`/api/live/classes/${encodeURIComponent(classId)}/whiteboard`, {
             method: 'POST',
             headers: buildBoardAuthHeaders(),
@@ -2241,9 +2393,6 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         ]);
         if (fsRes.status === 'fulfilled' || srvRes.status === 'fulfilled') {
           setSaveState('saved');
-          if (fsRes.status === 'rejected') {
-            console.warn('Whiteboard Firestore save failed (server backup succeeded):', fsRes.reason);
-          }
         } else {
           console.error('Whiteboard save failed on both Firestore and server:', fsRes.reason, srvRes.reason);
           setSaveState('error');
@@ -2571,21 +2720,33 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       overlay.height = targetH;
     }
 
-    const ctx = canvas.getContext('2d', { alpha: false });
+    const bgCanvas = bgCanvasRef.current;
+    if (bgCanvas) {
+      if (bgCanvas.width !== targetW || bgCanvas.height !== targetH || forceClear) {
+        bgCanvas.width = targetW;
+        bgCanvas.height = targetH;
+      }
+      const bgCtx = bgCanvas.getContext('2d', { alpha: false });
+      if (bgCtx) {
+        bgCtx.setTransform(targetW / width, 0, 0, targetH / height, 0, 0);
+        drawBackgroundOnContext(
+          bgCtx,
+          width,
+          height,
+          activePage?.background || 'white',
+          activePage?.customBgColor
+        );
+      }
+    }
+
+    const ctx = canvas.getContext('2d', { alpha: true });
     if (!ctx) return;
 
-    ctx.setTransform(targetW / width, 0, 0, targetH / height, 0, 0);
-    // Step 1: Paint opaque page background DIRECTLY onto main canvas so rotation never turns black
-    drawBackgroundOnContext(
-      ctx,
-      width,
-      height,
-      activePage?.background || 'white',
-      activePage?.customBgColor
-    );
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, targetW, targetH);
 
-    // Step 2: Render all ink/shapes/erasers onto a dedicated TRANSPARENT offscreen ink canvas
-    // so destination-out pixel erasers ONLY erase ink and NEVER punch black holes in the background!
+    // Render all ink/shapes/erasers onto a dedicated TRANSPARENT offscreen ink canvas
+    // so destination-out pixel erasers ONLY erase ink and NEVER punch holes in background or images!
     let inkCanvas = inkCanvasRef.current;
     if (!inkCanvas) {
       inkCanvas = document.createElement('canvas');
@@ -2619,6 +2780,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         }
       }
       inkCtx.restore();
+      ctx.setTransform(targetW / width, 0, 0, targetH / height, 0, 0);
       ctx.drawImage(inkCanvas, 0, 0, width, height);
     }
   }, [activePage, pan.x, pan.y, zoom, enhancerPreview]);
@@ -2688,8 +2850,19 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   }, [renderCanvas, scheduleActiveOverlay, forceRotated]);
 
   const toLocalViewportPoint = (e: React.PointerEvent<HTMLElement>): { x: number; y: number } => {
-    const rect = canvasRef.current?.getBoundingClientRect() || e.currentTarget.getBoundingClientRect();
-    return clientToLocalCoords(e.clientX, e.clientY, rect, forceRotated);
+    const canvas = activeCanvasRef.current || canvasRef.current;
+    const container = containerRef.current;
+    const rect = canvas?.getBoundingClientRect() || e.currentTarget.getBoundingClientRect();
+    const local = clientToLocalCoords(e.clientX, e.clientY, rect, forceRotated);
+    if (!forceRotated && container && rect.width > 0 && rect.height > 0) {
+      const logicalW = container.clientWidth || rect.width;
+      const logicalH = container.clientHeight || rect.height;
+      return {
+        x: local.x * (logicalW / rect.width),
+        y: local.y * (logicalH / rect.height),
+      };
+    }
+    return local;
   };
 
   const toWorldPoint = (e: React.PointerEvent<HTMLElement>, applyRulerSnap = false): WhiteboardPoint => {
@@ -2698,8 +2871,9 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       const snapped = snapLocalPointToRuler(local, rulerState, 24);
       if (snapped.snapped) local = { x: snapped.x, y: snapped.y };
     }
-    let wx = Math.round(((local.x - pan.x) / zoom) * 10) / 10;
-    let wy = Math.round(((local.y - pan.y) / zoom) * 10) / 10;
+    const vs = viewStateRef.current;
+    let wx = Math.round(((local.x - vs.panX) / vs.zoom) * 10) / 10;
+    let wy = Math.round(((local.y - vs.panY) / vs.zoom) * 10) / 10;
     if (gridSnap && !applyRulerSnap) {
       const g = 24;
       wx = Math.round(wx / g) * g;
@@ -2749,6 +2923,15 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     );
     setPages(nextPages);
     setRedoStack((prev) => ({ ...prev, [activePage.id]: [] }));
+    // Immediately broadcast finished stroke over LiveKit DataChannel (on pointerup only!)
+    try {
+      onBroadcastBoardSyncRef.current?.({
+        kind: 'stroke',
+        pageIndex: safePageIndex,
+        elements: elsToAdd.map((item) => stripUndefinedDeep(item)),
+        ts: Date.now(),
+      });
+    } catch {}
     persistBoard(nextPages, safePageIndex);
   };
 
@@ -3343,11 +3526,18 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       const nativeEvt = e.nativeEvent as PointerEvent & { getCoalescedEvents?: () => PointerEvent[] };
       const coalesced = typeof nativeEvt.getCoalescedEvents === 'function' ? nativeEvt.getCoalescedEvents() : null;
       if (coalesced && coalesced.length > 1 && !canSnapToRuler) {
-        const rect = canvasRef.current?.getBoundingClientRect() || e.currentTarget.getBoundingClientRect();
+        const canvas = activeCanvasRef.current || canvasRef.current;
+        const container = containerRef.current;
+        const rect = canvas?.getBoundingClientRect() || e.currentTarget.getBoundingClientRect();
+        const scaleCssX = !forceRotated && container && rect.width > 0 ? (container.clientWidth || rect.width) / rect.width : 1;
+        const scaleCssY = !forceRotated && container && rect.height > 0 ? (container.clientHeight || rect.height) / rect.height : 1;
+        const vs = viewStateRef.current;
         for (const sub of coalesced) {
-          const local = clientToLocalCoords(sub.clientX, sub.clientY, rect, forceRotated);
-          const wx = Math.round(((local.x - pan.x) / zoom) * 10) / 10;
-          const wy = Math.round(((local.y - pan.y) / zoom) * 10) / 10;
+          const rawLocal = clientToLocalCoords(sub.clientX, sub.clientY, rect, forceRotated);
+          const localX = rawLocal.x * scaleCssX;
+          const localY = rawLocal.y * scaleCssY;
+          const wx = Math.round(((localX - vs.panX) / vs.zoom) * 10) / 10;
+          const wy = Math.round(((localY - vs.panY) / vs.zoom) * 10) / 10;
           const prev = draft.points[draft.points.length - 1];
           if (!prev || Math.hypot(wx - prev.x, wy - prev.y) >= 1.2) {
             draft.points.push({ x: wx, y: wy });
@@ -4306,6 +4496,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       ref={containerRef}
       style={{
         backgroundColor: (bgStyle.backgroundColor as string) || '#ffffff',
+        touchAction: isTeacher && !viewMode ? 'none' : undefined,
       }}
       tabIndex={isTeacher ? 0 : -1}
       onDragOver={(e) => {
@@ -4348,6 +4539,16 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
           onChange={handleFileInputChange}
         />
       ) : null}
+
+      {/* Dedicated opaque background canvas underneath imported PDFs/images */}
+      <canvas
+        ref={bgCanvasRef}
+        style={{
+          touchAction: 'none',
+          backgroundColor: (bgStyle.backgroundColor as string) || '#ffffff',
+        }}
+        className="pointer-events-none absolute inset-0 w-full h-full"
+      />
 
       {/* Imported images & framed PDF pages layer */}
       {boardImages.map((img) => {
@@ -4429,12 +4630,12 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
         );
       })}
 
-      {/* Static Committed Drawing Canvas (only redraws on commit/pan/zoom) */}
+      {/* Transparent Static Committed Ink & Shapes Canvas (always layers cleanly ABOVE imported PDFs/images) */}
       <canvas
         ref={canvasRef}
         style={{
           touchAction: 'none',
-          backgroundColor: (bgStyle.backgroundColor as string) || '#ffffff',
+          backgroundColor: 'transparent',
         }}
         className="pointer-events-none absolute inset-0 w-full h-full"
       />

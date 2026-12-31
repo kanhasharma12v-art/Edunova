@@ -37,7 +37,7 @@ import {
   ChevronRight,
 } from 'lucide-react';
 import { addDoc, collection, doc, onSnapshot, updateDoc } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
 import type { LiveClass, LiveResource, Quiz, QuizAttempt, StudyMaterial } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { matchesStudentClass } from '../lib/constants';
@@ -116,6 +116,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
   });
   const [dvrSettingsOpen, setDvrSettingsOpen] = useState<'none' | 'main' | 'speed' | 'quality'>('none');
   const [dvrAudioMuted, setDvrAudioMuted] = useState(false);
+  const dvrAudioMutedRef = useRef(false);
   const [isDvrFullscreen, setIsDvrFullscreen] = useState(false);
   const [dvrHoverTime, setDvrHoverTime] = useState<number | null>(null);
   const [dvrHoverPct, setDvrHoverPct] = useState<number>(0);
@@ -141,6 +142,13 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
   const dvrAudioRef = useRef<HTMLAudioElement | null>(null);
   const dvrAudioBoundsRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const dvrFrameUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    dvrAudioMutedRef.current = dvrAudioMuted;
+    if (dvrAudioRef.current) {
+      dvrAudioRef.current.muted = dvrAudioMuted;
+    }
+  }, [dvrAudioMuted]);
 
   // Permanent Replay Comments state (separate from Live Chat)
   const [comments, setComments] = useState<ReplayCommentItem[]>([]);
@@ -405,6 +413,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
               const url = URL.createObjectURL(blob);
               if (!dvrAudioRef.current) dvrAudioRef.current = new Audio();
               dvrAudioRef.current.src = url;
+              dvrAudioRef.current.muted = dvrAudioMutedRef.current;
               dvrAudioRef.current.playbackRate = dvrSpeed;
               dvrAudioRef.current.currentTime = Math.max(0, (ts - s) / 1000);
               dvrAudioRef.current.play().catch(() => {});
@@ -492,6 +501,9 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
   };
 
   const handleDvrScrubUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'mouse') {
+      setDvrHoverTime(null);
+    }
     if (isDvrScrubbingRef.current) {
       isDvrScrubbingRef.current = false;
       try {
@@ -533,10 +545,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
         void loadDvrAt(next, dvrPlaying);
       } else if (e.key.toLowerCase() === 'm') {
         e.preventDefault();
-        if (dvrAudioRef.current) {
-          dvrAudioRef.current.muted = !dvrAudioRef.current.muted;
-          setDvrAudioMuted(dvrAudioRef.current.muted);
-        }
+        setDvrAudioMuted((m) => !m);
       } else if (e.key.toLowerCase() === 'f') {
         e.preventDefault();
         void toggleDvrFullscreen();
@@ -820,14 +829,78 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     setUploadError(null);
     try {
       const url = await uploadMedia(file, `live_resources/${Date.now()}_${file.name}`, (p: number) => setUploadPct(p), { folder: 'materials' });
-      await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
-        name: file.name,
-        fileUrl: url,
-        fileType: file.type || 'application/octet-stream',
-        fileSizeBytes: file.size,
-        uploadedBy: currentName,
-        uploadedAt: new Date().toISOString(),
-      });
+      const createdAt = new Date().toISOString();
+      const token =
+        sessionToken ||
+        (() => {
+          try {
+            return localStorage.getItem('edunova_session_token') || '';
+          } catch {
+            return '';
+          }
+        })();
+      const isPdf = (file.type || '').toLowerCase().includes('pdf') || file.name.toLowerCase().endsWith('.pdf');
+      const srvPromise = fetch('/api/library/materials', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          id: `mat-replay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          title: file.name.replace(/\.pdf$/i, ''),
+          subject: classDoc.subjectName || 'General',
+          chapter: classDoc.chapterTitle || 'General',
+          topic: classDoc.title,
+          ...(classDoc.subjectFolderId ? { subjectFolderId: classDoc.subjectFolderId } : {}),
+          ...(classDoc.chapterFolderId ? { chapterFolderId: classDoc.chapterFolderId } : {}),
+          category: 'note',
+          classLevels: classDoc.classLevel ? [classDoc.classLevel] : ['All Classes'],
+          type: isPdf ? 'pdf' : 'note',
+          content: `Attached to class replay: ${classDoc.title}`,
+          fileUrl: url,
+          fileName: file.name,
+          fileSizeBytes: file.size,
+          relatedClassId: liveClass.id,
+          createdAt,
+        }),
+      })
+        .then((r) => r.ok)
+        .catch(() => false);
+
+      let fsOk = false;
+      if (auth.currentUser) {
+        fsOk = await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
+          name: file.name,
+          fileUrl: url,
+          fileType: file.type || 'application/octet-stream',
+          fileSizeBytes: file.size,
+          uploadedBy: currentName,
+          uploadedAt: createdAt,
+        })
+          .then(() => true)
+          .catch(() => false);
+      }
+
+      const srvOk = await srvPromise;
+      if (!fsOk && !srvOk) {
+        throw new Error('Could not attach resource to this replay.');
+      }
+      if (!fsOk) {
+        setResources((prev) => [
+          ...prev,
+          {
+            id: `res_${Date.now()}`,
+            classId: liveClass.id,
+            name: file.name,
+            fileUrl: url,
+            fileType: file.type || 'application/octet-stream',
+            uploadedBy: currentUid || 'teacher',
+            uploadedByName: currentName,
+            createdAt,
+          },
+        ]);
+      }
     } catch (err: any) {
       setUploadError(err?.message || 'File upload failed.');
     } finally {
@@ -844,13 +917,63 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     setUploadError(null);
     try {
       const url = await uploadMedia(file, `live_recordings/${Date.now()}_${file.name}`, (p: number) => setUploadPct(p), { folder: 'live_recordings' });
-      await updateDoc(doc(db, 'liveClasses', liveClass.id), {
+      const nowIso = new Date().toISOString();
+      const token =
+        sessionToken ||
+        (() => {
+          try {
+            return localStorage.getItem('edunova_session_token') || '';
+          } catch {
+            return '';
+          }
+        })();
+      const recRes = await fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/recording`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-edunova-role': role || 'teacher',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          recordingUrl: url,
+          recordingStatus: 'PUBLISHED',
+          status: 'AVAILABLE',
+          publishedAt: nowIso,
+          title: classDoc.title,
+          classLevel: classDoc.classLevel,
+          subjectId: classDoc.subjectId,
+          subjectName: classDoc.subjectName,
+          teacherId: classDoc.teacherId,
+          teacherName: classDoc.teacherName,
+          chapterTitle: classDoc.chapterTitle,
+          subjectFolderId: classDoc.subjectFolderId,
+          chapterFolderId: classDoc.chapterFolderId,
+        }),
+      });
+      if (!recRes.ok && !auth.currentUser) {
+        const errData = await recRes.json().catch(() => ({}));
+        throw new Error(errData?.error || 'Could not save uploaded recording.');
+      }
+
+      if (auth.currentUser) {
+        await updateDoc(doc(db, 'liveClasses', liveClass.id), {
+          recordingUrl: url,
+          recordingStatus: 'PUBLISHED',
+          status: 'AVAILABLE',
+          publishedAt: nowIso,
+          updatedAt: nowIso,
+        }).catch(() => {});
+      }
+
+      setClassDoc((prev) => ({
+        ...prev,
         recordingUrl: url,
         recordingStatus: 'PUBLISHED',
         status: 'AVAILABLE',
-        publishedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      });
+        publishedAt: nowIso,
+        updatedAt: nowIso,
+      }));
     } catch (err: any) {
       setUploadError(err?.message || 'Video upload failed.');
     } finally {
@@ -1164,10 +1287,10 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     </section>
   );
 
-  const renderMaterialsSection = () => (
-    <section className="space-y-4">
+  const renderMaterialsSection = (compactDark = false) => (
+    <section className="space-y-3.5">
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+        <h2 className={`text-sm font-bold ${compactDark ? 'text-white' : 'text-slate-900 dark:text-white'}`}>
           Class Materials &amp; Notes
         </h2>
         {isModerator && (
@@ -1190,22 +1313,46 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
       )}
 
       {resources.length === 0 && relatedMaterials.length === 0 ? (
-        <div className="p-6 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-center text-xs text-slate-500 dark:text-slate-400">
+        <div
+          className={`p-5 rounded-xl border border-dashed text-center text-xs ${
+            compactDark
+              ? 'border-white/20 text-slate-300 bg-white/5'
+              : 'border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+          }`}
+        >
           No notes or PDFs attached to this lecture yet.
         </div>
       ) : (
-        <div className="divide-y divide-slate-200/80 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+        <div
+          className={`divide-y rounded-xl border overflow-hidden ${
+            compactDark
+              ? 'divide-white/10 border-white/15 bg-white/5'
+              : 'divide-slate-200/80 dark:divide-slate-800 border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+          }`}
+        >
           {resources.map((r) => (
-            <div key={r.id} className="p-3.5 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-9 h-9 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+            <div key={r.id} className="p-3 flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                    compactDark
+                      ? 'bg-sky-500/20 text-sky-300'
+                      : 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-sky-400'
+                  }`}
+                >
                   <FileText className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
+                  <p
+                    className={`text-xs sm:text-sm font-semibold truncate ${
+                      compactDark ? 'text-white' : 'text-slate-900 dark:text-white'
+                    }`}
+                  >
                     {r.name}
                   </p>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">Class attachment</p>
+                  <p className={`text-[11px] ${compactDark ? 'text-slate-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                    Class attachment
+                  </p>
                 </div>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -1213,7 +1360,11 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                   href={getSafeHref(r.fileUrl)}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="h-8 px-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1"
+                  className={`h-8 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 ${
+                    compactDark
+                      ? 'bg-white/10 hover:bg-white/20 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
+                  }`}
                 >
                   Open <ExternalLink className="w-3 h-3" />
                 </a>
@@ -1221,7 +1372,11 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                   href={getSafeHref(r.fileUrl)}
                   download={r.name}
                   aria-label={`Download ${r.name}`}
-                  className="h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 inline-flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800"
+                  className={`h-8 w-8 rounded-lg border inline-flex items-center justify-center ${
+                    compactDark
+                      ? 'border-white/15 text-slate-200 hover:bg-white/15'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
                 >
                   <Download className="w-3.5 h-3.5" />
                 </a>
@@ -1230,16 +1385,26 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
           ))}
 
           {relatedMaterials.map((m) => (
-            <div key={m.id} className="p-3.5 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-9 h-9 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+            <div key={m.id} className="p-3 flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                    compactDark
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
                   <FileText className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
-                  <p className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
+                  <p
+                    className={`text-xs sm:text-sm font-semibold truncate ${
+                      compactDark ? 'text-white' : 'text-slate-900 dark:text-white'
+                    }`}
+                  >
                     {m.title}
                   </p>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  <p className={`text-[11px] ${compactDark ? 'text-slate-400' : 'text-slate-500 dark:text-slate-400'}`}>
                     {m.chapter || m.subject} · {m.category === 'dpp' ? 'DPP' : m.type.toUpperCase()}
                   </p>
                 </div>
@@ -1248,7 +1413,11 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                 <button
                   type="button"
                   onClick={() => onOpenMaterial(m)}
-                  className="h-8 px-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
+                  className={`h-8 px-2.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    compactDark
+                      ? 'bg-white/10 hover:bg-white/20 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
+                  }`}
                 >
                   Open
                 </button>
@@ -1257,7 +1426,11 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                   href={getSafeHref(m.fileUrl)}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="h-8 px-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1"
+                  className={`h-8 px-2.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1 ${
+                    compactDark
+                      ? 'bg-white/10 hover:bg-white/20 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+                  }`}
                 >
                   Open <ExternalLink className="w-3 h-3" />
                 </a>
@@ -1269,16 +1442,28 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
 
       {/* Assigned Quiz Card (ONLY rendered if a real quiz exists!) */}
       {assignedQuiz && (
-        <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3">
+        <div
+          className={`p-3.5 rounded-xl border space-y-3 ${
+            compactDark
+              ? 'border-white/15 bg-white/5'
+              : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+          }`}
+        >
           <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
-              <ClipboardList className="w-5 h-5" />
+            <div
+              className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                compactDark
+                  ? 'bg-indigo-500/20 text-indigo-300'
+                  : 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400'
+              }`}
+            >
+              <ClipboardList className="w-4.5 h-4.5" />
             </div>
             <div className="min-w-0 flex-1">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white truncate">
+              <h3 className={`text-sm font-bold truncate ${compactDark ? 'text-white' : 'text-slate-900 dark:text-white'}`}>
                 {assignedQuiz.title}
               </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+              <p className={`text-xs mt-0.5 tabular-nums ${compactDark ? 'text-slate-300' : 'text-slate-500 dark:text-slate-400'}`}>
                 {assignedQuiz.questions?.length || 0} questions · {assignedQuiz.durationMinutes || 20} min
                 {latestAttempt && (
                   <>
@@ -1296,7 +1481,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
               <button
                 type="button"
                 onClick={() => onStartQuiz(assignedQuiz)}
-                className="flex-1 min-h-[40px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+                className="flex-1 min-h-[38px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
               >
                 {hasQuizDraft
                   ? 'Continue Quiz'
@@ -1309,7 +1494,11 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
               <button
                 type="button"
                 onClick={() => onViewQuizResult(assignedQuiz, latestAttempt)}
-                className="min-h-[40px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold cursor-pointer"
+                className={`min-h-[38px] px-4 rounded-xl border text-xs font-bold cursor-pointer ${
+                  compactDark
+                    ? 'border-white/20 text-slate-100 hover:bg-white/10'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
               >
                 View Result
               </button>
@@ -1320,18 +1509,24 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     </section>
   );
 
-  const renderDetails = () => (
-    <div className="space-y-3 text-sm text-slate-600 dark:text-slate-300">
+  const renderDetails = (compactDark = false) => (
+    <div className={`space-y-3 text-sm ${compactDark ? 'text-slate-200' : 'text-slate-600 dark:text-slate-300'}`}>
       {classDoc.description ? (
         <p className="leading-relaxed whitespace-pre-wrap">{classDoc.description}</p>
       ) : (
-        <p className="text-slate-500 dark:text-slate-400">
+        <p className={compactDark ? 'text-slate-300' : 'text-slate-500 dark:text-slate-400'}>
           {classDoc.subjectName}
           {classDoc.chapterTitle ? ` · ${classDoc.chapterTitle}` : ''} lecture delivered by{' '}
           {classDoc.teacherName}.
         </p>
       )}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400 pt-2 border-t border-slate-200/70 dark:border-slate-800">
+      <div
+        className={`flex flex-wrap items-center gap-x-3 gap-y-1 text-xs pt-2 border-t ${
+          compactDark
+            ? 'text-slate-400 border-white/10'
+            : 'text-slate-500 dark:text-slate-400 border-slate-200/70 dark:border-slate-800'
+        }`}
+      >
         <span>Class: {classDoc.classLevel}</span>
         <span>·</span>
         <span>Type: {classDoc.classType || 'Regular Lecture'}</span>
@@ -1402,7 +1597,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
             </span>
           ) : null}
 
-          {isModerator && Boolean(classDoc.recordingUrl) && onDeleteRecording && (
+          {isModerator && Boolean(classDoc.recordingUrl || classDoc.videoUrl) && onDeleteRecording && (
             <button
               type="button"
               onClick={() => onDeleteRecording(classDoc)}
@@ -1452,14 +1647,16 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
         <div className="max-w-7xl mx-auto lg:px-6 lg:py-6 grid grid-cols-1 lg:grid-cols-12 gap-0 lg:gap-7">
           {/* LEFT / TOP COLUMN: Video Player + Metadata + Comments */}
           <div className="lg:col-span-8 flex flex-col">
-            {classDoc.recordingUrl ? (
+            {classDoc.recordingUrl || classDoc.videoUrl ? (
               <CustomVideoPlayer
                 classId={classDoc.id}
-                src={classDoc.recordingUrl}
+                src={classDoc.recordingUrl || classDoc.videoUrl || ''}
                 title={classDoc.title}
                 subtitle={[classDoc.teacherName, classDoc.subjectName, classDoc.chapterTitle].filter(Boolean).join(' · ')}
                 fallbackDurationSec={
-                  Number(classDoc.recordingDurationSeconds) > 0
+                  Number(classDoc.recordedDuration) > 0
+                    ? Number(classDoc.recordedDuration)
+                    : Number(classDoc.recordingDurationSeconds) > 0
                     ? Number(classDoc.recordingDurationSeconds)
                     : Number(classDoc.expectedDurationMinutes) > 0
                     ? Number(classDoc.expectedDurationMinutes) * 60
@@ -1505,9 +1702,9 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                   fullscreenDrawerTab === 'comments' ? (
                     renderCommentsSection(true)
                   ) : fullscreenDrawerTab === 'materials' ? (
-                    <div className="overflow-y-auto h-full">{renderMaterialsSection()}</div>
+                    <div className="overflow-y-auto h-full">{renderMaterialsSection(true)}</div>
                   ) : fullscreenDrawerTab === 'details' ? (
-                    <div className="overflow-y-auto h-full">{renderDetails()}</div>
+                    <div className="overflow-y-auto h-full">{renderDetails(true)}</div>
                   ) : null
                 }
                 onCloseFullscreenDrawer={() => setFullscreenDrawerTab(null)}
@@ -1523,7 +1720,11 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
               >
                 {/* Visual Canvas (Whiteboard Snapshot or Frame) */}
                 {dvrWbSnap && dvrWbSnap.pages?.length ? (
-                  <HistoricalWhiteboardOverlay snapshot={dvrWbSnap} label="Session Board Replay" />
+                  <HistoricalWhiteboardOverlay
+                    snapshot={dvrWbSnap}
+                    label="Session Board Replay"
+                    bottomOffsetClass="bottom-[88px] sm:bottom-[98px]"
+                  />
                 ) : dvrFrameUrl ? (
                   <img
                     src={dvrFrameUrl}
@@ -1672,10 +1873,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            if (dvrAudioRef.current) {
-                              dvrAudioRef.current.muted = !dvrAudioRef.current.muted;
-                              setDvrAudioMuted(dvrAudioRef.current.muted);
-                            }
+                            setDvrAudioMuted((m) => !m);
                           }}
                           aria-label="Toggle audio mute"
                           className="w-9 h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer shrink-0"
@@ -1735,7 +1933,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
 
                       {/* Frosted Glass Settings Popover */}
                       {dvrSettingsOpen !== 'none' && (
-                        <div className="absolute bottom-12 right-0 w-60 rounded-2xl bg-[#14141d]/96 backdrop-blur-md border border-white/12 shadow-2xl overflow-hidden text-xs text-slate-100 z-40">
+                        <div className="absolute bottom-12 right-0 w-60 max-h-[min(58dvh,260px)] overflow-y-auto rounded-2xl bg-[#14141d]/96 backdrop-blur-md border border-white/12 shadow-2xl text-xs text-slate-100 z-40">
                           {dvrSettingsOpen === 'main' && (
                             <div className="p-2 space-y-1">
                               <button
@@ -1869,8 +2067,8 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                 <span aria-hidden="true">·</span>
                 <span className="inline-flex items-center gap-1 tabular-nums">
                   <Clock className="w-3.5 h-3.5" />
-                  {classDoc.recordingDurationSeconds
-                    ? formatVideoTime(classDoc.recordingDurationSeconds)
+                  {classDoc.recordedDuration || classDoc.recordingDurationSeconds
+                    ? formatVideoTime(Number(classDoc.recordedDuration || classDoc.recordingDurationSeconds))
                     : `${classDoc.expectedDurationMinutes} min`}
                 </span>
                 {dvrMeta?.exists && (

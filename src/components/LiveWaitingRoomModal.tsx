@@ -20,7 +20,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { doc, onSnapshot, setDoc } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
 import { LiveClass } from '../types';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -47,7 +47,7 @@ export const LiveWaitingRoomModal: React.FC<LiveWaitingRoomModalProps> = ({
   onClose,
   onEnterClassroom,
 }) => {
-  const { userProfile, currentUser, role } = useAuth();
+  const { userProfile, currentUser, role, sessionToken } = useAuth();
   const isTeacher = role === 'teacher' || role === 'admin';
 
   // Local live class dynamic state
@@ -204,11 +204,18 @@ export const LiveWaitingRoomModal: React.FC<LiveWaitingRoomModalProps> = ({
         if (v !== undefined) updatedPayload[k] = v;
       }
 
-      await setDoc(doc(db, 'liveClasses', liveClass.id), updatedPayload, { merge: true });
-
-      const token = localStorage.getItem('edunova_session_token') || '';
-      fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/start`, {
+      const token =
+        sessionToken ||
+        (() => {
+          try {
+            return localStorage.getItem('edunova_session_token') || '';
+          } catch {
+            return '';
+          }
+        })();
+      const startRes = await fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/start`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           'x-edunova-role': role || 'teacher',
@@ -218,8 +225,27 @@ export const LiveWaitingRoomModal: React.FC<LiveWaitingRoomModalProps> = ({
           role: role || 'teacher',
           userId: currentUser?.uid || userProfile?.id || '',
           userName: userProfile?.displayName || currentClassState.teacherName || 'Teacher',
+          title: currentClassState.title,
+          subjectName: currentClassState.subjectName,
+          subjectId: currentClassState.subjectId,
+          ...(currentClassState.subjectFolderId ? { subjectFolderId: currentClassState.subjectFolderId } : {}),
+          ...(currentClassState.chapterFolderId ? { chapterFolderId: currentClassState.chapterFolderId } : {}),
+          ...(currentClassState.chapterTitle ? { chapterTitle: currentClassState.chapterTitle } : {}),
+          classLevel: currentClassState.classLevel,
+          batchId: currentClassState.batchId,
+          expectedDurationMinutes: currentClassState.expectedDurationMinutes,
+          scheduledDate: currentClassState.scheduledDate,
+          scheduledStartAt: currentClassState.scheduledStartAt,
         }),
-      }).catch(() => {});
+      });
+      if (!startRes.ok && !auth.currentUser) {
+        const startErr = await startRes.json().catch(() => ({}));
+        throw new Error(startErr?.error || 'Could not start live class.');
+      }
+
+      if (auth.currentUser) {
+        await setDoc(doc(db, 'liveClasses', liveClass.id), updatedPayload, { merge: true }).catch(() => {});
+      }
 
       handleEnter();
     } catch (err: any) {

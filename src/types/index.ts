@@ -422,7 +422,9 @@ export interface LiveClass {
   mediaRoomId: string;
   recordingStatus: RecordingStatus;
   recordingUrl?: string;
+  videoUrl?: string;
   recordingDurationSeconds?: number;
+  recordedDuration?: number;
   publishedAt?: string;
   actualStartedAt?: string;
   actualEndedAt?: string;

@@ -79,7 +79,10 @@ import {
   query,
   limit,
 } from 'firebase/firestore';
-import { auth, db } from '../lib/firebase';
+import { RoomContext, RoomAudioRenderer } from '@livekit/components-react';
+import { Track, type Room } from 'livekit-client';
+import { ref as storageRef, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
+import { auth, db, storage } from '../lib/firebase';
 import {
   LiveClass,
   LiveMessage,
@@ -100,7 +103,14 @@ import {
   type IncomingSignal,
 } from '../lib/webrtc';
 import { useLiveMedia } from '../hooks/useLiveMedia';
-import { LiveWhiteboard, getActiveToolLabel, type TeacherPresencePayload } from './LiveWhiteboard';
+import {
+  LiveWhiteboard,
+  drawBackgroundOnContext,
+  getActiveToolLabel,
+  type TeacherPresencePayload,
+  type WhiteboardCompositeSource,
+  type WhiteboardSyncPayload,
+} from './LiveWhiteboard';
 import { LiveDoubtManager, PresentedQuestionOverlay } from './LiveDoubtManager';
 import { LivePollComposer, type LaunchPollPayload, type EditablePollData } from './LivePollComposer';
 import {
@@ -439,14 +449,25 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   // Full-class recording compositor refs (Whiteboard + Screen + Camera + continuous Mic audio)
   const whiteboardCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const whiteboardBgRef = useRef<string>('grid');
+  const whiteboardCustomBgRef = useRef<string | undefined>(undefined);
+  const whiteboardCompositeRef = useRef<WhiteboardCompositeSource | null>(null);
   const teacherToolPresenceRef = useRef<TeacherPresencePayload | null>(null);
+  const [incomingWbPresence, setIncomingWbPresence] = useState<TeacherPresencePayload | null>(null);
+  const [incomingBoardSync, setIncomingBoardSync] = useState<WhiteboardSyncPayload | null>(null);
   const compositorCleanupRef = useRef<(() => void) | null>(null);
+  const audioCtxResumeFnRef = useRef<(() => void) | null>(null);
+  const recImgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const recBgCacheRef = useRef<{ canvas: HTMLCanvasElement; key: string } | null>(null);
   const liveModeRef = useRef<TeachingMode>('camera');
   const liveLocalStreamRef = useRef<MediaStream | null>(null);
   const liveScreenStreamRef = useRef<MediaStream | null>(null);
+  const liveRemotePeersRef = useRef<any[]>([]);
+  const livekitRoomRefForRec = useRef<Room | null>(null);
   const liveCamEnabledRef = useRef<boolean>(false);
   const liveScreenEnabledRef = useRef<boolean>(false);
   const liveMicEnabledRef = useRef<boolean>(false);
+  const teacherAudioMutedRef = useRef<boolean>(false);
+  const teacherAudioVolumeRef = useRef<number>(1);
   const transcriptLinesRef = useRef<string[]>([]);
   const lastTranscriptLineRef = useRef<string>('');
   const lastSavedBoardUrlRef = useRef<string>('');
@@ -873,6 +894,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           title: 'Removed from Classroom',
           body: 'The instructor removed you from this live session.',
         });
+      } else if (signal.type === 'wb_presence' && signal.payload) {
+        if (!isTeacher) {
+          setIncomingWbPresence(signal.payload as TeacherPresencePayload);
+        }
+      } else if (signal.type === 'wb_sync' && signal.payload) {
+        if (!isTeacher) {
+          setIncomingBoardSync(signal.payload as WhiteboardSyncPayload);
+        }
       } else if (signal.type === 'hand_response' && signal.targetUserId === currentUid) {
         const status = signal.payload?.status;
         if (status === 'ACCEPTED') {
@@ -890,7 +919,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     [currentUid, isTeacher, pushReaction, showToast]
   );
 
-  // Sync local media state to Firestore participant doc
+  // Sync local media state to Firestore participant doc (Firebase Auth users only)
   const syncParticipantMedia = useCallback(
     (state: {
       isMuted: boolean;
@@ -899,7 +928,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       facingMode: 'user' | 'environment';
       connectionState: string;
     }) => {
-      if (!hasStableAuthUid) return;
+      if (!hasStableAuthUid || !auth.currentUser) return;
       const partRef = doc(db, 'liveClasses', liveClass.id, 'participants', currentUid);
       updateDoc(partRef, {
         isMuted: state.isMuted,
@@ -925,6 +954,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     initialAudioEnabled: isTeacher ? initialAudioEnabled : false,
     initialVideoEnabled: isTeacher ? initialVideoEnabled : false,
     sessionToken,
+    useRoomAudioRenderer: true,
     onSignalEvent: handleSignalEvent,
     onMediaStateChange: syncParticipantMedia,
   });
@@ -940,7 +970,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
   // Always mirror real local mic/camera track state into Firestore participant doc
   useEffect(() => {
-    if (!isOpen || !currentUid || !hasStableAuthUid) return;
+    if (!isOpen || !currentUid || !hasStableAuthUid || !auth.currentUser) return;
     const partRef = doc(db, 'liveClasses', liveClass.id, 'participants', currentUid);
     setDoc(
       partRef,
@@ -960,23 +990,35 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     ).catch(() => {});
   }, [isOpen, liveClass.id, currentUid, hasStableAuthUid, currentDisplayName, isTeacher, media.microphoneEnabled, media.cameraEnabled, media.screenShareEnabled]);
 
-  // Keep live media refs fresh for the full-class recording compositor
+  // Keep live media & student audio refs fresh for compositor + DVR
   useEffect(() => {
     liveModeRef.current = ((classroomData as any).teachingMode as TeachingMode) || teachingMode;
   }, [classroomData, teachingMode]);
   useEffect(() => {
     liveLocalStreamRef.current = media.localStream;
     liveScreenStreamRef.current = media.screenStream;
+    liveRemotePeersRef.current = media.remotePeers;
+    livekitRoomRefForRec.current = media.livekitRoom;
     liveCamEnabledRef.current = media.cameraEnabled;
     liveScreenEnabledRef.current = media.screenShareEnabled;
     liveMicEnabledRef.current = media.microphoneEnabled;
   }, [
     media.localStream,
     media.screenStream,
+    media.remotePeers,
+    media.livekitRoom,
     media.cameraEnabled,
     media.screenShareEnabled,
     media.microphoneEnabled,
   ]);
+  useEffect(() => {
+    teacherAudioMutedRef.current = teacherAudioMuted;
+    teacherAudioVolumeRef.current = teacherAudioVolume;
+    if (dvrAudioRef.current) {
+      dvrAudioRef.current.muted = teacherAudioMuted;
+      dvrAudioRef.current.volume = teacherAudioVolume;
+    }
+  }, [teacherAudioMuted, teacherAudioVolume]);
 
   // Capture live spoken captions into rolling transcript buffer for full-class AI understanding
   useEffect(() => {
@@ -1000,7 +1042,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
   // Register participant in Firestore on join & update leave timestamp on exit
   useEffect(() => {
-    if (!isOpen || !hasStableAuthUid) return;
+    if (!isOpen || !hasStableAuthUid || !auth.currentUser) return;
     joinedAtRef.current = Date.now();
     const partRef = doc(db, 'liveClasses', liveClass.id, 'participants', currentUid);
     const nowIso = new Date().toISOString();
@@ -1308,7 +1350,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     };
 
     hydrateClassAndPolls();
-    const pollSyncTimer = setInterval(hydrateClassAndPolls, 6000);
+    const pollSyncTimer = setInterval(hydrateClassAndPolls, 15000);
 
     const unsubRes = onSnapshot(
       query(collection(db, 'liveClasses', liveClass.id, 'resources'), limit(60)),
@@ -2127,9 +2169,34 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     lkSetRemoteAudioOutput?.(teacherAudioMuted || dvrBehindLive, teacherAudioVolume);
   }, [isTeacher, lkSetRemoteAudioOutput, teacherAudioMuted, teacherAudioVolume, dvrBehindLive]);
 
-  // One-tap / gesture global audio unlock for students (covers WebRTC + Relay + LiveKit!)
-  const unlockAllStudentAudio = useCallback(() => {
-    void lkUnlockAudio?.();
+  // One-tap / gesture global audio unlock for students (covers LiveKit startAudio + Web AudioContext + HTMLMediaElement!)
+  const unlockAllStudentAudio = useCallback(async () => {
+    const lk = media.livekitRoom;
+    if (lk && typeof lk.startAudio === 'function') {
+      try {
+        await lk.startAudio();
+      } catch {
+        // handled below
+      }
+    }
+    try {
+      await lkUnlockAudio?.();
+    } catch {
+      // ignore
+    }
+    try {
+      audioCtxResumeFnRef.current?.();
+      const AC = window.AudioContext || (window as any).webkitAudioContext;
+      if (AC) {
+        const probeCtx = new AC();
+        if (probeCtx.state === 'suspended') {
+          await probeCtx.resume().catch(() => {});
+        }
+        void probeCtx.close().catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
     const directEl = remoteTeacherAudioRef.current;
     if (directEl && directEl.srcObject) {
       directEl.muted = teacherAudioMuted;
@@ -2152,7 +2219,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           if (err?.name === 'NotAllowedError') setAudioAutoplayBlocked(true);
         });
     }
-  }, [lkUnlockAudio, teacherAudioMuted, teacherAudioVolume]);
+    if (lk && lk.canPlaybackAudio) {
+      setAudioAutoplayBlocked(false);
+    }
+  }, [media.livekitRoom, lkUnlockAudio, teacherAudioMuted, teacherAudioVolume]);
 
   useEffect(() => {
     if (!isOpen || exitNotice || isTeacher) return;
@@ -2251,15 +2321,17 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   ) => {
     if (!isTeacher) return;
     try {
-      await updateDoc(doc(db, 'liveClasses', liveClass.id, 'questions', q.id), {
-        status,
-        answeredAt: new Date().toISOString(),
-      });
-      await updateDoc(doc(db, 'liveClasses', liveClass.id, 'participants', q.studentId), {
-        isHandRaised: false,
-        handRaisedAt: null,
-        handAcceptedAt: status === 'ACCEPTED' ? new Date().toISOString() : null,
-      }).catch(() => {});
+      if (auth.currentUser) {
+        await updateDoc(doc(db, 'liveClasses', liveClass.id, 'questions', q.id), {
+          status,
+          answeredAt: new Date().toISOString(),
+        }).catch(() => {});
+        await updateDoc(doc(db, 'liveClasses', liveClass.id, 'participants', q.studentId), {
+          isHandRaised: false,
+          handRaisedAt: null,
+          handAcceptedAt: status === 'ACCEPTED' ? new Date().toISOString() : null,
+        }).catch(() => {});
+      }
       await media.sendSignal('hand_response', { status }, q.studentId);
       showToast(
         status === 'ACCEPTED'
@@ -2284,11 +2356,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       return;
     }
     try {
-      await updateDoc(doc(db, 'liveClasses', liveClass.id, 'participants', p.userId), {
-        isHandRaised: false,
-        handRaisedAt: null,
-        handAcceptedAt: new Date().toISOString(),
-      });
+      if (auth.currentUser) {
+        await updateDoc(doc(db, 'liveClasses', liveClass.id, 'participants', p.userId), {
+          isHandRaised: false,
+          handRaisedAt: null,
+          handAcceptedAt: new Date().toISOString(),
+        }).catch(() => {});
+      }
       await media.sendSignal('hand_response', { status: 'ACCEPTED' }, p.userId);
       showToast(`Accepted ${p.displayName}'s raised hand.`, 'success', 2500);
     } catch {
@@ -2966,6 +3040,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   el = new Audio();
                   dvrAudioRef.current = el;
                 }
+                el.muted = teacherAudioMutedRef.current;
+                el.volume = teacherAudioVolumeRef.current;
                 el.src = url;
                 el.playbackRate = speed;
                 el.currentTime = Math.max(0, (targetTs - startTs) / 1000);
@@ -2980,6 +3056,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               }
             } catch {}
           } else if (dvrAudioRef.current) {
+            dvrAudioRef.current.muted = teacherAudioMutedRef.current;
+            dvrAudioRef.current.volume = teacherAudioVolumeRef.current;
             dvrAudioRef.current.playbackRate = speed;
             if (dvrAudioRef.current.paused) {
               dvrAudioRef.current.play().catch(() => {});
@@ -3083,7 +3161,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     };
 
     void pollManifest();
-    const timer = window.setInterval(pollManifest, 3000);
+    const timer = window.setInterval(pollManifest, 7500);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -3110,16 +3188,64 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         let frameMode: 'camera' | 'screen' | 'whiteboard' = 'camera';
 
         if (mode === 'whiteboard' && whiteboardCanvasRef.current) {
-          const wb = whiteboardCanvasRef.current;
+          const comp = whiteboardCompositeRef.current;
+          const wb = comp?.inkCanvas || whiteboardCanvasRef.current;
           if (wb.width > 0 && wb.height > 0) {
             const w = Math.min(640, wb.width);
             const h = Math.max(120, Math.round((wb.height / wb.width) * w));
             canvas.width = w;
             canvas.height = h;
-            const bg = whiteboardBgRef.current;
-            ctx.fillStyle = bg === 'blackboard' || bg === 'chalk' ? '#0f172a' : bg === 'greenboard' ? '#124532' : '#ffffff';
-            ctx.fillRect(0, 0, w, h);
+            const bg = (comp?.background || whiteboardBgRef.current || 'grid') as WhiteboardBackground;
+            drawBackgroundOnContext(ctx, w, h, bg, comp?.customBgColor ?? whiteboardCustomBgRef.current);
+            if (comp?.elements?.length) {
+              const scaleX = w / Math.max(1, wb.clientWidth || wb.width);
+              const scaleY = h / Math.max(1, wb.clientHeight || wb.height);
+              ctx.save();
+              ctx.translate((comp.pan?.x || 0) * scaleX, (comp.pan?.y || 0) * scaleY);
+              ctx.scale((comp.zoom || 1) * scaleX, (comp.zoom || 1) * scaleY);
+              for (const el of comp.elements) {
+                if (el.tool !== 'image' || !el.imageUrl || el.hidden) continue;
+                let cached = recImgCacheRef.current.get(el.imageUrl);
+                if (!cached) {
+                  cached = new Image();
+                  cached.crossOrigin = 'anonymous';
+                  cached.src = el.imageUrl;
+                  recImgCacheRef.current.set(el.imageUrl, cached);
+                }
+                if (cached.complete && cached.naturalWidth > 0) {
+                  const x = Math.min(el.x1 ?? 40, el.x2 ?? 440);
+                  const y = Math.min(el.y1 ?? 40, el.y2 ?? 340);
+                  const bw = Math.max(20, Math.abs((el.x2 ?? 440) - (el.x1 ?? 40)));
+                  const bh = Math.max(20, Math.abs((el.y2 ?? 340) - (el.y1 ?? 40)));
+                  if (el.frameBg && el.frameBg !== 'transparent') {
+                    ctx.fillStyle = el.frameBg;
+                    ctx.fillRect(x, y, bw, bh);
+                  }
+                  const ir = cached.naturalWidth / cached.naturalHeight;
+                  const br = bw / bh;
+                  let dw = bw;
+                  let dh = bh;
+                  if (el.fitMode === 'cover') {
+                    if (ir > br) dw = bh * ir;
+                    else dh = bw / ir;
+                  } else {
+                    if (ir > br) dh = bw / ir;
+                    else dw = bh * ir;
+                  }
+                  ctx.save();
+                  ctx.beginPath();
+                  ctx.rect(x, y, bw, bh);
+                  ctx.clip();
+                  ctx.drawImage(cached, x + (bw - dw) / 2, y + (bh - dh) / 2, dw, dh);
+                  ctx.restore();
+                }
+              }
+              ctx.restore();
+            }
             ctx.drawImage(wb, 0, 0, w, h);
+            if (comp?.activeCanvas && comp.activeCanvas.width > 0 && comp.activeCanvas.height > 0) {
+              ctx.drawImage(comp.activeCanvas, 0, 0, w, h);
+            }
             frameMode = 'whiteboard';
             captured = true;
           }
@@ -4032,15 +4158,59 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       return;
     }
     try {
-      await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
-        classId: liveClass.id,
-        name,
+      let token = sessionToken || '';
+      if (!token) {
+        try {
+          token = localStorage.getItem('edunova_session_token') || '';
+        } catch {}
+      }
+      const createdAt = new Date().toISOString();
+      const libMat = {
+        id: `mat-link-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title: name,
+        subject: liveClass.subjectName || 'General',
+        chapter: liveClass.chapterTitle || 'General',
+        topic: liveClass.title,
+        ...(liveClass.subjectFolderId ? { subjectFolderId: liveClass.subjectFolderId } : {}),
+        ...(liveClass.chapterFolderId ? { chapterFolderId: liveClass.chapterFolderId } : {}),
+        category: 'note',
+        classLevels: liveClass.classLevel ? [liveClass.classLevel] : ['All Classes'],
+        type: 'link',
+        content: `Shared during live class: ${liveClass.title}`,
         fileUrl: url,
-        fileType: 'link',
-        uploadedBy: currentUid,
-        uploadedByName: currentDisplayName,
-        createdAt: new Date().toISOString(),
-      });
+        relatedClassId: liveClass.id,
+        createdAt,
+      };
+      const srvPromise = fetch('/api/library/materials', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(libMat),
+      })
+        .then((r) => r.ok)
+        .catch(() => false);
+
+      let fsOk = false;
+      if (auth.currentUser) {
+        fsOk = await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
+          classId: liveClass.id,
+          name,
+          fileUrl: url,
+          fileType: 'link',
+          uploadedBy: currentUid,
+          uploadedByName: currentDisplayName,
+          createdAt,
+        })
+          .then(() => true)
+          .catch(() => false);
+      }
+
+      const srvOk = await srvPromise;
+      if (!fsOk && !srvOk) {
+        throw new Error('Could not share resource.');
+      }
       setNewResName('');
       setNewResUrl('');
       setIsAddingResource(false);
@@ -4142,7 +4312,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     await deleteDoc(doc(db, 'liveClasses', liveClass.id, 'resources', resId)).catch(() => {});
   };
 
-  // Helper: create a 1280x720 composited MediaStream capturing Whiteboard + Screen + Camera + continuous Mic audio
+  // Helper: create a 1280x720 composited MediaStream capturing 1:1 Whiteboard + Screen + Camera + drop-free continuous Mic audio
   const startRecordingCompositor = (): { stream: MediaStream; cleanup: () => void; hasAudioTrack: boolean } => {
     const canvas = document.createElement('canvas');
     canvas.width = 1280;
@@ -4159,19 +4329,61 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     let currentCamTrackId = '';
     let currentScreenTrackId = '';
 
+    const roundPath = (x: number, y: number, rw: number, rh: number, rad: number) => {
+      if (!ctx) return;
+      ctx.beginPath();
+      if (typeof (ctx as any).roundRect === 'function') {
+        (ctx as any).roundRect(x, y, rw, rh, rad);
+      } else {
+        ctx.rect(x, y, rw, rh);
+      }
+    };
+
+    const drawVideoCover = (vid: HTMLVideoElement, dx: number, dy: number, dw: number, dh: number) => {
+      if (!ctx) return;
+      const vw = vid.videoWidth;
+      const vh = vid.videoHeight;
+      if (!vw || !vh) {
+        ctx.drawImage(vid, dx, dy, dw, dh);
+        return;
+      }
+      const targetRatio = dw / dh;
+      const vidRatio = vw / vh;
+      let sx = 0;
+      let sy = 0;
+      let sw = vw;
+      let sh = vh;
+      if (vidRatio > targetRatio) {
+        sw = vh * targetRatio;
+        sx = (vw - sw) / 2;
+      } else {
+        sh = vw / targetRatio;
+        sy = (vh - sh) / 2;
+      }
+      ctx.drawImage(vid, sx, sy, sw, sh, dx, dy, dw, dh);
+    };
+
     const drawLoop = () => {
       if (!ctx) return;
       const w = canvas.width;
       const h = canvas.height;
       const mode = liveModeRef.current;
 
-      // Keep offscreen video elements synced with latest live tracks
+      // Keep offscreen video elements synced with latest LiveKit / local tracks
       const camStream = liveLocalStreamRef.current;
-      const camTrack = camStream?.getVideoTracks().find((t) => t.readyState === 'live');
+      const lkCamTrack = livekitRoomRefForRec.current?.localParticipant
+        ?.getTrackPublication(Track.Source.Camera)
+        ?.track?.mediaStreamTrack;
+      const camTrack =
+        camStream?.getVideoTracks().find((t) => t.readyState === 'live') ||
+        (lkCamTrack && lkCamTrack.readyState === 'live' ? lkCamTrack : undefined);
       if (camTrack && camTrack.id !== currentCamTrackId) {
         currentCamTrackId = camTrack.id;
         camVideo.srcObject = new MediaStream([camTrack]);
         camVideo.play().catch(() => {});
+      } else if (!camTrack && currentCamTrackId) {
+        currentCamTrackId = '';
+        camVideo.srcObject = null;
       }
       const scrStream = liveScreenStreamRef.current;
       const scrTrack = scrStream?.getVideoTracks().find((t) => t.readyState === 'live');
@@ -4182,42 +4394,240 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       }
 
       if (mode === 'whiteboard' && whiteboardCanvasRef.current) {
-        // Draw whiteboard background + strokes/text
-        const bg = whiteboardBgRef.current;
-        ctx.fillStyle = bg === 'ruled' ? '#fffef9' : '#ffffff';
-        ctx.fillRect(0, 0, w, h);
-        if (bg === 'grid' || bg === 'graph') {
-          ctx.strokeStyle = bg === 'graph' ? 'rgba(59,130,246,0.16)' : 'rgba(148,163,184,0.22)';
-          ctx.lineWidth = 1;
-          const step = bg === 'graph' ? 24 : 32;
-          ctx.beginPath();
-          for (let x = 0; x <= w; x += step) {
-            ctx.moveTo(x, 0);
-            ctx.lineTo(x, h);
+        const comp = whiteboardCompositeRef.current;
+        const inkCanvas = comp?.inkCanvas || whiteboardCanvasRef.current;
+        const bg = (comp?.background || whiteboardBgRef.current || 'grid') as WhiteboardBackground;
+        const customBg = comp?.customBgColor ?? whiteboardCustomBgRef.current;
+
+        // 1. Cached offscreen background canvas (eliminates per-frame grid redraw lag)
+        const bgKey = `${w}x${h}:${bg}:${customBg || ''}`;
+        if (!recBgCacheRef.current || recBgCacheRef.current.key !== bgKey) {
+          const bgCan = recBgCacheRef.current?.canvas || document.createElement('canvas');
+          bgCan.width = w;
+          bgCan.height = h;
+          const bgCtx = bgCan.getContext('2d');
+          if (bgCtx) {
+            drawBackgroundOnContext(bgCtx, w, h, bg, customBg);
           }
-          for (let y = 0; y <= h; y += step) {
-            ctx.moveTo(0, y);
-            ctx.lineTo(w, y);
-          }
-          ctx.stroke();
-        } else if (bg === 'ruled') {
-          ctx.strokeStyle = 'rgba(59,130,246,0.22)';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          for (let y = 38; y <= h; y += 38) {
-            ctx.moveTo(0, y);
-            ctx.lineTo(w, y);
-          }
-          ctx.stroke();
+          recBgCacheRef.current = { canvas: bgCan, key: bgKey };
         }
+        ctx.drawImage(recBgCacheRef.current.canvas, 0, 0, w, h);
+
+        // Compute logical coordinate transform matching live whiteboard CSS viewport
+        const logicalW = Math.max(1, inkCanvas.clientWidth || inkCanvas.width || w);
+        const logicalH = Math.max(1, inkCanvas.clientHeight || inkCanvas.height || h);
+        const scaleX = w / logicalW;
+        const scaleY = h / logicalH;
+        const tp = teacherToolPresenceRef.current;
+        const wbPan =
+          comp?.pan ||
+          (typeof tp?.panX === 'number' && typeof tp?.panY === 'number'
+            ? { x: tp.panX, y: tp.panY }
+            : { x: 0, y: 0 });
+        const wbZoom = comp?.zoom || tp?.zoom || 1;
+
+        // 2. Imported PDFs, Diagrams & Images layer (behind committed ink!)
+        const boardElems = comp?.elements || [];
+        if (boardElems.length > 0) {
+          ctx.save();
+          ctx.translate(wbPan.x * scaleX, wbPan.y * scaleY);
+          ctx.scale(wbZoom * scaleX, wbZoom * scaleY);
+          for (const el of boardElems) {
+            if (el.tool !== 'image' || !el.imageUrl || el.hidden) continue;
+            let imgEl = recImgCacheRef.current.get(el.imageUrl);
+            if (!imgEl) {
+              imgEl = new Image();
+              imgEl.crossOrigin = 'anonymous';
+              imgEl.src = el.imageUrl;
+              recImgCacheRef.current.set(el.imageUrl, imgEl);
+            }
+            if (imgEl.complete && imgEl.naturalWidth > 0) {
+              const x = Math.min(el.x1 ?? 40, el.x2 ?? 440);
+              const y = Math.min(el.y1 ?? 40, el.y2 ?? 340);
+              const bw = Math.max(40, Math.abs((el.x2 ?? 440) - (el.x1 ?? 40)));
+              const bh = Math.max(40, Math.abs((el.y2 ?? 340) - (el.y1 ?? 40)));
+              ctx.save();
+              ctx.beginPath();
+              ctx.rect(x, y, bw, bh);
+              ctx.clip();
+              if (el.frameBg && el.frameBg !== 'transparent') {
+                ctx.fillStyle = el.frameBg;
+                ctx.fillRect(x, y, bw, bh);
+              }
+              const ir = imgEl.naturalWidth / imgEl.naturalHeight;
+              const br = bw / bh;
+              let dw = bw;
+              let dh = bh;
+              if (el.fitMode === 'cover') {
+                if (ir > br) dw = bh * ir;
+                else dh = bw / ir;
+              } else {
+                if (ir > br) dh = bw / ir;
+                else dw = bh * ir;
+              }
+              ctx.drawImage(imgEl, x + (bw - dw) / 2, y + (bh - dh) / 2, dw, dh);
+              ctx.restore();
+            }
+          }
+          ctx.restore();
+        }
+
+        // 3. Committed Ink & Shapes + Live Active Pen Strokes / Laser
         try {
-          ctx.drawImage(whiteboardCanvasRef.current, 0, 0, w, h);
+          if (inkCanvas.width > 0 && inkCanvas.height > 0) {
+            ctx.drawImage(inkCanvas, 0, 0, w, h);
+          }
+          if (comp?.activeCanvas && comp.activeCanvas.width > 0 && comp.activeCanvas.height > 0) {
+            ctx.drawImage(comp.activeCanvas, 0, 0, w, h);
+          }
         } catch {
           // ignore transient resize frame
         }
 
-        // Draw teacher active cursor / laser / red eraser ring on recorded canvas so replays mirror instructor actions
-        const tp = teacherToolPresenceRef.current;
+        // Split divider line if active
+        if (comp?.splitDivider?.show) {
+          const sx = (comp.splitDivider.pct / 100) * w;
+          ctx.save();
+          ctx.fillStyle = 'rgba(99, 102, 241, 0.85)';
+          ctx.fillRect(sx - 1.5, 0, 3, h);
+          ctx.restore();
+        }
+
+        // 4. Teaching Overlays (Curtain, Spotlight, Ruler, Protractor, SetSquare, Timer, Calculator)
+        const ov = tp?.overlays;
+        if (ov?.curtain) {
+          const ch = Math.max(0.08, Math.min(0.95, ov.curtain.revealPct / 100)) * h;
+          const cy = ov.curtain.fromTop ? 0 : h - ch;
+          ctx.save();
+          ctx.fillStyle = 'rgba(10, 15, 30, 0.96)';
+          ctx.fillRect(0, cy, w, ch);
+          ctx.fillStyle = '#818cf8';
+          ctx.fillRect(0, ov.curtain.fromTop ? ch - 4 : cy, w, 4);
+          ctx.restore();
+        }
+        if (ov?.spotlight) {
+          const sx = (ov.spotlight.x / 100) * w;
+          const sy = (ov.spotlight.y / 100) * h;
+          const sr = Math.max(60, ov.spotlight.radius * scaleX);
+          ctx.save();
+          if (ov.spotlight.shape === 'band') {
+            const bandHalf = sr * 0.55;
+            ctx.fillStyle = 'rgba(2, 6, 23, 0.78)';
+            ctx.fillRect(0, 0, w, Math.max(0, sy - bandHalf));
+            ctx.fillRect(0, sy + bandHalf, w, Math.max(0, h - (sy + bandHalf)));
+          } else {
+            const grad = ctx.createRadialGradient(sx, sy, sr * 0.75, sx, sy, sr * 1.15);
+            grad.addColorStop(0, 'rgba(2,6,23,0)');
+            grad.addColorStop(1, 'rgba(2,6,23,0.78)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, w, h);
+          }
+          ctx.restore();
+        }
+        if (ov?.ruler) {
+          ctx.save();
+          ctx.translate(ov.ruler.x * scaleX, ov.ruler.y * scaleY);
+          ctx.rotate((ov.ruler.angle * Math.PI) / 180);
+          const rLen = Math.max(120, ov.ruler.length * scaleX);
+          const rH = 44;
+          ctx.fillStyle = 'rgba(254, 243, 199, 0.92)';
+          ctx.strokeStyle = 'rgba(217, 119, 6, 0.85)';
+          ctx.lineWidth = 2;
+          roundPath(0, 0, rLen, rH, 6);
+          ctx.fill();
+          ctx.stroke();
+          ctx.strokeStyle = '#78350f';
+          ctx.lineWidth = 1;
+          for (let tx = 14; tx < rLen - 8; tx += 14) {
+            const major = tx % 56 === 0;
+            ctx.beginPath();
+            ctx.moveTo(tx, 0);
+            ctx.lineTo(tx, major ? 15 : 8);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+        if (ov?.protractor) {
+          ctx.save();
+          ctx.translate(ov.protractor.x * scaleX, ov.protractor.y * scaleY);
+          ctx.rotate((ov.protractor.angle * Math.PI) / 180);
+          const pr = Math.max(80, ov.protractor.radius * scaleX);
+          ctx.fillStyle = 'rgba(224, 242, 254, 0.78)';
+          ctx.strokeStyle = 'rgba(2, 132, 199, 0.85)';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(0, 0, pr, Math.PI, 0, false);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+        if (ov?.setSquare) {
+          ctx.save();
+          ctx.translate(ov.setSquare.x * scaleX, ov.setSquare.y * scaleY);
+          ctx.rotate((ov.setSquare.angle * Math.PI) / 180);
+          const sz = Math.max(90, ov.setSquare.size * scaleX);
+          ctx.fillStyle = 'rgba(220, 252, 231, 0.78)';
+          ctx.strokeStyle = 'rgba(22, 163, 74, 0.85)';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(sz, 0);
+          ctx.lineTo(0, sz);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+        if (ov?.timer) {
+          const tSec = Math.max(0, Math.round(ov.timer.secondsVal || 0));
+          const mm = String(Math.floor(tSec / 60)).padStart(2, '0');
+          const ss = String(tSec % 60).padStart(2, '0');
+          const tx = typeof ov.timer.xPct === 'number' ? (ov.timer.xPct / 100) * w : w - 180;
+          const ty = typeof ov.timer.yPct === 'number' ? (ov.timer.yPct / 100) * h : 74;
+          const bx = Math.max(16, Math.min(w - 170, tx));
+          const by = Math.max(66, Math.min(h - 140, ty));
+          ctx.save();
+          ctx.fillStyle = ov.timer.alarmActive ? 'rgba(190, 18, 60, 0.94)' : 'rgba(15, 23, 42, 0.94)';
+          roundPath(bx, by, 152, 54, 14);
+          ctx.fill();
+          ctx.strokeStyle = ov.timer.running ? 'rgba(52, 211, 153, 0.65)' : 'rgba(255,255,255,0.22)';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.fillStyle = '#94a3b8';
+          ctx.font = '700 10px system-ui, sans-serif';
+          ctx.fillText(ov.timer.mode === 'stopwatch' ? 'STOPWATCH' : 'CLASS TIMER', bx + 14, by + 18);
+          ctx.fillStyle = '#ffffff';
+          ctx.font = '800 22px ui-monospace, monospace';
+          ctx.fillText(`${mm}:${ss}`, bx + 14, by + 44);
+          ctx.restore();
+        }
+        if (ov?.calculator) {
+          const cx0 = Math.max(16, Math.min(w - 236, (ov.calculator.xPct / 100) * w));
+          const cy0 = Math.max(66, Math.min(h - 210, (ov.calculator.yPct / 100) * h));
+          ctx.save();
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+          roundPath(cx0, cy0, 220, 118, 16);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(34, 211, 238, 0.5)';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.fillStyle = '#67e8f9';
+          ctx.font = '700 10px system-ui, sans-serif';
+          ctx.fillText(`CALCULATOR · ${ov.calculator.tab.toUpperCase()} (${ov.calculator.angleMode})`, cx0 + 14, cy0 + 22);
+          ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
+          roundPath(cx0 + 12, cy0 + 32, 196, 72, 10);
+          ctx.fill();
+          ctx.fillStyle = '#94a3b8';
+          ctx.font = '600 12px ui-monospace, monospace';
+          ctx.fillText(String(ov.calculator.expr || '').slice(-22), cx0 + 20, cy0 + 54);
+          ctx.fillStyle = '#ffffff';
+          ctx.font = '800 22px ui-monospace, monospace';
+          ctx.fillText(String(ov.calculator.display || '0').slice(-14), cx0 + 20, cy0 + 88);
+          ctx.restore();
+        }
+
+        // 5. Teacher active cursor / laser / eraser ring
         if (tp && typeof tp.cursorX === 'number' && typeof tp.cursorY === 'number') {
           const cx = tp.cursorX * w;
           const cy = tp.cursorY * h;
@@ -4268,56 +4678,118 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           ctx.restore();
         }
 
-        // Draw minimal open panel indicator pill ONLY for Poll / Calculator / Graph / Table / Diagrams
-        const ov = tp?.overlays;
-        const activeBanner =
-          tp?.activePanel === 'poll'
-            ? 'Teacher running a poll'
-            : ov?.calculatorOpen
-            ? 'Teacher using Calculator'
-            : ov?.graphOpen
-            ? 'Teacher using Graph Plotter'
-            : ov?.tableOpen
-            ? 'Teacher inserting a Table'
-            : ov?.stickersOpen
-            ? 'Teacher choosing a Diagram'
-            : null;
-        if (activeBanner) {
+        // 6. 1:1 TOP SMARTBOARD BAR (Page X / Y, + Add, Saved | Zoom %, View, Send Notes, More)
+        if (!tp?.focusZenMode) {
           ctx.save();
-          ctx.font = '600 13px system-ui, -apple-system, sans-serif';
-          const tw = ctx.measureText(activeBanner).width;
-          const pw = Math.max(120, tw + 38);
-          const ph = 30;
-          const px = (w - pw) / 2;
-          const py = 18;
-          ctx.fillStyle = 'rgba(2, 6, 23, 0.76)';
-          ctx.beginPath();
-          if (typeof (ctx as any).roundRect === 'function') {
-            (ctx as any).roundRect(px, py, pw, ph, 15);
-          } else {
-            ctx.rect(px, py, pw, ph);
-          }
+          const barY = 12;
+          const barH = 38;
+          const pIdx = (comp?.pageIndex ?? tp?.activePageIndex ?? 0) + 1;
+          const pTot = Math.max(1, comp?.totalPages ?? tp?.totalPages ?? 1);
+          const sState = comp?.saveState || tp?.saveState || 'saved';
+          const zPct = Math.round(wbZoom * 100);
+
+          // Left capsule: < Page X / Y > | + Add
+          const leftCapsuleW = 226;
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+          roundPath(12, barY, leftCapsuleW, barH, 16);
           ctx.fill();
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
+          ctx.strokeStyle = 'rgba(255,255,255,0.16)';
           ctx.lineWidth = 1;
           ctx.stroke();
+
+          ctx.fillStyle = '#94a3b8';
+          ctx.font = '700 13px system-ui, sans-serif';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('‹', 24, barY + barH / 2);
+          ctx.fillText('›', 142, barY + barH / 2);
           ctx.fillStyle = '#38bdf8';
+          ctx.font = '700 12px system-ui, sans-serif';
+          ctx.fillText('≡', 44, barY + barH / 2);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText(`Page ${pIdx} / ${pTot}`, 60, barY + barH / 2);
+          // + Add button
+          ctx.fillStyle = '#2563eb';
+          roundPath(162, barY + 5, 68, barH - 10, 11);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.font = '700 12px system-ui, sans-serif';
+          ctx.fillText('+ Add', 178, barY + barH / 2);
+
+          // Saved status pill
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+          roundPath(246, barY, 84, barH, 16);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+          ctx.stroke();
+          ctx.fillStyle = sState === 'saving' ? '#38bdf8' : '#34d399';
           ctx.beginPath();
-          ctx.arc(px + 16, py + ph / 2, 4, 0, Math.PI * 2);
+          ctx.arc(262, barY + barH / 2, 4, 0, Math.PI * 2);
           ctx.fill();
           ctx.fillStyle = '#f8fafc';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(activeBanner, px + 26, py + ph / 2);
+          ctx.font = '600 11px system-ui, sans-serif';
+          ctx.fillText(sState === 'saving' ? 'Saving' : 'Saved', 274, barY + barH / 2);
+
+          // Right cluster: Zoom % pill + View + Send Notes + More
+          const rightEnd = w - 12;
+          const moreW = 38;
+          const sendW = 104;
+          const viewW = 72;
+          const zoomW = 112;
+          const rGap = 8;
+
+          const moreX = rightEnd - moreW;
+          const sendX = moreX - rGap - sendW;
+          const viewX = sendX - rGap - viewW;
+          const zoomX = viewX - rGap - zoomW;
+
+          // Zoom capsule
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+          roundPath(zoomX, barY, zoomW, barH, 16);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255,255,255,0.15)';
+          ctx.stroke();
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = '700 12px system-ui, sans-serif';
+          ctx.fillText('−', zoomX + 14, barY + barH / 2);
+          ctx.textAlign = 'center';
+          ctx.fillText(`${zPct}%`, zoomX + zoomW / 2, barY + barH / 2);
+          ctx.textAlign = 'left';
+          ctx.fillText('+', zoomX + zoomW - 22, barY + barH / 2);
+
+          // View toggle pill
+          ctx.fillStyle = tp?.viewMode ? '#f59e0b' : 'rgba(15, 23, 42, 0.95)';
+          roundPath(viewX, barY, viewW, barH, 16);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255,255,255,0.15)';
+          ctx.stroke();
+          ctx.fillStyle = tp?.viewMode ? '#0f172a' : '#f8fafc';
+          ctx.textAlign = 'center';
+          ctx.fillText(tp?.viewMode ? 'View On' : 'View', viewX + viewW / 2, barY + barH / 2);
+
+          // Send Notes button
+          ctx.fillStyle = '#2563eb';
+          roundPath(sendX, barY, sendW, barH, 16);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText('Send Notes', sendX + sendW / 2, barY + barH / 2);
+
+          // More (...)
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+          roundPath(moreX, barY, moreW, barH, 16);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255,255,255,0.15)';
+          ctx.stroke();
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText('•••', moreX + moreW / 2, barY + barH / 2);
+          ctx.textAlign = 'left';
           ctx.restore();
         }
 
-        // Draw EXACT 1:1 dark-glass teacher icon toolbar along bottom-center of recorded canvas (NO text chips)
+        // 7. 1:1 LABELED BOTTOM DOCK (Select, Draw, Eraser, Undo, Redo | Shapes, Math, Calc, Timer, Text, Insert, ... , Layers, Search)
         if (!tp?.focusZenMode && !tp?.viewMode) {
           ctx.save();
           const rawTool = String(tp?.activeTool || 'pen').toLowerCase();
           const rawPanel = String(tp?.activePanel || '').toLowerCase();
-          const activeCol = tp?.activeColor || '#2563eb';
-          type DockSlot = { id: string; bg?: string; color: string; dividerAfter?: boolean };
           const isSelectOn = rawTool === 'select';
           const isPenOn =
             rawPanel === 'drawing' ||
@@ -4329,237 +4801,119 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             ['line', 'dashedline', 'arrow', 'doublearrow', 'rect', 'circle', 'triangle', 'ellipse', 'polygon', 'compass'].includes(rawTool) ||
             Boolean(ov?.ruler || ov?.protractor || ov?.setSquare);
           const isMathOn = rawPanel === 'math' || rawPanel === 'equation' || Boolean(ov?.tableOpen);
-          const isCalcOn = Boolean(ov?.calculatorOpen || rawPanel.includes('calc'));
+          const isCalcOn = Boolean(ov?.calculatorOpen || ov?.calculator || rawPanel.includes('calc'));
+          const isTimerOn = Boolean(ov?.timer);
           const isTextOn = rawTool === 'text';
           const isPlusOn = rawPanel === 'insert';
-          const isWandOn = rawPanel === 'enhancer';
-          const isMoreOn = rawPanel === 'more';
           const isLayersOn = rawPanel === 'layers';
 
-          const slots: DockSlot[] = [
-            { id: 'select', bg: isSelectOn ? '#2563eb' : undefined, color: isSelectOn ? '#ffffff' : '#e2e8f0' },
-            { id: 'pen', bg: isPenOn ? '#2563eb' : undefined, color: isPenOn ? '#ffffff' : '#e2e8f0' },
-            { id: 'eraser', bg: isEraserOn ? '#e11d48' : undefined, color: isEraserOn ? '#ffffff' : '#e2e8f0' },
-            { id: 'undo', color: 'rgba(226,232,240,0.75)' },
-            { id: 'redo', color: 'rgba(226,232,240,0.48)', dividerAfter: true },
-            { id: 'shapes', bg: isShapesOn ? '#2563eb' : undefined, color: isShapesOn ? '#ffffff' : '#e2e8f0' },
-            { id: 'sigma', bg: isMathOn ? '#4f46e5' : undefined, color: isMathOn ? '#ffffff' : '#fcd34d' },
-            { id: 'calc', bg: isCalcOn ? '#0891b2' : undefined, color: isCalcOn ? '#ffffff' : '#67e8f9' },
-            { id: 'text', bg: isTextOn ? '#2563eb' : undefined, color: isTextOn ? '#ffffff' : '#e2e8f0' },
-            { id: 'plus', bg: isPlusOn ? '#0d9488' : undefined, color: isPlusOn ? '#ffffff' : '#5eead4' },
-            { id: 'wand', bg: isWandOn ? '#4f46e5' : undefined, color: isWandOn ? '#ffffff' : '#a5b4fc' },
-            { id: 'eye', color: '#e2e8f0' },
-            { id: 'sliders', bg: isMoreOn ? '#2563eb' : undefined, color: isMoreOn ? '#ffffff' : '#e2e8f0', dividerAfter: true },
-            { id: 'layers', bg: isLayersOn ? '#9333ea' : undefined, color: isLayersOn ? '#ffffff' : '#e2e8f0' },
-            { id: 'search', color: '#7dd3fc' },
+          type LabeledSlot = {
+            id: string;
+            label: string;
+            glyph: string;
+            bg?: string;
+            color: string;
+            dividerAfter?: boolean;
+          };
+          const slots: LabeledSlot[] = [
+            { id: 'select', label: 'Select', glyph: '⌖', bg: isSelectOn ? '#2563eb' : undefined, color: isSelectOn ? '#ffffff' : '#e2e8f0' },
+            { id: 'pen', label: 'Draw', glyph: '✎', bg: isPenOn ? '#2563eb' : undefined, color: isPenOn ? '#ffffff' : '#e2e8f0' },
+            { id: 'eraser', label: 'Eraser', glyph: '⌫', bg: isEraserOn ? '#e11d48' : undefined, color: isEraserOn ? '#ffffff' : '#e2e8f0' },
+            { id: 'undo', label: 'Undo', glyph: '↶', color: comp?.hasUndo ? '#e2e8f0' : 'rgba(226,232,240,0.35)' },
+            { id: 'redo', label: 'Redo', glyph: '↷', color: comp?.hasRedo ? '#e2e8f0' : 'rgba(226,232,240,0.35)', dividerAfter: true },
+            { id: 'shapes', label: 'Shapes', glyph: '△', bg: isShapesOn ? '#2563eb' : undefined, color: isShapesOn ? '#ffffff' : '#e2e8f0' },
+            { id: 'math', label: 'Math', glyph: 'Σ', bg: isMathOn ? '#4f46e5' : undefined, color: isMathOn ? '#ffffff' : '#fcd34d' },
+            { id: 'calc', label: 'Calc', glyph: '⊞', bg: isCalcOn ? '#0891b2' : undefined, color: isCalcOn ? '#ffffff' : '#67e8f9' },
+            { id: 'timer', label: 'Timer', glyph: '⏱', bg: isTimerOn ? '#059669' : undefined, color: isTimerOn ? '#ffffff' : '#6ee7b7' },
+            { id: 'text', label: 'Text', glyph: 'T', bg: isTextOn ? '#2563eb' : undefined, color: isTextOn ? '#ffffff' : '#e2e8f0' },
+            { id: 'insert', label: 'Insert', glyph: '+', bg: isPlusOn ? '#0d9488' : undefined, color: isPlusOn ? '#ffffff' : '#5eead4', dividerAfter: true },
+            { id: 'layers', label: 'Layers', glyph: '▤', bg: isLayersOn ? '#9333ea' : undefined, color: isLayersOn ? '#ffffff' : '#e2e8f0' },
+            { id: 'search', label: 'Search', glyph: '⌕', color: '#7dd3fc' },
           ];
 
-          const cell = 34;
-          const gap = 4;
-          const divW = 9;
+          const slotGap = 5;
+          const divW = 10;
           const padX = 10;
-          const divCount = slots.filter((s) => s.dividerAfter).length;
-          const dockW = slots.length * cell + (slots.length - 1) * gap + divCount * divW + padX * 2;
           const dockH = 44;
-          const dockX = (w - dockW) / 2;
-          const dockY = h - dockH - 16;
+          const slotWidths = slots.map((s) => 28 + s.label.length * 6.4);
+          const totalSlotsW = slotWidths.reduce((a, b) => a + b, 0);
+          const divCount = slots.filter((s) => s.dividerAfter).length;
+          const dockW = totalSlotsW + (slots.length - 1) * slotGap + divCount * divW + padX * 2;
+          const dockX = Math.max(12, (w - dockW) / 2);
+          const dockY = h - dockH - 14;
 
           ctx.fillStyle = 'rgba(15, 23, 42, 0.96)';
-          ctx.beginPath();
-          if (typeof (ctx as any).roundRect === 'function') {
-            (ctx as any).roundRect(dockX, dockY, dockW, dockH, 16);
-          } else {
-            ctx.rect(dockX, dockY, dockW, dockH);
-          }
+          roundPath(dockX, dockY, dockW, dockH, 16);
           ctx.fill();
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+          ctx.strokeStyle = 'rgba(255,255,255,0.16)';
           ctx.lineWidth = 1;
           ctx.stroke();
 
           let curX = dockX + padX;
           const cy = dockY + dockH / 2;
-          slots.forEach((slot) => {
-            const cx = curX + cell / 2;
+          ctx.textBaseline = 'middle';
+          slots.forEach((slot, idx) => {
+            const sw = slotWidths[idx];
             if (slot.bg) {
               ctx.fillStyle = slot.bg;
-              ctx.beginPath();
-              if (typeof (ctx as any).roundRect === 'function') {
-                (ctx as any).roundRect(curX, dockY + 5, cell, dockH - 10, 10);
-              } else {
-                ctx.rect(curX, dockY + 5, cell, dockH - 10);
-              }
+              roundPath(curX, dockY + 5, sw, dockH - 10, 11);
               ctx.fill();
             }
-            ctx.strokeStyle = slot.color;
             ctx.fillStyle = slot.color;
-            ctx.lineWidth = 1.75;
-            ctx.lineCap = 'round';
-            ctx.lineJoin = 'round';
-
-            if (slot.id === 'select') {
-              ctx.beginPath();
-              ctx.moveTo(cx - 5, cy - 6);
-              ctx.lineTo(cx + 5, cy - 1);
-              ctx.lineTo(cx + 1, cy + 1);
-              ctx.lineTo(cx - 1, cy + 6);
-              ctx.closePath();
-              ctx.stroke();
-            } else if (slot.id === 'pen') {
-              ctx.beginPath();
-              ctx.moveTo(cx - 6, cy + 6);
-              ctx.lineTo(cx - 4, cy + 1);
-              ctx.lineTo(cx + 4, cy - 6);
-              ctx.lineTo(cx + 7, cy - 3);
-              ctx.lineTo(cx - 1, cy + 5);
-              ctx.closePath();
-              ctx.stroke();
-              // Active ink dot
-              ctx.fillStyle = activeCol;
-              ctx.beginPath();
-              ctx.arc(curX + cell - 7, dockY + dockH - 10, 3, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.strokeStyle = 'rgba(255,255,255,0.85)';
-              ctx.lineWidth = 1;
-              ctx.stroke();
-            } else if (slot.id === 'eraser') {
-              ctx.beginPath();
-              ctx.moveTo(cx - 6, cy + 2);
-              ctx.lineTo(cx + 1, cy - 5);
-              ctx.lineTo(cx + 7, cy + 1);
-              ctx.lineTo(cx + 1, cy + 6);
-              ctx.lineTo(cx - 4, cy + 6);
-              ctx.closePath();
-              ctx.stroke();
-            } else if (slot.id === 'undo') {
-              ctx.beginPath();
-              ctx.moveTo(cx - 6, cy - 1);
-              ctx.lineTo(cx - 2, cy - 5);
-              ctx.moveTo(cx - 6, cy - 1);
-              ctx.lineTo(cx - 2, cy + 3);
-              ctx.moveTo(cx - 5, cy - 1);
-              ctx.lineTo(cx + 3, cy - 1);
-              ctx.arc(cx + 3, cy + 2.5, 3.5, -Math.PI / 2, Math.PI / 2, false);
-              ctx.stroke();
-            } else if (slot.id === 'redo') {
-              ctx.beginPath();
-              ctx.moveTo(cx + 6, cy - 1);
-              ctx.lineTo(cx + 2, cy - 5);
-              ctx.moveTo(cx + 6, cy - 1);
-              ctx.lineTo(cx + 2, cy + 3);
-              ctx.moveTo(cx + 5, cy - 1);
-              ctx.lineTo(cx - 3, cy - 1);
-              ctx.arc(cx - 3, cy + 2.5, 3.5, -Math.PI / 2, Math.PI / 2, true);
-              ctx.stroke();
-            } else if (slot.id === 'shapes') {
-              ctx.beginPath();
-              ctx.moveTo(cx, cy - 6);
-              ctx.lineTo(cx - 4, cy - 1);
-              ctx.lineTo(cx + 4, cy - 1);
-              ctx.closePath();
-              ctx.stroke();
-              ctx.strokeRect(cx - 6, cy + 2, 5, 5);
-              ctx.beginPath();
-              ctx.arc(cx + 3.5, cy + 4.5, 2.5, 0, Math.PI * 2);
-              ctx.stroke();
-            } else if (slot.id === 'sigma') {
-              ctx.font = '700 15px system-ui, sans-serif';
-              ctx.textAlign = 'center';
-              ctx.textBaseline = 'middle';
-              ctx.fillText('Σ', cx, cy + 1);
-              ctx.textAlign = 'left';
-            } else if (slot.id === 'calc') {
-              ctx.strokeRect(cx - 5.5, cy - 7, 11, 14);
-              ctx.fillRect(cx - 3, cy - 4.5, 6, 2.5);
-              ctx.fillRect(cx - 3, cy + 0.5, 2, 2);
-              ctx.fillRect(cx + 1, cy + 0.5, 2, 2);
-              ctx.fillRect(cx - 3, cy + 3.5, 2, 2);
-              ctx.fillRect(cx + 1, cy + 3.5, 2, 2);
-            } else if (slot.id === 'text') {
-              ctx.font = '700 14px system-ui, sans-serif';
-              ctx.textAlign = 'center';
-              ctx.textBaseline = 'middle';
-              ctx.fillText('T', cx, cy + 0.5);
-              ctx.textAlign = 'left';
-            } else if (slot.id === 'plus') {
-              ctx.beginPath();
-              ctx.moveTo(cx - 5.5, cy);
-              ctx.lineTo(cx + 5.5, cy);
-              ctx.moveTo(cx, cy - 5.5);
-              ctx.lineTo(cx, cy + 5.5);
-              ctx.stroke();
-            } else if (slot.id === 'wand') {
-              ctx.beginPath();
-              ctx.moveTo(cx - 6, cy + 6);
-              ctx.lineTo(cx + 5, cy - 5);
-              ctx.moveTo(cx - 3, cy - 5);
-              ctx.lineTo(cx - 3, cy - 2);
-              ctx.moveTo(cx - 4.5, cy - 3.5);
-              ctx.lineTo(cx - 1.5, cy - 3.5);
-              ctx.stroke();
-            } else if (slot.id === 'eye') {
-              ctx.beginPath();
-              ctx.moveTo(cx - 7, cy);
-              ctx.quadraticCurveTo(cx, cy - 6, cx + 7, cy);
-              ctx.quadraticCurveTo(cx, cy + 6, cx - 7, cy);
-              ctx.stroke();
-              ctx.beginPath();
-              ctx.arc(cx, cy, 2, 0, Math.PI * 2);
-              ctx.fill();
-            } else if (slot.id === 'sliders') {
-              ctx.beginPath();
-              ctx.moveTo(cx - 6, cy - 4);
-              ctx.lineTo(cx + 6, cy - 4);
-              ctx.moveTo(cx - 6, cy);
-              ctx.lineTo(cx + 6, cy);
-              ctx.moveTo(cx - 6, cy + 4);
-              ctx.lineTo(cx + 6, cy + 4);
-              ctx.stroke();
-              ctx.fillRect(cx - 3, cy - 5.5, 2.5, 3);
-              ctx.fillRect(cx + 1.5, cy - 1.5, 2.5, 3);
-              ctx.fillRect(cx - 2, cy + 2.5, 2.5, 3);
-            } else if (slot.id === 'layers') {
-              ctx.beginPath();
-              ctx.moveTo(cx, cy - 5.5);
-              ctx.lineTo(cx + 6.5, cy - 2);
-              ctx.lineTo(cx, cy + 1.5);
-              ctx.lineTo(cx - 6.5, cy - 2);
-              ctx.closePath();
-              ctx.stroke();
-              ctx.beginPath();
-              ctx.moveTo(cx - 6.5, cy + 2);
-              ctx.lineTo(cx, cy + 5.5);
-              ctx.lineTo(cx + 6.5, cy + 2);
-              ctx.stroke();
-            } else if (slot.id === 'search') {
-              ctx.beginPath();
-              ctx.arc(cx - 1.5, cy - 1.5, 4.5, 0, Math.PI * 2);
-              ctx.stroke();
-              ctx.beginPath();
-              ctx.moveTo(cx + 2, cy + 2);
-              ctx.lineTo(cx + 6, cy + 6);
-              ctx.stroke();
-            }
-
-            curX += cell + gap;
+            ctx.font = '700 12px system-ui, sans-serif';
+            ctx.fillText(slot.glyph, curX + 8, cy);
+            ctx.font = '700 11px system-ui, sans-serif';
+            ctx.fillText(slot.label, curX + 22, cy);
+            curX += sw + slotGap;
             if (slot.dividerAfter) {
-              ctx.fillStyle = 'rgba(255,255,255,0.16)';
+              ctx.fillStyle = 'rgba(255,255,255,0.18)';
               ctx.fillRect(curX + 2, dockY + 11, 1, dockH - 22);
               curX += divW;
             }
           });
           ctx.restore();
         }
-        // Corner teacher webcam bubble if camera is ON
-        if (liveCamEnabledRef.current && camVideo.readyState >= 2) {
-          const bw = 220;
-          const bh = 132;
+
+        // 8. Corner teacher webcam Picture-in-Picture (renders rounded facecam or crisp placeholder when camera is off)
+        {
+          const bw = teacherPipSize === 'lg' ? 248 : teacherPipSize === 'md' ? 196 : 156;
+          const bh = Math.round(bw * 0.62);
+          const pipX = teacherPipCorner === 'tl' || teacherPipCorner === 'bl' ? 16 : w - bw - 16;
+          const pipY = teacherPipCorner === 'tl' || teacherPipCorner === 'tr' ? 62 : h - bh - 70;
           ctx.save();
+          roundPath(pipX, pipY, bw, bh, 14);
+          ctx.clip();
           ctx.fillStyle = '#0f172a';
-          ctx.fillRect(w - bw - 20, h - bh - 20, bw, bh);
-          ctx.drawImage(camVideo, w - bw - 20, h - bh - 20, bw, bh);
-          ctx.strokeStyle = 'rgba(255,255,255,0.65)';
-          ctx.lineWidth = 3;
-          ctx.strokeRect(w - bw - 20, h - bh - 20, bw, bh);
+          ctx.fillRect(pipX, pipY, bw, bh);
+          if (liveCamEnabledRef.current && camVideo.readyState >= 2) {
+            drawVideoCover(camVideo, pipX, pipY, bw, bh);
+          } else {
+            const initials = (currentDisplayName || 'T')
+              .split(/\s+/)
+              .map((part) => part[0] || '')
+              .join('')
+              .slice(0, 2)
+              .toUpperCase();
+            ctx.fillStyle = '#1e293b';
+            ctx.beginPath();
+            ctx.arc(pipX + bw / 2, pipY + bh / 2 - 7, Math.min(20, bh * 0.24), 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#e2e8f0';
+            ctx.font = '700 13px system-ui, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(initials || 'T', pipX + bw / 2, pipY + bh / 2 - 7);
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = '600 10px system-ui, sans-serif';
+            ctx.fillText('Camera Off', pipX + bw / 2, pipY + bh - 15);
+            ctx.textAlign = 'left';
+          }
+          ctx.restore();
+          ctx.save();
+          ctx.strokeStyle = 'rgba(255,255,255,0.62)';
+          ctx.lineWidth = 2.5;
+          roundPath(pipX, pipY, bw, bh, 14);
+          ctx.stroke();
           ctx.restore();
         }
       } else if (
@@ -4576,10 +4930,17 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         if (liveCamEnabledRef.current && camVideo.readyState >= 2) {
           const bw = 200;
           const bh = 120;
-          ctx.drawImage(camVideo, w - bw - 20, h - bh - 20, bw, bh);
+          ctx.save();
+          roundPath(w - bw - 20, h - bh - 20, bw, bh, 14);
+          ctx.clip();
+          drawVideoCover(camVideo, w - bw - 20, h - bh - 20, bw, bh);
+          ctx.restore();
+          ctx.save();
           ctx.strokeStyle = 'rgba(255,255,255,0.65)';
           ctx.lineWidth = 3;
-          ctx.strokeRect(w - bw - 20, h - bh - 20, bw, bh);
+          roundPath(w - bw - 20, h - bh - 20, bw, bh, 14);
+          ctx.stroke();
+          ctx.restore();
         }
       } else if (mode !== 'audio-only' && liveCamEnabledRef.current && camVideo.readyState >= 2) {
         ctx.fillStyle = '#060b14';
@@ -4610,23 +4971,25 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     };
 
     drawLoop();
-    const timer = setInterval(drawLoop, 50); // smooth 20fps capture across all devices
+    const timer = setInterval(drawLoop, 33); // smooth 30fps composite capture across desktop & mobile
 
-    const outputStream = canvas.captureStream(20);
+    const outputStream = canvas.captureStream(30);
 
-    // Rock-solid recording audio pipeline:
-    // 1) Prefer direct hardware track clone whenever there is NO screen audio to mix:
-    //    zero AudioContext suspension, zero resampling crackle, crystal-clear 1:1 teacher voice!
-    // 2) Only create AudioContext when mixing mic + screen audio OR to hold an audio header while waiting for mic.
+    // Rock-solid drop-free audio pipeline:
+    // ONE persistent AudioContext + silent keepalive oscillator connected to MediaStreamAudioDestinationNode
+    // BEFORE MediaRecorder starts. Mic and screen audio nodes are dynamically mixed into that permanent
+    // destination WITHOUT ever calling outputStream.removeTrack()/addTrack() mid-recording!
     let audioCtx: AudioContext | null = null;
     let audioDest: MediaStreamAudioDestinationNode | null = null;
-    let audioGain: GainNode | null = null;
+    let micGain: GainNode | null = null;
+    let screenGain: GainNode | null = null;
+    let keepaliveOsc: OscillatorNode | null = null;
+    let keepaliveGain: GainNode | null = null;
     let currentMicSrc: MediaStreamAudioSourceNode | null = null;
     let currentScreenAudioSrc: MediaStreamAudioSourceNode | null = null;
     let connectedMicTrackId: string | null = null;
     let connectedScreenAudioTrackId: string | null = null;
-    let clonedMicTrack: MediaStreamTrack | null = null;
-    let clonedSourceTrackId: string | null = null;
+    let clonedFallbackTrack: MediaStreamTrack | null = null;
     let audioWatchTimer: ReturnType<typeof setInterval> | null = null;
     let hasAudioTrack = false;
 
@@ -4635,78 +4998,80 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         audioCtx.resume().catch(() => {});
       }
     };
+    audioCtxResumeFnRef.current = resumeAudioCtx;
 
-    const rawMicTrack =
-      liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
-    const rawScreenAudioTrack =
-      liveScreenStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
-
-    const useDirectClone = Boolean(rawMicTrack && !rawScreenAudioTrack);
-
-    if (!useDirectClone) {
-      const AC = window.AudioContext || (window as any).webkitAudioContext;
-      if (AC) {
-        try {
-          audioCtx = new AC();
-          if (audioCtx.state === 'suspended') {
-            audioCtx.resume().catch(() => {});
-          }
-        } catch {
-          audioCtx = null;
+    const AC = window.AudioContext || (window as any).webkitAudioContext;
+    if (AC) {
+      try {
+        audioCtx = new AC();
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
         }
+        audioDest = audioCtx.createMediaStreamDestination();
+
+        // Silent keepalive oscillator keeps the audio track frame clock running continuously
+        // even when mic is toggled off or while switching between Camera <-> Whiteboard!
+        keepaliveOsc = audioCtx.createOscillator();
+        keepaliveGain = audioCtx.createGain();
+        keepaliveOsc.frequency.value = 30;
+        keepaliveGain.gain.value = 0.00001;
+        keepaliveOsc.connect(keepaliveGain);
+        keepaliveGain.connect(audioDest);
+        keepaliveOsc.start();
+
+        micGain = audioCtx.createGain();
+        micGain.gain.value = liveMicEnabledRef.current ? 1 : 0;
+        micGain.connect(audioDest);
+
+        screenGain = audioCtx.createGain();
+        screenGain.gain.value = 0.9;
+        screenGain.connect(audioDest);
+
+        audioDest.stream.getAudioTracks().forEach((t) => {
+          outputStream.addTrack(t);
+          hasAudioTrack = true;
+        });
+      } catch {
+        audioCtx = null;
       }
     }
 
-    const attachClonedTrack = (sourceTrack: MediaStreamTrack) => {
-      try {
-        const nextClone = sourceTrack.clone();
-        nextClone.enabled = Boolean(liveMicEnabledRef.current);
-        if (clonedMicTrack) {
-          try {
-            outputStream.removeTrack(clonedMicTrack);
-          } catch {}
-          try {
-            clonedMicTrack.stop();
-          } catch {}
-        }
-        outputStream.addTrack(nextClone);
-        clonedMicTrack = nextClone;
-        clonedSourceTrackId = sourceTrack.id;
-        hasAudioTrack = true;
-      } catch {
-        // Ignore clone error
-      }
-    };
+    const remoteAudioSrcsMap = new Map<string, { src: MediaStreamAudioSourceNode; gain: GainNode }>();
 
     const syncAudioSources = () => {
+      const lkMicTrack = livekitRoomRefForRec.current?.localParticipant
+        ?.getTrackPublication(Track.Source.Microphone)
+        ?.track?.mediaStreamTrack;
       const liveMic =
-        liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+        liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') ||
+        (lkMicTrack && lkMicTrack.readyState === 'live' ? lkMicTrack : null);
       const liveScreenAudio =
         liveScreenStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
 
-      if (useDirectClone) {
-        if (liveMic) {
-          if (!clonedMicTrack || clonedMicTrack.readyState !== 'live' || clonedSourceTrackId !== liveMic.id) {
-            attachClonedTrack(liveMic);
-          } else {
-            clonedMicTrack.enabled = Boolean(liveMicEnabledRef.current);
-          }
-        } else if (liveScreenAudio && (!clonedMicTrack || clonedMicTrack.readyState !== 'live')) {
-          attachClonedTrack(liveScreenAudio);
+      if (!audioCtx || !audioDest || !micGain) {
+        if (!hasAudioTrack && liveMic) {
+          try {
+            clonedFallbackTrack = liveMic.clone();
+            clonedFallbackTrack.enabled = Boolean(liveMicEnabledRef.current);
+            outputStream.addTrack(clonedFallbackTrack);
+            hasAudioTrack = true;
+          } catch {}
+        }
+        if (clonedFallbackTrack) {
+          clonedFallbackTrack.enabled = Boolean(liveMicEnabledRef.current);
         }
         return;
       }
 
-      if (!audioCtx || !audioDest || !audioGain) return;
       resumeAudioCtx();
 
-      if (liveMic && liveMic.id !== connectedMicTrackId) {
+      if (liveMic && (liveMic.id !== connectedMicTrackId || !currentMicSrc)) {
         try {
-          if (currentMicSrc) currentMicSrc.disconnect();
+          currentMicSrc?.disconnect();
         } catch {}
         try {
           currentMicSrc = audioCtx.createMediaStreamSource(new MediaStream([liveMic]));
-          currentMicSrc.connect(audioGain);
+          currentMicSrc.connect(micGain);
           connectedMicTrackId = liveMic.id;
           hasAudioTrack = true;
         } catch {
@@ -4714,85 +5079,83 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         }
       }
 
-      if (audioGain) {
-        audioGain.gain.value = liveMicEnabledRef.current ? 1 : 0;
-      }
+      micGain.gain.value = liveMic && liveMicEnabledRef.current ? 1 : 0;
 
-      if (liveScreenAudio && liveScreenAudio.id !== connectedScreenAudioTrackId) {
+      if (liveScreenAudio && screenGain && (liveScreenAudio.id !== connectedScreenAudioTrackId || !currentScreenAudioSrc)) {
         try {
-          if (currentScreenAudioSrc) currentScreenAudioSrc.disconnect();
+          currentScreenAudioSrc?.disconnect();
         } catch {}
         try {
-          currentScreenAudioSrc = audioCtx.createMediaStreamSource(
-            new MediaStream([liveScreenAudio])
-          );
-          currentScreenAudioSrc.connect(audioDest);
+          currentScreenAudioSrc = audioCtx.createMediaStreamSource(new MediaStream([liveScreenAudio]));
+          currentScreenAudioSrc.connect(screenGain);
           connectedScreenAudioTrackId = liveScreenAudio.id;
-          hasAudioTrack = true;
         } catch {
           currentScreenAudioSrc = null;
         }
       }
+
+      // Mix all live remote participant audio tracks (students / co-hosts via LiveKit & WebRTC)
+      const activeRemoteAudioTracks = new Map<string, MediaStreamTrack>();
+      liveRemotePeersRef.current.forEach((peer) => {
+        peer?.stream?.getAudioTracks?.().forEach((tr: MediaStreamTrack) => {
+          if (tr.readyState === 'live') activeRemoteAudioTracks.set(tr.id, tr);
+        });
+      });
+      livekitRoomRefForRec.current?.remoteParticipants?.forEach((rp) => {
+        rp.audioTrackPublications.forEach((pub) => {
+          const mst = pub.track?.mediaStreamTrack;
+          if (mst && mst.readyState === 'live' && !pub.isMuted) {
+            activeRemoteAudioTracks.set(mst.id, mst);
+          }
+        });
+      });
+      activeRemoteAudioTracks.forEach((tr, trackId) => {
+        if (!remoteAudioSrcsMap.has(trackId) && audioCtx && audioDest) {
+          try {
+            const src = audioCtx.createMediaStreamSource(new MediaStream([tr]));
+            const gain = audioCtx.createGain();
+            gain.gain.value = 0.95;
+            src.connect(gain);
+            gain.connect(audioDest);
+            remoteAudioSrcsMap.set(trackId, { src, gain });
+          } catch {}
+        }
+      });
+      remoteAudioSrcsMap.forEach((node, trackId) => {
+        if (!activeRemoteAudioTracks.has(trackId)) {
+          try {
+            node.src.disconnect();
+            node.gain.disconnect();
+          } catch {}
+          remoteAudioSrcsMap.delete(trackId);
+        }
+      });
     };
 
-    if (useDirectClone && rawMicTrack) {
-      attachClonedTrack(rawMicTrack);
-    }
-
-    if (!hasAudioTrack && audioCtx) {
-      try {
-        audioDest = audioCtx.createMediaStreamDestination();
-        audioGain = audioCtx.createGain();
-        audioGain.gain.value = liveMicEnabledRef.current ? 1 : 0;
-        audioGain.connect(audioDest);
-        syncAudioSources();
-        audioDest.stream.getAudioTracks().forEach((t) => outputStream.addTrack(t));
-      } catch {
-        if (rawMicTrack) {
-          try {
-            clonedMicTrack = rawMicTrack.clone();
-            clonedMicTrack.enabled = Boolean(liveMicEnabledRef.current);
-            outputStream.addTrack(clonedMicTrack);
-            hasAudioTrack = true;
-          } catch {
-            // ignore
-          }
-        }
-      }
-    } else if (!hasAudioTrack && rawScreenAudioTrack) {
-      try {
-        clonedMicTrack = rawScreenAudioTrack.clone();
-        outputStream.addTrack(clonedMicTrack);
-        hasAudioTrack = true;
-      } catch {
-        // ignore
-      }
-    }
+    syncAudioSources();
 
     console.info('[Recording][Audio]', {
-      mode: useDirectClone ? 'direct-clone' : audioCtx ? `audio-ctx:${audioCtx.state}` : 'none',
+      mode: audioCtx ? `persistent-audio-ctx:${audioCtx.state}` : 'fallback-clone',
       hasAudioTrack,
-      rawMicLive: Boolean(rawMicTrack),
       micEnabled: Boolean(liveMicEnabledRef.current),
       outputAudioTracks: outputStream.getAudioTracks().length,
     });
 
     window.addEventListener('pointerdown', resumeAudioCtx, { passive: true });
     window.addEventListener('keydown', resumeAudioCtx, { passive: true });
-    audioWatchTimer = setInterval(syncAudioSources, 450);
+    audioWatchTimer = setInterval(syncAudioSources, 350);
 
     const cleanup = () => {
       clearInterval(timer);
       if (audioWatchTimer) clearInterval(audioWatchTimer);
       window.removeEventListener('pointerdown', resumeAudioCtx);
       window.removeEventListener('keydown', resumeAudioCtx);
-      if (clonedMicTrack) {
+      audioCtxResumeFnRef.current = null;
+      if (clonedFallbackTrack) {
         try {
-          clonedMicTrack.stop();
-        } catch {
-          // Only stops the recording clone — teacher's live mic stays untouched!
-        }
-        clonedMicTrack = null;
+          clonedFallbackTrack.stop();
+        } catch {}
+        clonedFallbackTrack = null;
       }
       try {
         camVideo.srcObject = null;
@@ -4801,9 +5164,18 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         // ignore
       }
       try {
+        keepaliveOsc?.stop();
+        keepaliveOsc?.disconnect();
+        keepaliveGain?.disconnect();
         currentMicSrc?.disconnect();
         currentScreenAudioSrc?.disconnect();
-        audioGain?.disconnect();
+        remoteAudioSrcsMap.forEach((node) => {
+          node.src.disconnect();
+          node.gain.disconnect();
+        });
+        remoteAudioSrcsMap.clear();
+        micGain?.disconnect();
+        screenGain?.disconnect();
       } catch {}
       if (audioCtx) {
         audioCtx.close().catch(() => {});
@@ -4835,69 +5207,99 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       setRecordingStatus('PROCESSING');
       showToast('Saving class recording...', 'info', 4000);
 
-      const processingPromise = setDoc(
-        doc(db, 'liveClasses', liveClass.id),
-        {
-          recordingStatus: 'PROCESSING',
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      ).catch(() => {});
+      const processingPromise = auth.currentUser
+        ? setDoc(
+            doc(db, 'liveClasses', liveClass.id),
+            {
+              recordingStatus: 'PROCESSING',
+              updatedAt: new Date().toISOString(),
+            },
+            { merge: true }
+          ).catch(() => {})
+        : Promise.resolve();
 
       const blob = await activeRecorder?.stop();
       activeCleanup?.();
       await processingPromise;
 
+      const token =
+        sessionToken ||
+        (() => {
+          try {
+            return localStorage.getItem('edunova_session_token') || '';
+          } catch {
+            return '';
+          }
+        })();
+
       if (!blob || blob.size === 0) {
         setRecordingStatus('FAILED');
-        await setDoc(
-          doc(db, 'liveClasses', liveClass.id),
-          {
-            recordingStatus: 'FAILED',
-            updatedAt: new Date().toISOString(),
-          },
-          { merge: true }
-        ).catch(() => {});
+        if (auth.currentUser) {
+          await setDoc(
+            doc(db, 'liveClasses', liveClass.id),
+            {
+              recordingStatus: 'FAILED',
+              updatedAt: new Date().toISOString(),
+            },
+            { merge: true }
+          ).catch(() => {});
+        }
         showToast('Recording was empty. Please tap Record to try again.', 'error');
         return;
       }
 
       try {
-        const token = localStorage.getItem('edunova_session_token') || '';
-        const res = await fetch('/api/upload/media-binary?folder=live_recordings', {
-          method: 'POST',
-          headers: {
-            'Content-Type': blob.type || 'video/webm',
-            'x-edunova-role': 'teacher',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: blob,
-        });
-        if (!res.ok) throw new Error(`Upload failed (${res.status})`);
-        const data = await res.json();
-        if (!data?.url) throw new Error('Server did not return a recording URL.');
+        let finalVideoUrl = '';
+        // Prefer Firebase Storage when signed in via Firebase Auth; seamlessly fall back to persistent binary server storage
+        if (auth.currentUser && storage) {
+          try {
+            const sRef = storageRef(storage, `recordings/${liveClass.id}/${Date.now()}.webm`);
+            const uploadTask = uploadBytesResumable(sRef, blob, {
+              contentType: blob.type || 'video/webm',
+            });
+            await new Promise<void>((resolve, reject) => {
+              uploadTask.on('state_changed', undefined, reject, () => resolve());
+            });
+            finalVideoUrl = await getDownloadURL(uploadTask.snapshot.ref);
+          } catch (fbStorageErr) {
+            console.warn('Firebase Storage upload fell back to server storage:', fbStorageErr);
+          }
+        }
 
-        await setDoc(
-          doc(db, 'liveClasses', liveClass.id),
-          {
-            recordingStatus: 'READY',
-            recordingUrl: data.url,
-            recordingDurationSeconds: durationSec,
-            updatedAt: new Date().toISOString(),
-          },
-          { merge: true }
-        );
-        await fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/recording`, {
+        if (!finalVideoUrl) {
+          const res = await fetch('/api/upload/media-binary?folder=live_recordings', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': blob.type || 'video/webm',
+              'x-edunova-role': role || 'teacher',
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: blob,
+          });
+          if (!res.ok) {
+            const errJson = await res.json().catch(() => ({}));
+            throw new Error(errJson?.error || `Upload failed (${res.status})`);
+          }
+          const data = await res.json();
+          if (!data?.url) throw new Error('Server did not return a recording URL.');
+          finalVideoUrl = String(data.url);
+        }
+
+        const recRes = await fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/recording`, {
           method: 'POST',
+          credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
-            'x-edunova-role': 'teacher',
+            'x-edunova-role': role || 'teacher',
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify({
             recordingStatus: 'READY',
-            recordingUrl: data.url,
+            recordingUrl: finalVideoUrl,
+            videoUrl: finalVideoUrl,
             recordingDurationSeconds: durationSec,
+            recordedDuration: durationSec,
             title: liveClass.title,
             classLevel: liveClass.classLevel,
             subjectId: liveClass.subjectId,
@@ -4911,7 +5313,27 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             scheduledStartAt: liveClass.scheduledStartAt,
             actualStartedAt: liveClass.actualStartedAt,
           }),
-        }).catch(() => {});
+        });
+        if (!recRes.ok) {
+          const recErr = await recRes.json().catch(() => ({}));
+          throw new Error(recErr?.error || `Could not save recording metadata (${recRes.status})`);
+        }
+
+        if (auth.currentUser) {
+          await setDoc(
+            doc(db, 'liveClasses', liveClass.id),
+            {
+              recordingStatus: 'READY',
+              recordingUrl: finalVideoUrl,
+              videoUrl: finalVideoUrl,
+              recordingDurationSeconds: durationSec,
+              recordedDuration: durationSec,
+              updatedAt: new Date().toISOString(),
+            },
+            { merge: true }
+          ).catch(() => {});
+        }
+
         setRecordingStatus('READY');
         showToast(
           `Recording saved (${Math.round((blob.size / (1024 * 1024)) * 10) / 10} MB)!`,
@@ -4921,14 +5343,16 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       } catch (err: any) {
         console.error('Recording binary upload failed:', err);
         setRecordingStatus('FAILED');
-        await setDoc(
-          doc(db, 'liveClasses', liveClass.id),
-          {
-            recordingStatus: 'FAILED',
-            updatedAt: new Date().toISOString(),
-          },
-          { merge: true }
-        ).catch(() => {});
+        if (auth.currentUser) {
+          await setDoc(
+            doc(db, 'liveClasses', liveClass.id),
+            {
+              recordingStatus: 'FAILED',
+              updatedAt: new Date().toISOString(),
+            },
+            { merge: true }
+          ).catch(() => {});
+        }
         showToast('Recording upload failed. Check your connection.', 'error', 5000);
       }
       return;
@@ -4957,14 +5381,16 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         setRecordingSeconds(recordingSecondsRef.current);
       }
     }, 1000);
-    setDoc(
-      doc(db, 'liveClasses', liveClass.id),
-      {
-        recordingStatus: 'RECORDING',
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    ).catch(() => {});
+    if (auth.currentUser) {
+      setDoc(
+        doc(db, 'liveClasses', liveClass.id),
+        {
+          recordingStatus: 'RECORDING',
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      ).catch(() => {});
+    }
     showToast(
       hasAudioTrack
         ? 'Recording started (Camera + Board + Mic Audio).'
@@ -5009,14 +5435,16 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           setRecordingSeconds(recordingSecondsRef.current);
         }
       }, 1000);
-      setDoc(
-        doc(db, 'liveClasses', liveClass.id),
-        {
-          recordingStatus: 'RECORDING',
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      ).catch(() => {});
+      if (auth.currentUser) {
+        setDoc(
+          doc(db, 'liveClasses', liveClass.id),
+          {
+            recordingStatus: 'RECORDING',
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
       showToast(
         hasAudioTrack
           ? 'Auto-recording started with Mic audio.'
@@ -5051,6 +5479,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   // Switch teaching mode without disconnecting students (Teacher ONLY — Camera or Digital Board)
   const handleSwitchTeachingMode = async (mode: TeachingMode) => {
     if (!isTeacher) return;
+    audioCtxResumeFnRef.current?.();
     const safeMode: TeachingMode = mode === 'screen' ? 'camera' : mode;
     setTeachingMode(safeMode);
     setClassroomData((prev) => ({ ...prev, teachingMode: safeMode }));
@@ -5059,7 +5488,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     void media.sendSignal('class_state_changed', { teachingMode: safeMode }).catch(() => {});
 
     // 2. Authoritative server API fallback (for access-code sessions & late joiners!)
-    const token = localStorage.getItem('edunova_session_token') || '';
+    const token =
+      sessionToken ||
+      (() => {
+        try {
+          return localStorage.getItem('edunova_session_token') || '';
+        } catch {
+          return '';
+        }
+      })();
     void fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/state`, {
       method: 'POST',
       headers: {
@@ -5070,15 +5507,17 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       body: JSON.stringify({ teachingMode: safeMode }),
     }).catch(() => {});
 
-    // 3. Firestore persistence
-    setDoc(
-      doc(db, 'liveClasses', liveClass.id),
-      {
-        teachingMode: safeMode,
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    ).catch(() => {});
+    // 3. Firestore persistence (when signed in with Firebase Auth)
+    if (auth.currentUser) {
+      setDoc(
+        doc(db, 'liveClasses', liveClass.id),
+        {
+          teachingMode: safeMode,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      ).catch(() => {});
+    }
 
     if (safeMode === 'audio-only' && media.cameraEnabled) {
       await media.toggleCamera();
@@ -5113,10 +5552,36 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     boardSummaryRef.current = s;
   }, []);
 
-  const handleCanvasReady = useCallback((canvas: HTMLCanvasElement | null, bg: WhiteboardBackground) => {
-    whiteboardCanvasRef.current = canvas;
-    whiteboardBgRef.current = bg;
-  }, []);
+  const handleCanvasReady = useCallback(
+    (
+      canvas: HTMLCanvasElement | null,
+      bg: WhiteboardBackground,
+      customBgColor?: string,
+      composite?: WhiteboardCompositeSource
+    ) => {
+      whiteboardCanvasRef.current = canvas;
+      whiteboardBgRef.current = bg;
+      whiteboardCustomBgRef.current = customBgColor;
+      whiteboardCompositeRef.current = composite || null;
+    },
+    []
+  );
+
+  const handleBroadcastWbPresence = useCallback(
+    (p: TeacherPresencePayload, unreliable?: boolean) => {
+      void media.sendSignal('wb_presence', p, undefined, { unreliable, livekitOnly: true });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [media.sendSignal]
+  );
+
+  const handleBroadcastWbSync = useCallback(
+    (payload: WhiteboardSyncPayload) => {
+      void media.sendSignal('wb_sync', payload, undefined, { unreliable: false, livekitOnly: true });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [media.sendSignal]
+  );
 
   const handleTeacherPresenceChange = useCallback(
     (p: TeacherPresencePayload | null) => {
@@ -5147,57 +5612,95 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     const nowIso = new Date().toISOString();
     const noteTitle = `${classroomData.title} — ${payload.pageTitle} Notes`;
 
-    await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
-      name: noteTitle,
-      fileUrl: payload.imageUrl,
-      fileType: 'image/png',
-      uploadedById: currentUid,
-      uploadedByName: currentDisplayName,
-      createdAt: nowIso,
-    });
+    let token = sessionToken || '';
+    if (!token) {
+      try {
+        token = localStorage.getItem('edunova_session_token') || '';
+      } catch {}
+    }
 
-    await addDoc(collection(db, 'materials'), {
-      title: noteTitle,
-      subject: classroomData.subjectName || 'General',
-      chapter: classroomData.chapterTitle || 'Live Class Notes',
-      type: 'notes',
-      fileUrl: payload.imageUrl,
-      summary: payload.textSummary
-        ? payload.textSummary.slice(0, 400)
-        : `Written whiteboard notes from ${classroomData.title} (${payload.pageCount} pages).`,
-      uploadedBy: currentDisplayName,
-      classLevel: classroomData.classLevel || 'Class 12',
-      createdAt: nowIso,
+    await fetch('/api/library/materials', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        id: `mat-wb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title: noteTitle,
+        subject: classroomData.subjectName || 'General',
+        chapter: classroomData.chapterTitle || 'Live Class Notes',
+        topic: classroomData.title,
+        ...(classroomData.subjectFolderId ? { subjectFolderId: classroomData.subjectFolderId } : {}),
+        ...(classroomData.chapterFolderId ? { chapterFolderId: classroomData.chapterFolderId } : {}),
+        category: 'note',
+        classLevels: classroomData.classLevel ? [classroomData.classLevel] : ['All Classes'],
+        type: 'notes',
+        content: payload.textSummary
+          ? payload.textSummary.slice(0, 400)
+          : `Written whiteboard notes from ${classroomData.title} (${payload.pageCount} pages).`,
+        fileUrl: payload.imageUrl,
+        relatedClassId: liveClass.id,
+        createdAt: nowIso,
+      }),
     }).catch(() => {});
 
-    await addDoc(collection(db, 'liveClasses', liveClass.id, 'messages'), {
-      classId: liveClass.id,
-      senderId: currentUid,
-      senderName: currentDisplayName,
-      senderRole: 'teacher',
-      message: `Written Board Notes Shared: ${payload.pageTitle} — Open Resources tab to view & download.`,
-      messageType: 'announcement',
-      isPinned: true,
-      isDeleted: false,
-      createdAt: nowIso,
-    }).catch(() => {});
+    if (auth.currentUser) {
+      await addDoc(collection(db, 'liveClasses', liveClass.id, 'resources'), {
+        name: noteTitle,
+        fileUrl: payload.imageUrl,
+        fileType: 'image/png',
+        uploadedById: currentUid,
+        uploadedByName: currentDisplayName,
+        createdAt: nowIso,
+      }).catch(() => {});
 
-    await addDoc(collection(db, 'notifications'), {
-      userId: 'all_students',
-      type: 'new_material',
-      title: `Board Notes: ${classroomData.title}`,
-      message: `${currentDisplayName} sent written whiteboard notes (${payload.pageTitle}).`,
-      relatedId: liveClass.id,
-      read: false,
-      createdAt: nowIso,
-    }).catch(() => {});
+      await addDoc(collection(db, 'materials'), {
+        title: noteTitle,
+        subject: classroomData.subjectName || 'General',
+        chapter: classroomData.chapterTitle || 'Live Class Notes',
+        type: 'notes',
+        fileUrl: payload.imageUrl,
+        summary: payload.textSummary
+          ? payload.textSummary.slice(0, 400)
+          : `Written whiteboard notes from ${classroomData.title} (${payload.pageCount} pages).`,
+        uploadedBy: currentDisplayName,
+        classLevel: classroomData.classLevel || 'Class 12',
+        createdAt: nowIso,
+      }).catch(() => {});
+
+      await addDoc(collection(db, 'liveClasses', liveClass.id, 'messages'), {
+        classId: liveClass.id,
+        senderId: currentUid,
+        senderName: currentDisplayName,
+        senderRole: 'teacher',
+        message: `Written Board Notes Shared: ${payload.pageTitle} — Open Resources tab to view & download.`,
+        messageType: 'announcement',
+        isPinned: true,
+        isDeleted: false,
+        createdAt: nowIso,
+      }).catch(() => {});
+
+      await addDoc(collection(db, 'notifications'), {
+        userId: 'all_students',
+        type: 'new_material',
+        title: `Board Notes: ${classroomData.title}`,
+        message: `${currentDisplayName} sent written whiteboard notes (${payload.pageTitle}).`,
+        relatedId: liveClass.id,
+        read: false,
+        createdAt: nowIso,
+      }).catch(() => {});
+    }
 
     showToast('Written board notes sent to all students!', 'success', 3500);
   }, [
     isTeacher,
+    sessionToken,
     classroomData.title,
     classroomData.subjectName,
     classroomData.chapterTitle,
+    classroomData.subjectFolderId,
+    classroomData.chapterFolderId,
     classroomData.classLevel,
     liveClass.id,
     currentUid,
@@ -5225,7 +5728,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     if (!isTeacher) return;
     setIsEndConfirmOpen(false);
 
-    const token = localStorage.getItem('edunova_session_token') || '';
+    const token =
+      sessionToken ||
+      (() => {
+        try {
+          return localStorage.getItem('edunova_session_token') || '';
+        } catch {
+          return '';
+        }
+      })();
     const classId = liveClass.id;
     const roomId = relayRoomId;
     const durSec = recordingSecondsRef.current || recordingSeconds || elapsedSeconds;
@@ -5250,29 +5761,32 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
     // Close the classroom immediately for snappy UX — never block on upload or Gemini notes!
     const endedAtIso = new Date().toISOString();
-    setDoc(
-      doc(db, 'liveClasses', classId),
-      {
-        status: 'ENDED',
-        actualEndedAt: endedAtIso,
-        updatedAt: endedAtIso,
-        ...(wasRecording ? { recordingStatus: 'PROCESSING' } : {}),
-      },
-      { merge: true }
-    ).catch(() => {});
+    if (auth.currentUser) {
+      setDoc(
+        doc(db, 'liveClasses', classId),
+        {
+          status: 'ENDED',
+          actualEndedAt: endedAtIso,
+          updatedAt: endedAtIso,
+          ...(wasRecording ? { recordingStatus: 'PROCESSING' } : {}),
+        },
+        { merge: true }
+      ).catch(() => {});
+    }
 
     fetch(`/api/live/relay/clear?roomId=${encodeURIComponent(roomId)}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-edunova-role': 'teacher',
+        'x-edunova-role': role || 'teacher',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
-      body: JSON.stringify({ roomId, role: 'teacher' }),
+      body: JSON.stringify({ roomId, role: role || 'teacher' }),
     }).catch(() => {});
 
-    fetch(`/api/classes/${encodeURIComponent(classId)}/end`, {
+    const endPromise = fetch(`/api/classes/${encodeURIComponent(classId)}/end`, {
       method: 'POST',
+      credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
         'x-edunova-role': role || 'teacher',
@@ -5297,38 +5811,37 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       }),
     }).catch(() => {});
 
-    // Run recording upload + Gemini AI Lecture Notes in the background after modal closes
+    // Run recording upload in the background after modal closes (authoritative server first, Firestore sync best-effort)
     void (async () => {
       if (wasRecording) {
         if (recordedBlob && recordedBlob.size > 0) {
           try {
             const upRes = await fetch('/api/upload/media-binary?folder=live_recordings', {
               method: 'POST',
+              credentials: 'same-origin',
               headers: {
                 'Content-Type': recordedBlob.type || 'video/webm',
-                'x-edunova-role': 'teacher',
+                'x-edunova-role': role || 'teacher',
                 ...(token ? { Authorization: `Bearer ${token}` } : {}),
               },
               body: recordedBlob,
             });
-            if (!upRes.ok) throw new Error(`Upload failed (${upRes.status})`);
+            if (!upRes.ok) {
+              const upErr = await upRes.json().catch(() => ({}));
+              throw new Error(upErr?.error || `Upload failed (${upRes.status})`);
+            }
             const upData = await upRes.json();
             if (!upData?.url) throw new Error('Missing recording URL');
-            await setDoc(
-              doc(db, 'liveClasses', classId),
-              {
-                recordingStatus: 'READY',
-                recordingUrl: upData.url,
-                recordingDurationSeconds: durSec,
-                updatedAt: new Date().toISOString(),
-              },
-              { merge: true }
-            );
-            fetch(`/api/classes/${encodeURIComponent(classId)}/recording`, {
+
+            // Wait for /end so serverLiveClasses status transition doesn't race with READY/AVAILABLE update
+            await endPromise;
+
+            const recRes = await fetch(`/api/classes/${encodeURIComponent(classId)}/recording`, {
               method: 'POST',
+              credentials: 'same-origin',
               headers: {
                 'Content-Type': 'application/json',
-                'x-edunova-role': 'teacher',
+                'x-edunova-role': role || 'teacher',
                 ...(token ? { Authorization: `Bearer ${token}` } : {}),
               },
               body: JSON.stringify({
@@ -5348,9 +5861,59 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 scheduledStartAt: classroomData.scheduledStartAt || liveClass.scheduledStartAt,
                 actualStartedAt: classroomData.actualStartedAt || liveClass.actualStartedAt,
               }),
-            }).catch(() => {});
+            });
+            if (!recRes.ok) {
+              const recErr = await recRes.json().catch(() => ({}));
+              throw new Error(recErr?.error || `Metadata save failed (${recRes.status})`);
+            }
+
+            if (auth.currentUser) {
+              await setDoc(
+                doc(db, 'liveClasses', classId),
+                {
+                  recordingStatus: 'READY',
+                  recordingUrl: upData.url,
+                  recordingDurationSeconds: durSec,
+                  updatedAt: new Date().toISOString(),
+                },
+                { merge: true }
+              ).catch(() => {});
+            }
           } catch (err) {
             console.error('Background recording upload failed:', err);
+            fetch(`/api/classes/${encodeURIComponent(classId)}/recording`, {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-edunova-role': role || 'teacher',
+                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+              },
+              body: JSON.stringify({ recordingStatus: 'FAILED' }),
+            }).catch(() => {});
+            if (auth.currentUser) {
+              await setDoc(
+                doc(db, 'liveClasses', classId),
+                {
+                  recordingStatus: 'FAILED',
+                  updatedAt: new Date().toISOString(),
+                },
+                { merge: true }
+              ).catch(() => {});
+            }
+          }
+        } else {
+          fetch(`/api/classes/${encodeURIComponent(classId)}/recording`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-edunova-role': role || 'teacher',
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify({ recordingStatus: 'FAILED' }),
+          }).catch(() => {});
+          if (auth.currentUser) {
             await setDoc(
               doc(db, 'liveClasses', classId),
               {
@@ -5360,15 +5923,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               { merge: true }
             ).catch(() => {});
           }
-        } else {
-          await setDoc(
-            doc(db, 'liveClasses', classId),
-            {
-              recordingStatus: 'FAILED',
-              updatedAt: new Date().toISOString(),
-            },
-            { merge: true }
-          ).catch(() => {});
         }
       }
     })();
@@ -5445,8 +5999,12 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             sessionToken={sessionToken}
             actorRole={role}
             onTeacherPresenceChange={handleTeacherPresenceChange}
+            onBroadcastPresence={isTeacher ? handleBroadcastWbPresence : undefined}
+            incomingPresence={!isTeacher ? incomingWbPresence : null}
+            onBroadcastBoardSync={isTeacher ? handleBroadcastWbSync : undefined}
+            incomingBoardSync={!isTeacher ? incomingBoardSync : null}
           />
-          {/* Floating resizable & corner-movable teacher camera bubble over whiteboard (synced 1:1 to students) */}
+          {/* Floating resizable & corner-movable teacher camera bubble over whiteboard (never overlaps top/bottom toolbars) */}
           {((isTeacher && media.cameraEnabled && media.localStream) ||
             (!isTeacher && remoteTeacherPeer?.stream && remoteTeacherPeer.hasVideo)) ? (() => {
               const sizeClass =
@@ -5455,14 +6013,20 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   : teacherPipSize === 'md'
                   ? 'w-32 h-22 sm:w-48 sm:h-32'
                   : 'w-24 h-16 sm:w-36 sm:h-24';
+              const topSafe = chromeVisible ? 'top-[104px]' : 'top-[58px]';
+              const bottomSafe = chromeVisible
+                ? !isTeacher && classroomData.dvrEnabled !== false
+                  ? 'bottom-[138px]'
+                  : 'bottom-[120px]'
+                : 'bottom-[62px]';
               const cornerClass =
                 teacherPipCorner === 'tr'
-                  ? 'top-14 right-2.5'
+                  ? `${topSafe} right-2.5`
                   : teacherPipCorner === 'tl'
-                  ? 'top-14 left-2.5'
+                  ? `${topSafe} left-2.5`
                   : teacherPipCorner === 'bl'
-                  ? 'bottom-14 sm:bottom-16 left-2.5'
-                  : 'bottom-14 sm:bottom-16 right-2.5';
+                  ? `${bottomSafe} left-2.5`
+                  : `${bottomSafe} right-2.5`;
               const nextSize = () =>
                 setTeacherPipSize((s) => (s === 'sm' ? 'md' : s === 'md' ? 'lg' : 'sm'));
               const nextCorner = () =>
@@ -6653,20 +7217,51 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                         <button
                           type="button"
                           onClick={async () => {
-                            try {
+                            const nextShow = !poll.showResultsToStudents;
+                            setPolls((prev) =>
+                              prev.map((item) =>
+                                item.id === poll.id
+                                  ? { ...item, showResultsToStudents: nextShow }
+                                  : item
+                              )
+                            );
+                            if (auth.currentUser) {
                               await updateDoc(doc(db, 'liveClasses', liveClass.id, 'polls', poll.id), {
-                                showResultsToStudents: !poll.showResultsToStudents,
-                              });
-                              showToast(
-                                poll.showResultsToStudents
-                                  ? 'Poll results hidden from students.'
-                                  : 'Live poll results visible to students.',
-                                'info',
-                                2000
-                              );
-                            } catch (err: any) {
-                              showToast(err?.message || 'Could not update poll visibility.', 'error');
+                                showResultsToStudents: nextShow,
+                              }).catch(() => {});
                             }
+                            const token =
+                              sessionToken ||
+                              (() => {
+                                try {
+                                  return localStorage.getItem('edunova_session_token') || '';
+                                } catch {
+                                  return '';
+                                }
+                              })();
+                            void fetch(`/api/live/classes/${encodeURIComponent(liveClass.id)}/polls`, {
+                              method: 'POST',
+                              headers: {
+                                'Content-Type': 'application/json',
+                                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                              },
+                              body: JSON.stringify({
+                                ...poll,
+                                showResultsToStudents: nextShow,
+                              }),
+                            }).catch(() => {});
+                            void media
+                              .sendSignal('poll_updated', {
+                                poll: { ...poll, showResultsToStudents: nextShow },
+                              })
+                              .catch(() => {});
+                            showToast(
+                              nextShow
+                                ? 'Live poll results visible to students.'
+                                : 'Poll results hidden from students.',
+                              'info',
+                              2000
+                            );
                           }}
                           className={`px-2 py-1 rounded-lg border text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
                             poll.showResultsToStudents
@@ -6902,14 +7497,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               : 'flex-1 min-h-0 w-full h-full'
           }`}
         >
-          {/* PERSISTENT MINIMAL STATE A CHIP (Scoped inside stage; avoids whiteboard Add Page area!) */}
+          {/* PERSISTENT MINIMAL STATE A CHIP (Scoped inside stage; avoids whiteboard top bar AND bottom toolbar!) */}
           {!chromeVisible ? (
             <button
               type="button"
               onClick={revealControls}
               className={`absolute z-30 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#0a1120]/92 border border-white/15 shadow-lg transition-all cursor-pointer ${
                 (isTeacher ? teachingMode : ((classroomData as any).teachingMode as TeachingMode) || teachingMode) === 'whiteboard'
-                  ? 'bottom-2.5 right-2.5'
+                  ? 'top-[52px] right-2.5'
                   : 'top-2.5 left-2.5'
               }`}
               aria-label="Show classroom controls"
@@ -7144,11 +7739,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               <button
                 type="button"
                 data-no-autohide
-                onClick={unlockAllStudentAudio}
+                onClick={() => void unlockAllStudentAudio()}
                 className="absolute top-14 left-1/2 -translate-x-1/2 z-[45] px-4 py-2 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-xs font-extrabold shadow-[0_10px_30px_rgba(37,99,235,0.55)] border border-white/30 flex items-center gap-2 cursor-pointer animate-pulse"
               >
                 <Volume2 className="w-4 h-4" />
-                Click to join Edunova Class Audio
+                Tap to Enable Class Audio
               </button>
             ) : !isTeacher && !dvrBehindLive && media.transportMode === 'livekit' && remoteTeacherPeer && !media.teacherAudioLive && remoteTeacherPeer.isMuted ? (
               <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-[44] px-3 py-1 rounded-full bg-[#091224]/90 border border-white/15 text-slate-200 text-[11px] font-semibold flex items-center gap-1.5 shadow-lg">
@@ -7173,7 +7768,12 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               return (
                 <div className="absolute inset-0 z-[25] bg-[#060b14] flex items-center justify-center">
                   {showWbHistory ? (
-                    <HistoricalWhiteboardOverlay snapshot={dvrWbSnapshot!} />
+                    <HistoricalWhiteboardOverlay
+                      snapshot={dvrWbSnapshot!}
+                      bottomOffsetClass={
+                        !isTeacher && classroomData.dvrEnabled !== false ? 'bottom-[94px]' : 'bottom-14 sm:bottom-16'
+                      }
+                    />
                   ) : dvrActiveFrame ? (
                     <img
                       src={dvrActiveFrame.url}
@@ -7226,18 +7826,21 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               />
             ) : null}
 
-            {/* Active Speaker / Camera label pill */}
-            <div
-              className={`absolute left-3 px-2.5 py-1 rounded-full bg-black/75 text-[11px] font-semibold text-white flex items-center gap-1.5 max-w-[65%] transition-all duration-200 ${
-                chromeVisible
-                  ? isPortraitSplitOpen
-                    ? 'bottom-2'
-                    : !isTeacher && classroomData.dvrEnabled !== false
-                    ? 'bottom-[94px]'
-                    : 'bottom-16'
-                  : 'bottom-3'
-              }`}
-            >
+            {/* Active Speaker / Camera label pill (placed clear of whiteboard bottom toolbar!) */}
+            {((isTeacher ? teachingMode : ((classroomData as any).teachingMode as TeachingMode) || teachingMode) !== 'whiteboard' || !chromeVisible) && (
+              <div
+                className={`absolute left-3 px-2.5 py-1 rounded-full bg-black/75 text-[11px] font-semibold text-white flex items-center gap-1.5 max-w-[65%] transition-all duration-200 z-20 ${
+                  (isTeacher ? teachingMode : ((classroomData as any).teachingMode as TeachingMode) || teachingMode) === 'whiteboard'
+                    ? 'top-[52px]'
+                    : chromeVisible
+                    ? isPortraitSplitOpen
+                      ? 'bottom-2'
+                      : !isTeacher && classroomData.dvrEnabled !== false
+                      ? 'bottom-[94px]'
+                      : 'bottom-16'
+                    : 'bottom-3'
+                }`}
+              >
               {!isTeacher && remoteTeacherPeer ? (
                 <>
                   {remoteTeacherPeer.isMuted ? (
@@ -7259,7 +7862,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   </span>
                 </>
               )}
-            </div>
+              </div>
+            )}
 
             {/* Self PiP preview ONLY for teacher when sharing screen (never shown to students!) */}
             {isTeacher && media.screenShareEnabled && viewingSharedScreen ? (
@@ -8598,6 +9202,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             </div>
           </div>
         </div>
+      ) : null}
+      {media.livekitRoom ? (
+        <RoomContext.Provider value={media.livekitRoom}>
+          <RoomAudioRenderer
+            room={media.livekitRoom}
+            volume={isTeacher ? 1 : teacherAudioVolume}
+            muted={isTeacher ? false : teacherAudioMuted || dvrBehindLive}
+          />
+        </RoomContext.Provider>
       ) : null}
     </div>
   );

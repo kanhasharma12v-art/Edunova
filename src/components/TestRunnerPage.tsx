@@ -16,10 +16,19 @@ import {
   FileText,
   X,
   LayoutGrid,
+  Sparkles,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
-import confetti from 'canvas-confetti';
 import { Quiz, QuizQuestion } from '../types';
 import { humanizeAIText } from '../lib/humanizeText';
+import {
+  celebrateQuizPass,
+  getQuizSoundEnabled,
+  isPassingQuizScore,
+  primeQuizAudio,
+  setQuizSoundEnabled,
+} from '../lib/quizCelebration';
 import { RichStudyRenderer } from './RichStudyRenderer';
 import { PdfViewerPage } from './PdfViewerPage';
 
@@ -107,9 +116,11 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
   const [diagnoses, setDiagnoses] = useState<Record<number, string>>({});
   const [diagnosingIdx, setDiagnosingIdx] = useState<number | null>(null);
   const [convertedMap, setConvertedMap] = useState<Record<number, boolean>>({});
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => getQuizSoundEnabled());
 
   const autoSubmittedRef = useRef(false);
   const startedAtRef = useRef<number>(Date.now());
+  const celebrationCleanupRef = useRef<(() => void) | null>(null);
 
   // Lock body scroll for immersive full-page exam mode
   useEffect(() => {
@@ -117,6 +128,8 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
     document.body.style.overflow = 'hidden';
     return () => {
       document.body.style.overflow = prev;
+      celebrationCleanupRef.current?.();
+      celebrationCleanupRef.current = null;
     };
   }, []);
 
@@ -139,6 +152,7 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
 
   const handleSubmitTest = async () => {
     if (submitted || submitting) return;
+    primeQuizAudio();
     setSubmitting(true);
     setConfirmSubmit(false);
     try {
@@ -174,13 +188,8 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
       setSubmitted(true);
       await onComplete(summary);
 
-      if (totalQuestions > 0 && score / totalQuestions >= 0.6) {
-        try {
-          confetti({ particleCount: 75, spread: 65, origin: { y: 0.6 } });
-        } catch {
-          // ignore confetti errors
-        }
-      }
+      celebrationCleanupRef.current?.();
+      celebrationCleanupRef.current = celebrateQuizPass(score, totalQuestions).cleanup;
     } finally {
       setSubmitting(false);
     }
@@ -205,6 +214,8 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
   }, [submitted, answers]);
 
   const handleRetry = () => {
+    celebrationCleanupRef.current?.();
+    celebrationCleanupRef.current = null;
     setAnswers({});
     setMarkedForReview({});
     setCurrentIndex(0);
@@ -215,6 +226,15 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
     setConvertedMap({});
     autoSubmittedRef.current = false;
     startedAtRef.current = Date.now();
+  };
+
+  const toggleQuizSound = () => {
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    setQuizSoundEnabled(next);
+    if (next) {
+      primeQuizAudio();
+    }
   };
 
   const handleDiagnose = async (idx: number, q: QuizQuestion) => {
@@ -326,75 +346,160 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
         <main className="flex-1 overflow-y-auto p-4 sm:p-8">
           <div className="max-w-4xl mx-auto space-y-6 pb-12">
             {/* Scorecard Hero */}
-            <section className="bg-white dark:bg-slate-900 rounded-3xl p-6 sm:p-8 border border-slate-200 dark:border-slate-800 shadow-sm text-center space-y-4">
-              <div className="w-16 h-16 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto">
-                <Award className="w-9 h-9" />
-              </div>
-              <div className="space-y-1">
-                <h2 className="text-xl sm:text-2xl font-black">Test Completed!</h2>
-                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-                  {quiz.title} · Completed in {formatClock(resultSummary.timeTakenSeconds)}
-                </p>
-              </div>
+            {(() => {
+              const scorePct =
+                resultSummary.total > 0
+                  ? Math.round((resultSummary.score / resultSummary.total) * 100)
+                  : 0;
+              const passed = isPassingQuizScore(resultSummary.score, resultSummary.total);
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 max-w-2xl mx-auto">
-                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70">
-                  <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Score</p>
-                  <p className="text-2xl font-black tabular-nums">
-                    {resultSummary.score}/{resultSummary.total}
-                  </p>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40">
-                  <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">Percentage</p>
-                  <p className="text-2xl font-black text-emerald-700 dark:text-emerald-400 tabular-nums">
-                    {resultSummary.total > 0 ? Math.round((resultSummary.score / resultSummary.total) * 100) : 0}%
-                  </p>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-sky-50 dark:bg-sky-950/40">
-                  <p className="text-[11px] font-semibold text-sky-700 dark:text-sky-400">Attempted</p>
-                  <p className="text-2xl font-black text-sky-700 dark:text-sky-400 tabular-nums">
-                    {answeredCount}/{resultSummary.total}
-                  </p>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40">
-                  <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-400">Incorrect / Missed</p>
-                  <p className="text-2xl font-black text-rose-700 dark:text-rose-400 tabular-nums">
-                    {resultSummary.mistakes.length}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-center gap-2.5 flex-wrap pt-2">
-                <button
-                  type="button"
-                  onClick={handleRetry}
-                  className="h-10 px-5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Retry Test</span>
-                </button>
-                {onOpenMistakesTab && resultSummary.mistakes.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onOpenMistakesTab();
-                    }}
-                    className="h-10 px-5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              return (
+                <section className="bg-white dark:bg-slate-900 rounded-3xl p-6 sm:p-8 border border-slate-200 dark:border-slate-800 shadow-sm text-center space-y-4">
+                  <div
+                    className={`w-16 h-16 rounded-2xl flex items-center justify-center mx-auto ${
+                      passed
+                        ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400'
+                        : 'bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400'
+                    }`}
                   >
-                    <AlertCircle className="w-3.5 h-3.5" />
-                    <span>Review Mistake Notebook</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="h-10 px-5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold cursor-pointer"
-                >
-                  Done
-                </button>
-              </div>
-            </section>
+                    {passed ? <Award className="w-9 h-9" /> : <RotateCcw className="w-8 h-8" />}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <h2 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white">
+                      {passed ? 'Passed! Great Work' : 'Test Completed — Keep Practicing'}
+                    </h2>
+                    <p
+                      className={`text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-1.5 ${
+                        passed
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-amber-700 dark:text-amber-400'
+                      }`}
+                    >
+                      {passed ? (
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 shrink-0" />
+                      )}
+                      <span>
+                        {passed
+                          ? `Passed with ${scorePct}% (60% required)`
+                          : `Scored ${scorePct}% — 60% needed to pass`}
+                      </span>
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {quiz.title} · Completed in {formatClock(resultSummary.timeTakenSeconds)}
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 max-w-2xl mx-auto">
+                    <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70">
+                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Score</p>
+                      <p className="text-2xl font-black text-slate-900 dark:text-white tabular-nums">
+                        {resultSummary.score}/{resultSummary.total}
+                      </p>
+                    </div>
+                    <div
+                      className={`p-3.5 rounded-2xl ${
+                        passed
+                          ? 'bg-emerald-50 dark:bg-emerald-950/40'
+                          : 'bg-amber-50 dark:bg-amber-950/40'
+                      }`}
+                    >
+                      <p
+                        className={`text-[11px] font-semibold ${
+                          passed
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        Percentage
+                      </p>
+                      <p
+                        className={`text-2xl font-black tabular-nums ${
+                          passed
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        {scorePct}%
+                      </p>
+                    </div>
+                    <div className="p-3.5 rounded-2xl bg-sky-50 dark:bg-sky-950/40">
+                      <p className="text-[11px] font-semibold text-sky-700 dark:text-sky-400">Attempted</p>
+                      <p className="text-2xl font-black text-sky-700 dark:text-sky-400 tabular-nums">
+                        {answeredCount}/{resultSummary.total}
+                      </p>
+                    </div>
+                    <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40">
+                      <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-400">
+                        Incorrect / Missed
+                      </p>
+                      <p className="text-2xl font-black text-rose-700 dark:text-rose-400 tabular-nums">
+                        {resultSummary.mistakes.length}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-center gap-2.5 flex-wrap pt-2">
+                    <button
+                      type="button"
+                      onClick={toggleQuizSound}
+                      aria-label={soundEnabled ? 'Mute celebration sound' : 'Unmute celebration sound'}
+                      className="h-10 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 text-slate-700 dark:text-slate-200"
+                    >
+                      {soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                      <span>{soundEnabled ? 'Sound On' : 'Sound Muted'}</span>
+                    </button>
+                    {passed && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          primeQuizAudio();
+                          celebrationCleanupRef.current?.();
+                          celebrationCleanupRef.current = celebrateQuizPass(
+                            resultSummary.score,
+                            resultSummary.total
+                          ).cleanup;
+                        }}
+                        className="h-10 px-4 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Replay Celebration</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleRetry}
+                      className="h-10 px-5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Retry Test</span>
+                    </button>
+                    {onOpenMistakesTab && resultSummary.mistakes.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenMistakesTab();
+                        }}
+                        className="h-10 px-5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <AlertCircle className="w-3.5 h-3.5" />
+                        <span>Review Mistake Notebook</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      className="h-10 px-5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Done
+                    </button>
+                  </div>
+                </section>
+              );
+            })()}
 
             {/* Detailed Question Review */}
             <section className="space-y-3">
