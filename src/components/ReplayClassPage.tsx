@@ -46,7 +46,7 @@ import type { LiveClass, LiveResource, Quiz, QuizAttempt, StudyMaterial } from '
 import { useAuth } from '../context/AuthContext';
 import { matchesStudentClass } from '../lib/constants';
 import { uploadMedia } from '../lib/storage';
-import { CustomVideoPlayer } from './CustomVideoPlayer';
+import { StudyVideoPlayer } from './StudyVideoPlayer';
 import { HistoricalWhiteboardOverlay, type HistoricalWhiteboardSnapshot } from './HistoricalWhiteboardOverlay';
 import {
   enterLiveFullscreenAndLandscape,
@@ -1944,11 +1944,18 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
           {/* LEFT / TOP COLUMN: Video Player + Metadata + Comments */}
           <div className="lg:col-span-8 flex flex-col">
             {classDoc.recordingUrl || classDoc.videoUrl ? (
-              <CustomVideoPlayer
+              <StudyVideoPlayer
                 classId={classDoc.id}
+                lectureId={classDoc.id}
+                isLive={false}
                 src={classDoc.recordingUrl || classDoc.videoUrl || ''}
                 title={classDoc.title}
                 subtitle={[classDoc.teacherName, classDoc.subjectName, classDoc.chapterTitle].filter(Boolean).join(' · ')}
+                studentInfo={{
+                  userId: currentUid,
+                  email: userProfile?.email || currentUser?.email || undefined,
+                  name: currentName,
+                }}
                 fallbackDurationSec={
                   Number(classDoc.recordedDuration) > 0
                     ? Number(classDoc.recordedDuration)

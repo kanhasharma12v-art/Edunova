@@ -1004,6 +1004,68 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   animation: progressBarGlow 1.1s ease-out both;
 }
 
+/* ============================================================================
+   STUDY VIDEO PLAYER KEYFRAMES (Watermark, Seek Ripple, Live Indicator)
+   ============================================================================ */
+@keyframes studyWatermarkBreathe {
+  0%, 100% {
+    opacity: 0.24;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+
+.study-watermark-float {
+  transition: transform 1.15s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.4s ease;
+  animation: studyWatermarkBreathe 9s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes studySeekRipple {
+  0% {
+    transform: scale(0.45);
+    opacity: 0.65;
+  }
+  65% {
+    transform: scale(1.25);
+    opacity: 0.28;
+  }
+  100% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+
+.study-seek-ripple {
+  animation: studySeekRipple 0.55s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes studyLiveDotPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+.study-live-dot {
+  animation: studyLiveDotPulse 1.6s ease-in-out infinite;
+}
+
+.study-player-live-btn[data-at-live="false"] .study-live-dot {
+  animation: none;
+  background-color: #94a3b8;
+}
+
+.study-player-live-btn[data-at-live="false"] {
+  background-color: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-float-reaction,
   .animate-slide-up,
@@ -1037,8 +1099,14 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   .animate-mascot-glyph,
   .animate-streak-bounce,
   .animate-streak-halo,
-  .animate-progress-glow {
+  .animate-progress-glow,
+  .study-watermark-float,
+  .study-seek-ripple,
+  .study-live-dot {
     animation: none !important;
+  }
+  .study-watermark-float {
+    transition: none;
   }
   .card-3d-hover:hover,
   .btn-edunova:hover:not(:disabled) {

@@ -21,7 +21,7 @@ import {
   ExternalLink,
   Paperclip,
 } from 'lucide-react';
-import { CustomVideoPlayer } from './CustomVideoPlayer';
+import { StudyVideoPlayer } from './StudyVideoPlayer';
 import {
   collection,
   doc,
@@ -929,13 +929,20 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
             <div className="space-y-4">
               {currentClass.recordingUrl ? (
                 <div className="space-y-4">
-                  <CustomVideoPlayer
+                  <StudyVideoPlayer
                     classId={currentClass.id}
+                    lectureId={currentClass.id}
+                    isLive={false}
                     src={currentClass.recordingUrl}
                     title={currentClass.title}
                     subtitle={[currentClass.teacherName, currentClass.subjectName, currentClass.chapterTitle]
                       .filter(Boolean)
                       .join(' · ')}
+                    studentInfo={{
+                      userId: currentUid,
+                      email: userProfile?.email || currentUser?.email || undefined,
+                      name: userProfile?.displayName || currentUser?.displayName || undefined,
+                    }}
                     fallbackDurationSec={
                       Number(currentClass.recordingDurationSeconds) > 0
                         ? Number(currentClass.recordingDurationSeconds)
