@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
-import { User, onAuthStateChanged } from 'firebase/auth';
+import { User, onAuthStateChanged, updateProfile } from 'firebase/auth';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
 import {
   auth,
@@ -793,35 +793,52 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       rememberStudentName(activeUid, studentProfile.displayName);
       safeStorageSet(`edunova_cached_profile_${activeUid}`, JSON.stringify(studentProfile));
 
-      // Persist to Firestore when signed in via Firebase Auth
+      // Persist permanently to Firebase Auth + Firestore when signed in via Firebase Auth
       if (currentUser) {
-        try {
-          const userRef = doc(db, 'users', currentUser.uid);
-          await withTimeout(setDoc(userRef, studentProfile, { merge: true }), 6000, 'Save student profile');
-        } catch (firestoreErr: any) {
-          console.warn('Firestore onboarding save notice (cached locally):', firestoreErr?.message || firestoreErr);
+        if (isRealStudentDisplayName(studentProfile.displayName)) {
+          await updateProfile(currentUser, { displayName: studentProfile.displayName }).catch(() => {});
+        }
+        const userRef = doc(db, 'users', currentUser.uid);
+        let savedToCloud = false;
+        for (let attempt = 0; attempt < 2 && !savedToCloud; attempt++) {
+          try {
+            await withTimeout(setDoc(userRef, studentProfile, { merge: true }), 6000, 'Save student profile');
+            savedToCloud = true;
+          } catch (firestoreErr: any) {
+            if (attempt === 1) {
+              console.warn('Firestore onboarding save notice (cached locally):', firestoreErr?.message || firestoreErr);
+            } else {
+              await new Promise((r) => setTimeout(r, 400));
+            }
+          }
         }
       }
 
-      // Persist to server session store when using an app handoff student session
-      if (!currentUser && activeToken) {
-        const res = await fetch('/api/auth/student-profile', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${activeToken}`,
-          },
-          body: JSON.stringify({
-            displayName: studentProfile.displayName,
-            grade: studentProfile.grade,
-            stream: studentProfile.stream,
-            photoURL: studentProfile.photoURL,
-            onboarded: true,
-          }),
-        });
-        const respData = await res.json().catch(() => ({}));
-        if (!res.ok || !respData?.success) {
-          return { success: false, error: respData?.error || 'Could not save your profile to the server. Please try again.' };
+      // Persist to server session store whenever a valid handoff session token exists
+      if (activeToken) {
+        try {
+          const res = await fetch('/api/auth/student-profile', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${activeToken}`,
+            },
+            body: JSON.stringify({
+              displayName: studentProfile.displayName,
+              grade: studentProfile.grade,
+              stream: studentProfile.stream,
+              photoURL: studentProfile.photoURL,
+              onboarded: true,
+            }),
+          });
+          const respData = await res.json().catch(() => ({}));
+          if (!currentUser && (!res.ok || !respData?.success)) {
+            return { success: false, error: respData?.error || 'Could not save your profile to the server. Please try again.' };
+          }
+        } catch (netErr: any) {
+          if (!currentUser) {
+            return { success: false, error: netErr?.message || 'Network error while saving profile.' };
+          }
         }
       }
 
@@ -1208,39 +1225,53 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       safeStorageSet(`edunova_cached_profile_${targetUid}`, JSON.stringify(nextProfile));
     }
 
+    const activeToken = sessionToken || safeStorageGet(SESSION_TOKEN_KEY);
     if (currentUser?.uid) {
-      try {
-        await setDoc(doc(db, 'users', currentUser.uid), nextProfile, { merge: true });
-      } catch (err: any) {
-        console.warn('Profile Firestore sync notice:', err?.message || err);
+      if (nameChanged && isRealStudentDisplayName(nextProfile.displayName)) {
+        await updateProfile(currentUser, { displayName: nextProfile.displayName }).catch(() => {});
       }
-    } else if (role === 'student') {
-      const activeToken = sessionToken || safeStorageGet(SESSION_TOKEN_KEY);
-      if (activeToken) {
+      let cloudSaved = false;
+      for (let attempt = 0; attempt < 2 && !cloudSaved; attempt++) {
         try {
-          const res = await fetch('/api/auth/student-profile', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${activeToken}`,
-            },
-            body: JSON.stringify({
-              displayName: nextProfile.displayName,
-              grade: nextProfile.grade,
-              stream: nextProfile.stream,
-              photoURL: nextProfile.photoURL,
-              bio: nextProfile.bio,
-            }),
-          });
-          const respData = await res.json().catch(() => ({}));
-          if (!res.ok || !respData?.success) {
-            return { success: false, error: respData?.error || 'Could not save profile changes to the server.' };
-          }
-          if (respData.userProfile) {
-            setUserProfile(respData.userProfile);
-            safeStorageSet(`edunova_cached_profile_${respData.userProfile.id}`, JSON.stringify(respData.userProfile));
-          }
+          await setDoc(doc(db, 'users', currentUser.uid), nextProfile, { merge: true });
+          cloudSaved = true;
         } catch (err: any) {
+          if (attempt === 1) {
+            console.warn('Profile Firestore sync notice:', err?.message || err);
+          } else {
+            await new Promise((r) => setTimeout(r, 400));
+          }
+        }
+      }
+    }
+
+    if (role === 'student' && activeToken) {
+      try {
+        const res = await fetch('/api/auth/student-profile', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${activeToken}`,
+          },
+          body: JSON.stringify({
+            displayName: nextProfile.displayName,
+            grade: nextProfile.grade,
+            stream: nextProfile.stream,
+            photoURL: nextProfile.photoURL,
+            bio: nextProfile.bio,
+          }),
+        });
+        const respData = await res.json().catch(() => ({}));
+        if (!currentUser?.uid && (!res.ok || !respData?.success)) {
+          return { success: false, error: respData?.error || 'Could not save profile changes to the server.' };
+        }
+        if (respData?.userProfile) {
+          setUserProfile(respData.userProfile);
+          rememberStudentName(respData.userProfile.id, respData.userProfile.displayName);
+          safeStorageSet(`edunova_cached_profile_${respData.userProfile.id}`, JSON.stringify(respData.userProfile));
+        }
+      } catch (err: any) {
+        if (!currentUser?.uid) {
           return { success: false, error: err?.message || 'Network error while saving profile.' };
         }
       }

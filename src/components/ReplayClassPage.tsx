@@ -28,6 +28,7 @@ import {
   Pause,
   RotateCcw,
   RotateCw,
+  Volume1,
   Volume2,
   VolumeX,
   Maximize2,
@@ -35,6 +36,9 @@ import {
   Settings,
   Check,
   ChevronRight,
+  SkipBack,
+  SkipForward,
+  X,
 } from 'lucide-react';
 import { addDoc, collection, doc, onSnapshot, updateDoc } from 'firebase/firestore';
 import { auth, db } from '../lib/firebase';
@@ -117,10 +121,31 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
   const [dvrSettingsOpen, setDvrSettingsOpen] = useState<'none' | 'main' | 'speed' | 'quality'>('none');
   const [dvrAudioMuted, setDvrAudioMuted] = useState(false);
   const dvrAudioMutedRef = useRef(false);
+  const [dvrAudioVolume, setDvrAudioVolume] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('edunova_player_volume'));
+      if (Number.isFinite(saved) && saved >= 0 && saved <= 1) return saved;
+    } catch {}
+    return 1;
+  });
+  const dvrAudioVolumeRef = useRef(dvrAudioVolume);
+  const [dvrAutoplayBlocked, setDvrAutoplayBlocked] = useState(false);
+  const [dvrBuffering, setDvrBuffering] = useState(false);
+  const [dvrError, setDvrError] = useState<string | null>(null);
   const [isDvrFullscreen, setIsDvrFullscreen] = useState(false);
+  const [isDvrLandscape, setIsDvrLandscape] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth > window.innerHeight && window.innerWidth >= 560 : false
+  );
+  const [dvrChromeVisible, setDvrChromeVisible] = useState(true);
+  const dvrHideTimerRef = useRef<number | null>(null);
   const [dvrHoverTime, setDvrHoverTime] = useState<number | null>(null);
   const [dvrHoverPct, setDvrHoverPct] = useState<number>(0);
+  const [isDvrDragging, setIsDvrDragging] = useState(false);
   const isDvrScrubbingRef = useRef(false);
+  const dvrScrubDebounceRef = useRef<number | null>(null);
+  const dvrReqSeqRef = useRef(0);
+  const dvrAbortRef = useRef<AbortController | null>(null);
+  const dvrAudioUrlRef = useRef<string | null>(null);
   const dvrContainerRef = useRef<HTMLDivElement | null>(null);
   const [watchRecord, setWatchRecord] = useState<WatchProgressRecord | null>(null);
 
@@ -145,10 +170,12 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
 
   useEffect(() => {
     dvrAudioMutedRef.current = dvrAudioMuted;
+    dvrAudioVolumeRef.current = dvrAudioVolume;
     if (dvrAudioRef.current) {
       dvrAudioRef.current.muted = dvrAudioMuted;
+      dvrAudioRef.current.volume = Math.max(0, Math.min(1, dvrAudioVolume));
     }
-  }, [dvrAudioMuted]);
+  }, [dvrAudioMuted, dvrAudioVolume]);
 
   // Permanent Replay Comments state (separate from Live Chat)
   const [comments, setComments] = useState<ReplayCommentItem[]>([]);
@@ -371,61 +398,168 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     }
   }, [dvrMeta, exportingBoardPdf, liveClass.id, dvrChapters, dvrWbSnap, classDoc]);
 
-  // DVR Replay fetcher when user watches server-persisted DVR session
+  // DVR Replay fetcher with request sequencing, cancellation, blob URL cleanup & autoplay guard
   const loadDvrAt = useCallback(
     async (
       ts: number,
       autoAudio: boolean,
       quality: 'auto' | '240p' | '360p' | '480p' | '720p' = dvrQuality
     ) => {
+      const seq = ++dvrReqSeqRef.current;
+      dvrAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      dvrAbortRef.current = ctrl;
+
       const cid = encodeURIComponent(liveClass.id);
       const qualityQuery = quality && quality !== 'auto' ? `&quality=${encodeURIComponent(quality)}` : '';
+      setDvrBuffering(true);
+      setDvrError(null);
+
       try {
-        const fr = await fetch(`/api/live/dvr/${cid}/frame?ts=${Math.round(ts)}${qualityQuery}`);
-        if (fr.status === 200) {
-          const blob = await fr.blob();
+        const [frameRes, wbRes] = await Promise.allSettled([
+          fetch(`/api/live/dvr/${cid}/frame?ts=${Math.round(ts)}${qualityQuery}`, { signal: ctrl.signal }),
+          fetch(`/api/live/dvr/${cid}/whiteboard?ts=${Math.round(ts)}`, { signal: ctrl.signal }),
+        ]);
+
+        if (seq !== dvrReqSeqRef.current || ctrl.signal.aborted) return;
+
+        let gotAnyVisual = false;
+        if (frameRes.status === 'fulfilled' && frameRes.value.status === 200) {
+          const blob = await frameRes.value.blob();
+          if (seq !== dvrReqSeqRef.current || ctrl.signal.aborted) return;
           const url = URL.createObjectURL(blob);
           const prev = dvrFrameUrlRef.current;
           dvrFrameUrlRef.current = url;
           setDvrFrameUrl(url);
-          if (prev && prev !== url) setTimeout(() => URL.revokeObjectURL(prev), 300);
+          if (prev && prev !== url) window.setTimeout(() => URL.revokeObjectURL(prev), 350);
+          gotAnyVisual = true;
         }
-      } catch {}
-      try {
-        const wr = await fetch(`/api/live/dvr/${cid}/whiteboard?ts=${Math.round(ts)}`);
-        if (wr.ok) {
-          const data = await wr.json();
+
+        if (wbRes.status === 'fulfilled' && wbRes.value.ok) {
+          const data = await wbRes.value.json();
+          if (seq !== dvrReqSeqRef.current || ctrl.signal.aborted) return;
           if (data?.exists && data?.snapshot?.pages?.length) {
             setDvrWbSnap(data.snapshot);
+            gotAnyVisual = true;
           } else {
             setDvrWbSnap(null);
           }
         }
-      } catch {}
-      if (autoAudio && dvrMeta?.hasAudio) {
-        if (ts < dvrAudioBoundsRef.current.start || ts >= dvrAudioBoundsRef.current.end - 150) {
-          try {
-            const ar = await fetch(`/api/live/dvr/${cid}/audio?ts=${Math.round(ts)}`);
-            if (ar.status === 200) {
-              const s = Number(ar.headers.get('X-Dvr-Start-Ts') || ts);
-              const e = Number(ar.headers.get('X-Dvr-End-Ts') || s + 3000);
-              const blob = await ar.blob();
-              const url = URL.createObjectURL(blob);
-              if (!dvrAudioRef.current) dvrAudioRef.current = new Audio();
-              dvrAudioRef.current.src = url;
-              dvrAudioRef.current.muted = dvrAudioMutedRef.current;
-              dvrAudioRef.current.playbackRate = dvrSpeed;
-              dvrAudioRef.current.currentTime = Math.max(0, (ts - s) / 1000);
-              dvrAudioRef.current.play().catch(() => {});
-              dvrAudioBoundsRef.current = { start: s, end: e };
-            }
-          } catch {}
+
+        if (!gotAnyVisual && frameRes.status === 'rejected' && wbRes.status === 'rejected') {
+          setDvrError('Could not load replay frame. Check your connection and retry.');
         }
-      } else {
-        dvrAudioRef.current?.pause();
+
+        if (autoAudio && dvrMeta?.hasAudio) {
+          if (ts < dvrAudioBoundsRef.current.start || ts >= dvrAudioBoundsRef.current.end - 150) {
+            try {
+              const ar = await fetch(`/api/live/dvr/${cid}/audio?ts=${Math.round(ts)}`, { signal: ctrl.signal });
+              if (seq !== dvrReqSeqRef.current || ctrl.signal.aborted) return;
+              if (ar.status === 200) {
+                const s = Number(ar.headers.get('X-Dvr-Start-Ts') || ts);
+                const e = Number(ar.headers.get('X-Dvr-End-Ts') || s + 3000);
+                const blob = await ar.blob();
+                if (seq !== dvrReqSeqRef.current || ctrl.signal.aborted) return;
+                const url = URL.createObjectURL(blob);
+                const prevAudioUrl = dvrAudioUrlRef.current;
+                dvrAudioUrlRef.current = url;
+                if (!dvrAudioRef.current) dvrAudioRef.current = new Audio();
+                dvrAudioRef.current.src = url;
+                dvrAudioRef.current.muted = dvrAudioMutedRef.current;
+                dvrAudioRef.current.volume = Math.max(0, Math.min(1, dvrAudioVolumeRef.current));
+                dvrAudioRef.current.playbackRate = dvrSpeed;
+                dvrAudioRef.current.currentTime = Math.max(0, (ts - s) / 1000);
+                dvrAudioBoundsRef.current = { start: s, end: e };
+                if (prevAudioUrl && prevAudioUrl !== url) {
+                  window.setTimeout(() => URL.revokeObjectURL(prevAudioUrl), 500);
+                }
+                dvrAudioRef.current.play().then(() => {
+                  setDvrAutoplayBlocked(false);
+                }).catch((err: any) => {
+                  const isNotAllowed =
+                    err?.name === 'NotAllowedError' ||
+                    /not allowed|user didn'?t interact|autoplay/i.test(err?.message || '');
+                  if (isNotAllowed) {
+                    setDvrAutoplayBlocked(true);
+                  }
+                });
+              }
+            } catch {}
+          }
+        } else {
+          dvrAudioRef.current?.pause();
+        }
+      } finally {
+        if (seq === dvrReqSeqRef.current) {
+          setDvrBuffering(false);
+        }
       }
     },
     [liveClass.id, dvrMeta?.hasAudio, dvrSpeed, dvrQuality]
+  );
+
+  const handleDvrTogglePlay = useCallback(() => {
+    if (!dvrMeta?.exists) return;
+    if (dvrPlaying) {
+      setDvrPlaying(false);
+      dvrAudioRef.current?.pause();
+      return;
+    }
+    const atEnd = dvrCursorTs >= dvrMeta.newestTs - 500;
+    const startTs = atEnd ? dvrMeta.oldestTs : dvrCursorTs;
+    if (atEnd) {
+      setDvrCursorTs(startTs);
+      dvrAudioBoundsRef.current = { start: 0, end: 0 };
+    }
+    setDvrPlaying(true);
+    void loadDvrAt(startTs, true);
+  }, [dvrMeta, dvrPlaying, dvrCursorTs, loadDvrAt]);
+
+  const handleDvrVolumeChange = useCallback((nextVol: number) => {
+    const clamped = Math.round(Math.max(0, Math.min(1, nextVol)) * 100) / 100;
+    setDvrAudioVolume(clamped);
+    const shouldMute = clamped === 0;
+    setDvrAudioMuted(shouldMute);
+    if (!shouldMute) setDvrAutoplayBlocked(false);
+    if (dvrAudioRef.current) {
+      dvrAudioRef.current.volume = clamped;
+      dvrAudioRef.current.muted = shouldMute;
+    }
+    try {
+      localStorage.setItem('edunova_player_volume', String(clamped));
+    } catch {}
+  }, []);
+
+  const handleDvrTapToUnmute = useCallback(() => {
+    setDvrAudioMuted(false);
+    setDvrAudioVolume(1);
+    setDvrAutoplayBlocked(false);
+    if (dvrAudioRef.current) {
+      dvrAudioRef.current.muted = false;
+      dvrAudioRef.current.volume = 1;
+      void dvrAudioRef.current.play().catch(() => {});
+    }
+  }, []);
+
+  const jumpDvrChapter = useCallback(
+    (dir: -1 | 1) => {
+      if (!dvrMeta?.exists || dvrChapters.length === 0) return;
+      if (dir === 1) {
+        const next = dvrChapters.find((ch) => ch.ts > dvrCursorTs + 1500);
+        if (next) {
+          setDvrCursorTs(next.ts);
+          void loadDvrAt(next.ts, dvrPlaying);
+        }
+      } else {
+        const prevs = dvrChapters.filter((ch) => ch.ts < dvrCursorTs - 2500);
+        const target = prevs[prevs.length - 1] || dvrChapters[0];
+        if (target) {
+          setDvrCursorTs(target.ts);
+          void loadDvrAt(target.ts, dvrPlaying);
+        }
+      }
+    },
+    [dvrMeta, dvrChapters, dvrCursorTs, dvrPlaying, loadDvrAt]
   );
 
   useEffect(() => {
@@ -451,25 +585,157 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
 
   useEffect(() => {
     return () => {
+      dvrAbortRef.current?.abort();
+      if (dvrScrubDebounceRef.current) window.clearTimeout(dvrScrubDebounceRef.current);
+      if (dvrHideTimerRef.current) window.clearTimeout(dvrHideTimerRef.current);
       dvrAudioRef.current?.pause();
+      if (dvrAudioUrlRef.current) URL.revokeObjectURL(dvrAudioUrlRef.current);
       if (dvrFrameUrlRef.current) URL.revokeObjectURL(dvrFrameUrlRef.current);
     };
   }, []);
 
   useEffect(() => {
     setIsDvrFullscreen(isNativeFullscreen());
-    return addFullscreenChangeListener(() => {
+    const unsubFs = addFullscreenChangeListener(() => {
       setIsDvrFullscreen(isNativeFullscreen());
     });
+    const updateLandscape = () => {
+      setIsDvrLandscape(window.innerWidth > window.innerHeight && window.innerWidth >= 560);
+    };
+    updateLandscape();
+    window.addEventListener('resize', updateLandscape);
+    window.addEventListener('orientationchange', updateLandscape);
+    return () => {
+      unsubFs();
+      window.removeEventListener('resize', updateLandscape);
+      window.removeEventListener('orientationchange', updateLandscape);
+    };
   }, []);
 
-  const toggleDvrFullscreen = async () => {
+  const clearDvrHideTimer = useCallback(() => {
+    if (dvrHideTimerRef.current) {
+      window.clearTimeout(dvrHideTimerRef.current);
+      dvrHideTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleDvrAutoHide = useCallback(() => {
+    clearDvrHideTimer();
+    if (!dvrPlaying || dvrSettingsOpen !== 'none' || isDvrDragging || isDvrScrubbingRef.current) return;
+    dvrHideTimerRef.current = window.setTimeout(() => {
+      setDvrChromeVisible(false);
+    }, 2600);
+  }, [clearDvrHideTimer, dvrPlaying, dvrSettingsOpen, isDvrDragging]);
+
+  useEffect(() => {
+    if (!dvrPlaying || dvrSettingsOpen !== 'none' || isDvrDragging) {
+      clearDvrHideTimer();
+      setDvrChromeVisible(true);
+      return;
+    }
+    if (dvrChromeVisible) {
+      scheduleDvrAutoHide();
+    }
+  }, [dvrPlaying, dvrSettingsOpen, isDvrDragging, dvrChromeVisible, clearDvrHideTimer, scheduleDvrAutoHide]);
+
+  const handleDvrStageTap = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-dvr-control]')) return;
+      if (dvrSettingsOpen !== 'none') {
+        setDvrSettingsOpen('none');
+        return;
+      }
+      setDvrChromeVisible((prev) => {
+        const next = !prev;
+        clearDvrHideTimer();
+        if (next && dvrPlaying && !isDvrDragging && !isDvrScrubbingRef.current) {
+          dvrHideTimerRef.current = window.setTimeout(() => setDvrChromeVisible(false), 2600);
+        }
+        return next;
+      });
+    },
+    [dvrSettingsOpen, dvrPlaying, isDvrDragging, clearDvrHideTimer]
+  );
+
+  const toggleDvrFullscreen = useCallback(async () => {
     if (!dvrContainerRef.current) return;
     if (!isNativeFullscreen()) {
       await enterLiveFullscreenAndLandscape(dvrContainerRef.current);
     } else {
       await exitLiveFullscreenAndLandscape();
     }
+  }, []);
+
+  // Keyboard shortcuts for DVR replay mode (when no MP4/WebM video is active)
+  useEffect(() => {
+    const hasVideoFile = Boolean(classDoc.recordingUrl || classDoc.videoUrl);
+    if (hasVideoFile || !dvrMeta?.exists) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const lower = e.key.toLowerCase();
+      if (e.key === ' ' || lower === 'k') {
+        e.preventDefault();
+        handleDvrTogglePlay();
+      } else if (e.key === 'ArrowLeft' || lower === 'j') {
+        e.preventDefault();
+        const next = Math.max(dvrMeta.oldestTs, dvrCursorTs - 10000);
+        setDvrCursorTs(next);
+        void loadDvrAt(next, dvrPlaying);
+      } else if (e.key === 'ArrowRight' || lower === 'l') {
+        e.preventDefault();
+        const next = Math.min(dvrMeta.newestTs, dvrCursorTs + 10000);
+        setDvrCursorTs(next);
+        void loadDvrAt(next, dvrPlaying);
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        handleDvrVolumeChange((dvrAudioMutedRef.current ? 0 : dvrAudioVolumeRef.current) + (e.key === 'ArrowUp' ? 0.05 : -0.05));
+      } else if (lower === 'm') {
+        e.preventDefault();
+        setDvrAudioMuted((m) => !m);
+      } else if (lower === 'f') {
+        e.preventDefault();
+        void toggleDvrFullscreen();
+      } else if (e.key === '>' || e.key === '<') {
+        e.preventDefault();
+        const rates = [0.5, 0.75, 1, 1.25, 1.5, 2];
+        const idx = rates.indexOf(dvrSpeed);
+        const safeIdx = idx === -1 ? 2 : idx;
+        const nextRate = rates[Math.max(0, Math.min(rates.length - 1, safeIdx + (e.key === '>' ? 1 : -1)))];
+        setDvrSpeed(nextRate);
+        if (dvrAudioRef.current) dvrAudioRef.current.playbackRate = nextRate;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    classDoc.recordingUrl,
+    classDoc.videoUrl,
+    dvrMeta,
+    dvrCursorTs,
+    dvrPlaying,
+    dvrSpeed,
+    handleDvrTogglePlay,
+    handleDvrVolumeChange,
+    loadDvrAt,
+    toggleDvrFullscreen,
+  ]);
+
+  const scheduleDvrScrubFetch = (targetTs: number, immediate = false) => {
+    if (dvrScrubDebounceRef.current) {
+      window.clearTimeout(dvrScrubDebounceRef.current);
+      dvrScrubDebounceRef.current = null;
+    }
+    if (immediate) {
+      void loadDvrAt(targetTs, dvrPlaying);
+      return;
+    }
+    dvrScrubDebounceRef.current = window.setTimeout(() => {
+      void loadDvrAt(targetTs, dvrPlaying);
+    }, 120);
   };
 
   const handleDvrScrubDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -478,13 +744,14 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {}
     isDvrScrubbingRef.current = true;
+    setIsDvrDragging(true);
     const rect = e.currentTarget.getBoundingClientRect();
     const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const targetTs = dvrMeta.oldestTs + pct * dvrMeta.durationMs;
     setDvrHoverPct(pct * 100);
     setDvrHoverTime((targetTs - dvrMeta.oldestTs) / 1000);
     setDvrCursorTs(targetTs);
-    void loadDvrAt(targetTs, dvrPlaying);
+    scheduleDvrScrubFetch(targetTs, false);
   };
 
   const handleDvrScrubMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -496,7 +763,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     setDvrHoverTime((targetTs - dvrMeta.oldestTs) / 1000);
     if (isDvrScrubbingRef.current) {
       setDvrCursorTs(targetTs);
-      void loadDvrAt(targetTs, dvrPlaying);
+      scheduleDvrScrubFetch(targetTs, false);
     }
   };
 
@@ -506,9 +773,38 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     }
     if (isDvrScrubbingRef.current) {
       isDvrScrubbingRef.current = false;
+      setIsDvrDragging(false);
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {}
+      scheduleDvrScrubFetch(dvrCursorTs, true);
+    }
+  };
+
+  const handleDvrScrubKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!dvrMeta?.exists) return;
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = Math.max(dvrMeta.oldestTs, dvrCursorTs - 5000);
+      setDvrCursorTs(next);
+      void loadDvrAt(next, dvrPlaying);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = Math.min(dvrMeta.newestTs, dvrCursorTs + 5000);
+      setDvrCursorTs(next);
+      void loadDvrAt(next, dvrPlaying);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      e.stopPropagation();
+      setDvrCursorTs(dvrMeta.oldestTs);
+      void loadDvrAt(dvrMeta.oldestTs, dvrPlaying);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      e.stopPropagation();
+      setDvrCursorTs(dvrMeta.newestTs);
+      void loadDvrAt(dvrMeta.newestTs, false);
     }
   };
 
@@ -1716,304 +2012,566 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
             ) : dvrMeta?.exists ? (
               <div
                 ref={dvrContainerRef}
-                className="relative w-full aspect-video bg-slate-950 overflow-hidden sm:rounded-2xl shadow-2xl group/dvrplayer select-none"
+                className={`relative w-full ${
+                  isDvrFullscreen ? 'h-screen w-screen' : 'aspect-video sm:rounded-2xl'
+                } bg-slate-950 overflow-hidden shadow-2xl select-none flex flex-row`}
               >
-                {/* Visual Canvas (Whiteboard Snapshot or Frame) */}
-                {dvrWbSnap && dvrWbSnap.pages?.length ? (
-                  <HistoricalWhiteboardOverlay
-                    snapshot={dvrWbSnap}
-                    label="Session Board Replay"
-                    bottomOffsetClass="bottom-[88px] sm:bottom-[98px]"
-                  />
-                ) : dvrFrameUrl ? (
-                  <img
-                    src={dvrFrameUrl}
-                    alt="Recorded session frame"
-                    className="w-full h-full object-contain bg-black"
-                  />
-                ) : (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-slate-200 p-6 text-center">
-                    <History className="w-10 h-10 text-amber-400 animate-pulse" />
-                    <p className="text-sm font-bold">Session DVR Replay Ready</p>
-                    <p className="text-xs text-slate-400 max-w-sm">
-                      This lecture is saved as a server-backed session replay ({formatVideoTime(dvrMeta.durationMs / 1000)}).
-                    </p>
-                  </div>
-                )}
+                {/* Main DVR Playback Stage (shrinks cleanly beside landscape drawer) */}
+                <div
+                  onClick={handleDvrStageTap}
+                  onPointerMove={(e) => {
+                    if (e.pointerType === 'mouse' && dvrPlaying && dvrChromeVisible) {
+                      scheduleDvrAutoHide();
+                    }
+                  }}
+                  className="relative flex-1 min-w-0 h-full bg-slate-950 overflow-hidden cursor-pointer"
+                >
+                  {/* Visual Canvas (Whiteboard Snapshot or Frame) */}
+                  {dvrWbSnap && dvrWbSnap.pages?.length ? (
+                    <HistoricalWhiteboardOverlay
+                      snapshot={dvrWbSnap}
+                      label="Session Board Replay"
+                      bottomOffsetClass={dvrChromeVisible ? 'bottom-[88px] sm:bottom-[98px]' : 'bottom-3'}
+                    />
+                  ) : dvrFrameUrl ? (
+                    <img
+                      src={dvrFrameUrl}
+                      alt="Recorded session frame"
+                      className="w-full h-full object-contain bg-black"
+                    />
+                  ) : (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-slate-200 p-6 text-center">
+                      <History className="w-10 h-10 text-amber-400 animate-pulse" />
+                      <p className="text-sm font-bold">Session DVR Replay Ready</p>
+                      <p className="text-xs text-slate-400 max-w-sm">
+                        This lecture is saved as a server-backed session replay ({formatVideoTime(dvrMeta.durationMs / 1000)}).
+                      </p>
+                    </div>
+                  )}
 
-                {/* Center Frosted Glass Play Overlay when paused */}
-                {!dvrPlaying && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDvrPlaying(true);
-                      void loadDvrAt(dvrCursorTs, true);
-                    }}
-                    aria-label="Play replay"
-                    className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-16 h-16 sm:w-18 sm:h-18 rounded-full bg-slate-950/55 hover:bg-blue-600/80 border border-white/25 text-white flex items-center justify-center shadow-[0_12px_40px_rgba(0,0,0,0.55)] transition-transform duration-150 active:scale-95 cursor-pointer backdrop-blur-xl"
+                  {/* Hideable Top Header Bar (slides completely out when hidden) */}
+                  <div
+                    data-dvr-control
+                    onClick={(e) => e.stopPropagation()}
+                    className={`absolute inset-x-0 top-0 z-20 px-3 sm:px-4 pt-2.5 pb-6 bg-gradient-to-b from-slate-950/90 via-slate-950/55 to-transparent flex items-center justify-between gap-2 transition-[transform,opacity,visibility] duration-250 ease-out ${
+                      dvrChromeVisible
+                        ? 'translate-y-0 opacity-100 visible pointer-events-auto'
+                        : '-translate-y-[120%] opacity-0 invisible pointer-events-none'
+                    }`}
                   >
-                    <Play className="w-7 h-7 sm:w-8 sm:h-8 fill-current ml-0.5" />
-                  </button>
-                )}
+                    <div className="flex items-center gap-2 min-w-0 text-white">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isDvrFullscreen) {
+                            void exitLiveFullscreenAndLandscape();
+                          } else {
+                            onClose();
+                          }
+                        }}
+                        aria-label={isDvrFullscreen ? 'Exit fullscreen' : 'Back'}
+                        className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                      >
+                        <ArrowLeft className="w-4 h-4" />
+                      </button>
+                      <div className="min-w-0">
+                        <p className="text-xs sm:text-sm font-bold truncate leading-tight">
+                          {classDoc.title}
+                        </p>
+                        <p className="text-[10.5px] text-slate-300 truncate">
+                          {classDoc.subjectName}
+                          {classDoc.chapterTitle ? ` · ${classDoc.chapterTitle}` : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300 bg-amber-500/15 border border-amber-400/25 px-2 py-0.5 rounded-md shrink-0">
+                      Board Replay
+                    </span>
+                  </div>
 
-                {/* Floating Frosted Glassmorphism Controls Capsule */}
-                <div className="absolute inset-x-0 bottom-0 z-20 p-2 sm:p-3 bg-gradient-to-t from-slate-950/75 via-slate-950/25 to-transparent">
-                  <div className="rounded-2xl bg-slate-950/60 backdrop-blur-xl border border-white/15 shadow-[0_12px_40px_rgba(0,0,0,0.48)] px-3 sm:px-4 pt-2 pb-2 flex flex-col gap-1">
-                    {/* Draggable Timeline Scrubber with Chapter Ticks & Hover Tooltip */}
-                    <div
-                      role="slider"
-                      aria-label="DVR replay timeline scrubber"
-                      aria-valuemin={0}
-                      aria-valuemax={Math.round(dvrMeta.durationMs / 1000)}
-                      aria-valuenow={Math.round((dvrCursorTs - dvrMeta.oldestTs) / 1000)}
-                      tabIndex={0}
-                      className="relative h-8 flex items-center cursor-pointer group/dvrseek touch-none"
-                      onPointerDown={handleDvrScrubDown}
-                      onPointerMove={handleDvrScrubMove}
-                      onPointerUp={handleDvrScrubUp}
-                      onPointerCancel={handleDvrScrubUp}
-                      onMouseLeave={() => {
-                        if (!isDvrScrubbingRef.current) setDvrHoverTime(null);
+                  {/* Tap to Unmute overlay when browser blocks DVR audio autoplay */}
+                  {dvrAutoplayBlocked && (
+                    <button
+                      type="button"
+                      data-dvr-control
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDvrTapToUnmute();
                       }}
+                      className="absolute top-14 left-1/2 -translate-x-1/2 z-30 min-h-[40px] px-4 rounded-full bg-amber-400 hover:bg-amber-300 text-neutral-950 font-bold text-xs sm:text-sm inline-flex items-center gap-2 shadow-[0_10px_30px_rgba(0,0,0,0.6)] border border-white/40 cursor-pointer active:scale-95 transition-colors whitespace-nowrap"
                     >
-                      {dvrHoverTime !== null && (
-                        <div
-                          className="pointer-events-none absolute -top-9 -translate-x-1/2 px-2.5 py-1 rounded-xl bg-slate-950/88 backdrop-blur-xl border border-white/20 text-white shadow-2xl z-20 flex items-center gap-1.5 whitespace-nowrap max-w-[200px]"
-                          style={{ left: `${Math.max(8, Math.min(92, dvrHoverPct))}%` }}
-                        >
-                          <span className="text-[11px] font-bold tabular-nums text-sky-300">
-                            {formatVideoTime(dvrHoverTime)}
-                          </span>
-                          {(() => {
-                            const targetTs = dvrMeta.oldestTs + dvrHoverTime * 1000;
-                            let best: { label: string } | null = null;
-                            for (const ch of dvrChapters) {
-                              if (ch.ts <= targetTs + 1500) best = ch;
-                            }
-                            return best ? (
-                              <span className="text-[10.5px] text-slate-200 truncate">{best.label}</span>
-                            ) : null;
-                          })()}
-                        </div>
+                      <VolumeX className="w-4 h-4 shrink-0" />
+                      <span>Tap to Unmute</span>
+                    </button>
+                  )}
+
+                  {/* Buffering indicator */}
+                  {dvrBuffering && !dvrError && (
+                    <div className="pointer-events-none absolute top-4 right-4 z-20 p-2 rounded-full bg-black/65 border border-white/15">
+                      <Loader2 className="w-4 h-4 text-white animate-spin" />
+                    </div>
+                  )}
+
+                  {/* DVR Frame Error Recovery */}
+                  {dvrError && (
+                    <div
+                      data-dvr-control
+                      className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 p-6 text-center bg-slate-950/90 text-slate-100"
+                    >
+                      <AlertCircle className="w-9 h-9 text-rose-400" />
+                      <p className="text-sm font-semibold max-w-xs">{dvrError}</p>
+                      <button
+                        type="button"
+                        onClick={() => void loadDvrAt(dvrCursorTs, dvrPlaying)}
+                        className="h-10 px-5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+                      >
+                        <RotateCw className="w-4 h-4" />
+                        <span>Retry Frame</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Center Play / Replay Overlay when paused */}
+                  {!dvrPlaying && !dvrError && (
+                    <button
+                      type="button"
+                      data-dvr-control
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDvrTogglePlay();
+                      }}
+                      aria-label={dvrCursorTs >= dvrMeta.newestTs - 500 ? 'Replay session' : 'Play replay'}
+                      className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-16 h-16 sm:w-18 sm:h-18 rounded-full bg-slate-950/65 hover:bg-blue-600/85 border border-white/25 text-white flex items-center justify-center shadow-[0_12px_40px_rgba(0,0,0,0.55)] transition-transform duration-150 active:scale-95 cursor-pointer backdrop-blur-xl"
+                    >
+                      {dvrCursorTs >= dvrMeta.newestTs - 500 ? (
+                        <RotateCcw className="w-7 h-7 sm:w-8 sm:h-8" />
+                      ) : (
+                        <Play className="w-7 h-7 sm:w-8 sm:h-8 fill-current ml-0.5" />
                       )}
-                      <div className="w-full h-1.5 group-hover/dvrseek:h-2 rounded-full bg-white/20 overflow-hidden transition-[height] duration-150 relative">
+                    </button>
+                  )}
+
+                  {/* Hideable Bottom Controls Bar (collapses 100% off-screen for unobstructed viewing) */}
+                  <div
+                    data-dvr-control
+                    onClick={(e) => e.stopPropagation()}
+                    className={`absolute inset-x-0 bottom-0 z-20 p-2 sm:p-3 bg-gradient-to-t from-slate-950/88 via-slate-950/40 to-transparent transition-[transform,opacity,visibility] duration-250 ease-out ${
+                      dvrChromeVisible
+                        ? 'translate-y-0 opacity-100 visible pointer-events-auto'
+                        : 'translate-y-[120%] opacity-0 invisible pointer-events-none'
+                    }`}
+                  >
+                    <div className="rounded-2xl bg-slate-950/80 backdrop-blur-xl border border-white/15 shadow-[0_12px_40px_rgba(0,0,0,0.48)] px-3 sm:px-4 pt-2 pb-2 flex flex-col gap-1">
+                      {/* Draggable & Keyboard-Accessible Timeline Scrubber with Chapter Ticks & Hover Tooltip */}
+                      <div
+                        role="slider"
+                        aria-label="DVR replay timeline scrubber"
+                        aria-valuemin={0}
+                        aria-valuemax={Math.round(dvrMeta.durationMs / 1000)}
+                        aria-valuenow={Math.round((dvrCursorTs - dvrMeta.oldestTs) / 1000)}
+                        aria-valuetext={`${formatVideoTime((dvrCursorTs - dvrMeta.oldestTs) / 1000)} of ${formatVideoTime(dvrMeta.durationMs / 1000)}`}
+                        tabIndex={0}
+                        onKeyDown={handleDvrScrubKeyDown}
+                        className="relative h-8 flex items-center cursor-pointer group/dvrseek touch-none focus:outline-none focus-visible:ring-1 focus-visible:ring-sky-400 rounded"
+                        onPointerDown={handleDvrScrubDown}
+                        onPointerMove={handleDvrScrubMove}
+                        onPointerUp={handleDvrScrubUp}
+                        onPointerCancel={handleDvrScrubUp}
+                        onMouseLeave={() => {
+                          if (!isDvrScrubbingRef.current) setDvrHoverTime(null);
+                        }}
+                      >
+                        {dvrHoverTime !== null && (
+                          <div
+                            className="pointer-events-none absolute -top-9 -translate-x-1/2 px-2.5 py-1 rounded-xl bg-slate-950/92 backdrop-blur-xl border border-white/20 text-white shadow-2xl z-20 flex items-center gap-1.5 whitespace-nowrap max-w-[200px]"
+                            style={{ left: `${Math.max(8, Math.min(92, dvrHoverPct))}%` }}
+                          >
+                            <span className="text-[11px] font-bold tabular-nums text-sky-300">
+                              {formatVideoTime(dvrHoverTime)}
+                            </span>
+                            {(() => {
+                              const targetTs = dvrMeta.oldestTs + dvrHoverTime * 1000;
+                              let best: { label: string } | null = null;
+                              for (const ch of dvrChapters) {
+                                if (ch.ts <= targetTs + 1500) best = ch;
+                              }
+                              return best ? (
+                                <span className="text-[10.5px] text-slate-200 truncate">{best.label}</span>
+                              ) : null;
+                            })()}
+                          </div>
+                        )}
+                        <div className="w-full h-1.5 group-hover/dvrseek:h-2 rounded-full bg-white/20 overflow-hidden transition-[height] duration-150 relative">
+                          <div
+                            className="absolute inset-y-0 left-0 bg-gradient-to-r from-sky-400 via-blue-500 to-indigo-500 rounded-full"
+                            style={{
+                              width: `${Math.min(100, Math.max(0, ((dvrCursorTs - dvrMeta.oldestTs) / Math.max(1, dvrMeta.durationMs)) * 100))}%`,
+                            }}
+                          />
+                          {dvrChapters.map((ch) => {
+                            const pct = Math.max(
+                              0,
+                              Math.min(100, ((ch.ts - dvrMeta.oldestTs) / Math.max(1, dvrMeta.durationMs)) * 100)
+                            );
+                            return (
+                              <span
+                                key={ch.id}
+                                className="absolute top-0 bottom-0 w-0.5 bg-slate-950/80"
+                                style={{ left: `${pct}%` }}
+                              />
+                            );
+                          })}
+                        </div>
                         <div
-                          className="absolute inset-y-0 left-0 bg-gradient-to-r from-sky-400 via-blue-500 to-indigo-500 rounded-full"
+                          className={`pointer-events-none absolute w-4 h-4 rounded-full bg-white border-2 border-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.75)] -translate-x-1/2 transition-transform duration-150 ${
+                            isDvrDragging ? 'scale-125' : 'scale-100'
+                          }`}
                           style={{
-                            width: `${Math.min(100, Math.max(0, ((dvrCursorTs - dvrMeta.oldestTs) / Math.max(1, dvrMeta.durationMs)) * 100))}%`,
+                            left: `${Math.min(100, Math.max(0, ((dvrCursorTs - dvrMeta.oldestTs) / Math.max(1, dvrMeta.durationMs)) * 100))}%`,
                           }}
                         />
-                        {dvrChapters.map((ch) => {
-                          const pct = Math.max(
-                            0,
-                            Math.min(100, ((ch.ts - dvrMeta.oldestTs) / Math.max(1, dvrMeta.durationMs)) * 100)
-                          );
-                          return (
-                            <span
-                              key={ch.id}
-                              className="absolute top-0 bottom-0 w-0.5 bg-slate-950/80"
-                              style={{ left: `${pct}%` }}
-                            />
-                          );
-                        })}
-                      </div>
-                      <div
-                        className="pointer-events-none absolute w-4 h-4 rounded-full bg-white border-2 border-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.75)] -translate-x-1/2 transition-transform duration-150"
-                        style={{
-                          left: `${Math.min(100, Math.max(0, ((dvrCursorTs - dvrMeta.oldestTs) / Math.max(1, dvrMeta.durationMs)) * 100))}%`,
-                        }}
-                      />
-                    </div>
-
-                    {/* Clean Control Bar Row */}
-                    <div className="flex items-center justify-between gap-2 text-white">
-                      {/* Left: Play/Pause, -10s, +10s, Volume, Timecode */}
-                      <div className="flex items-center gap-0.5 sm:gap-1 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const next = !dvrPlaying;
-                            setDvrPlaying(next);
-                            void loadDvrAt(dvrCursorTs, next);
-                          }}
-                          aria-label={dvrPlaying ? 'Pause replay' : 'Play replay'}
-                          className="w-10 h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer shrink-0"
-                        >
-                          {dvrPlaying ? <Pause className="w-5 h-5 fill-current" /> : <Play className="w-5 h-5 fill-current ml-0.5" />}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const next = Math.max(dvrMeta.oldestTs, dvrCursorTs - 10000);
-                            setDvrCursorTs(next);
-                            void loadDvrAt(next, dvrPlaying);
-                          }}
-                          aria-label="Rewind 10 seconds"
-                          className="w-9 h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer relative shrink-0"
-                        >
-                          <RotateCcw className="w-4.5 h-4.5" />
-                          <span className="absolute text-[7.5px] font-black mt-0.5 tabular-nums">10</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const next = Math.min(dvrMeta.newestTs, dvrCursorTs + 10000);
-                            setDvrCursorTs(next);
-                            void loadDvrAt(next, dvrPlaying);
-                          }}
-                          aria-label="Forward 10 seconds"
-                          className="w-9 h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer relative shrink-0"
-                        >
-                          <RotateCw className="w-4.5 h-4.5" />
-                          <span className="absolute text-[7.5px] font-black mt-0.5 tabular-nums">10</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDvrAudioMuted((m) => !m);
-                          }}
-                          aria-label="Toggle audio mute"
-                          className="w-9 h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer shrink-0"
-                        >
-                          {dvrAudioMuted ? <VolumeX className="w-4.5 h-4.5 text-rose-300" /> : <Volume2 className="w-4.5 h-4.5" />}
-                        </button>
-
-                        <span className="text-[11px] sm:text-xs font-semibold tabular-nums text-white/95 ml-1 whitespace-nowrap shrink-0">
-                          {formatVideoTime((dvrCursorTs - dvrMeta.oldestTs) / 1000)}{' '}
-                          <span className="text-white/50">/ {formatVideoTime(dvrMeta.durationMs / 1000)}</span>
-                        </span>
                       </div>
 
-                      {/* Right: Comments, Notes, Settings, Fullscreen */}
-                      <div className="flex items-center gap-0.5 sm:gap-1 relative shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMobileTab('comments');
-                          setFullscreenDrawerTab((cur) => (cur === 'comments' ? null : 'comments'));
-                        }}
-                        title="Comments"
-                        className="w-10 h-9 flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 transition-all cursor-pointer"
-                      >
-                        <MessageSquare className="w-4 h-4" />
-                      </button>
+                      {/* Clean Control Bar Row */}
+                      <div className="flex items-center justify-between gap-1 text-white">
+                        {/* Left: Play/Pause, Chapters, -10s, +10s, Volume, Timecode */}
+                        <div className="flex items-center gap-0.5 sm:gap-1 min-w-0">
+                          <button
+                            type="button"
+                            onClick={handleDvrTogglePlay}
+                            aria-label={dvrPlaying ? 'Pause replay' : dvrCursorTs >= dvrMeta.newestTs - 500 ? 'Replay session' : 'Play replay'}
+                            title={dvrPlaying ? 'Pause (Space)' : 'Play (Space)'}
+                            className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer shrink-0"
+                          >
+                            {dvrPlaying ? (
+                              <Pause className="w-5 h-5 fill-current" />
+                            ) : dvrCursorTs >= dvrMeta.newestTs - 500 ? (
+                              <RotateCcw className="w-4.5 h-4.5" />
+                            ) : (
+                              <Play className="w-5 h-5 fill-current ml-0.5" />
+                            )}
+                          </button>
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMobileTab('materials');
-                          setFullscreenDrawerTab((cur) => (cur === 'materials' ? null : 'materials'));
-                        }}
-                        title="Notes & Materials"
-                        className="w-10 h-9 flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 transition-all cursor-pointer"
-                      >
-                        <FileText className="w-4 h-4" />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setDvrSettingsOpen((cur) => (cur === 'none' ? 'main' : 'none'))}
-                        title="Speed & Quality"
-                        className="w-10 h-9 flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 transition-all cursor-pointer"
-                      >
-                        <Settings className="w-4 h-4" />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => void toggleDvrFullscreen()}
-                        title="Fullscreen"
-                        className="w-10 h-9 flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 transition-all cursor-pointer"
-                      >
-                        {isDvrFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-                      </button>
-
-                      {/* Frosted Glass Settings Popover */}
-                      {dvrSettingsOpen !== 'none' && (
-                        <div className="absolute bottom-12 right-0 w-60 max-h-[min(58dvh,260px)] overflow-y-auto rounded-2xl bg-[#14141d]/96 backdrop-blur-md border border-white/12 shadow-2xl text-xs text-slate-100 z-40">
-                          {dvrSettingsOpen === 'main' && (
-                            <div className="p-2 space-y-1">
+                          {dvrChapters.length > 0 && (
+                            <>
                               <button
                                 type="button"
-                                onClick={() => setDvrSettingsOpen('speed')}
-                                className="w-full px-3 py-2.5 rounded-xl flex items-center justify-between hover:bg-white/10 cursor-pointer"
+                                onClick={() => jumpDvrChapter(-1)}
+                                aria-label="Previous chapter"
+                                title="Previous chapter"
+                                className="hidden md:flex w-9 h-9 items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform cursor-pointer shrink-0"
                               >
-                                <span className="font-medium text-slate-200">Speed</span>
-                                <span className="px-2.5 py-1 rounded-lg bg-white/10 font-bold tabular-nums inline-flex items-center gap-1">
-                                  {dvrSpeed}x <ChevronRight className="w-3 h-3" />
-                                </span>
+                                <SkipBack className="w-4 h-4" />
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setDvrSettingsOpen('quality')}
-                                className="w-full px-3 py-2.5 rounded-xl flex items-center justify-between hover:bg-white/10 cursor-pointer"
+                                onClick={() => jumpDvrChapter(1)}
+                                aria-label="Next chapter"
+                                title="Next chapter"
+                                className="hidden md:flex w-9 h-9 items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform cursor-pointer shrink-0"
                               >
-                                <span className="font-medium text-slate-200">Quality</span>
-                                <span className="px-2.5 py-1 rounded-lg bg-white/10 font-bold inline-flex items-center gap-1">
-                                  {dvrQuality} <ChevronRight className="w-3 h-3" />
-                                </span>
+                                <SkipForward className="w-4 h-4" />
                               </button>
-                            </div>
+                            </>
                           )}
 
-                          {dvrSettingsOpen === 'speed' && (
-                            <div className="py-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setDvrSettingsOpen('main')}
-                                className="w-full px-3.5 py-2 text-left text-[11px] font-bold text-slate-400 border-b border-white/10 hover:bg-white/5 cursor-pointer"
-                              >
-                                ← Speed
-                              </button>
-                              {[0.5, 0.75, 1, 1.25, 1.5, 2].map((r) => (
-                                <button
-                                  key={r}
-                                  type="button"
-                                  onClick={() => {
-                                    setDvrSpeed(r);
-                                    if (dvrAudioRef.current) dvrAudioRef.current.playbackRate = r;
-                                    setDvrSettingsOpen('none');
-                                  }}
-                                  className="w-full px-3.5 py-2 flex items-center justify-between hover:bg-white/10 cursor-pointer"
-                                >
-                                  <span className="tabular-nums">{r === 1 ? '1x (Normal)' : `${r}x`}</span>
-                                  {dvrSpeed === r && <Check className="w-3.5 h-3.5 text-blue-400" />}
-                                </button>
-                              ))}
-                            </div>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = Math.max(dvrMeta.oldestTs, dvrCursorTs - 10000);
+                              setDvrCursorTs(next);
+                              void loadDvrAt(next, dvrPlaying);
+                              scheduleDvrAutoHide();
+                            }}
+                            aria-label="Rewind 10 seconds"
+                            title="Rewind 10s (J / ←)"
+                            className="w-8 h-9 sm:w-9 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer relative shrink-0"
+                          >
+                            <RotateCcw className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
+                            <span className="absolute text-[7px] font-black mt-0.5 tabular-nums">10</span>
+                          </button>
 
-                          {dvrSettingsOpen === 'quality' && (
-                            <div className="py-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setDvrSettingsOpen('main')}
-                                className="w-full px-3.5 py-2 text-left text-[11px] font-bold text-slate-400 border-b border-white/10 hover:bg-white/5 cursor-pointer"
-                              >
-                                ← Quality
-                              </button>
-                              {(['auto', '720p', '480p', '360p', '240p'] as const).map((ql) => (
-                                <button
-                                  key={ql}
-                                  type="button"
-                                  onClick={() => handleDvrQualityChange(ql)}
-                                  className="w-full px-3.5 py-2 flex items-center justify-between hover:bg-white/10 cursor-pointer"
-                                >
-                                  <span className="capitalize">{ql === 'auto' ? 'Auto (Source)' : ql}</span>
-                                  {dvrQuality === ql && <Check className="w-3.5 h-3.5 text-blue-400" />}
-                                </button>
-                              ))}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = Math.min(dvrMeta.newestTs, dvrCursorTs + 10000);
+                              setDvrCursorTs(next);
+                              void loadDvrAt(next, dvrPlaying);
+                              scheduleDvrAutoHide();
+                            }}
+                            aria-label="Forward 10 seconds"
+                            title="Forward 10s (L / →)"
+                            className="w-8 h-9 sm:w-9 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer relative shrink-0"
+                          >
+                            <RotateCw className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
+                            <span className="absolute text-[7px] font-black mt-0.5 tabular-nums">10</span>
+                          </button>
+
+                          <div className="relative flex items-center group/dvrvol shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDvrAudioMuted((m) => {
+                                  const next = !m;
+                                  if (!next) setDvrAutoplayBlocked(false);
+                                  return next;
+                                });
+                              }}
+                              aria-label={dvrAudioMuted ? 'Unmute audio' : 'Mute audio'}
+                              title={dvrAudioMuted ? 'Unmute (M)' : 'Mute (M)'}
+                              className="w-8 h-9 sm:w-9 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform duration-150 cursor-pointer"
+                            >
+                              {dvrAudioMuted || dvrAudioVolume === 0 ? (
+                                <VolumeX className="w-4 h-4 sm:w-4.5 sm:h-4.5 text-rose-300" />
+                              ) : dvrAudioVolume < 0.5 ? (
+                                <Volume1 className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
+                              ) : (
+                                <Volume2 className="w-4 h-4 sm:w-4.5 sm:h-4.5" />
+                              )}
+                            </button>
+                            <div className="hidden sm:flex items-center gap-2 absolute bottom-11 left-1/2 -translate-x-1/2 px-3 py-2 rounded-xl bg-slate-950/96 border border-white/15 shadow-2xl opacity-0 pointer-events-none group-hover/dvrvol:opacity-100 group-hover/dvrvol:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto transition-opacity duration-150 z-40">
+                              <input
+                                type="range"
+                                aria-label="Replay audio volume"
+                                min={0}
+                                max={1}
+                                step={0.05}
+                                value={dvrAudioMuted ? 0 : dvrAudioVolume}
+                                onChange={(e) => handleDvrVolumeChange(Number(e.target.value))}
+                                className="w-24 accent-sky-400 cursor-pointer"
+                              />
+                              <span className="text-[10.5px] font-semibold tabular-nums text-slate-200 w-8 text-right">
+                                {dvrAudioMuted ? '0%' : `${Math.round(dvrAudioVolume * 100)}%`}
+                              </span>
+                            </div>
+                          </div>
+
+                          <span className="text-[10.5px] sm:text-xs font-semibold tabular-nums text-white/95 ml-0.5 whitespace-nowrap shrink-0">
+                            {formatVideoTime((dvrCursorTs - dvrMeta.oldestTs) / 1000)}
+                            <span className="hidden sm:inline text-white/50">
+                              {' '}
+                              / {formatVideoTime(dvrMeta.durationMs / 1000)}
+                            </span>
+                          </span>
+                        </div>
+
+                        {/* Right: Speed, Comments, Notes, Settings, Fullscreen */}
+                        <div className="flex items-center gap-0.5 sm:gap-1 relative shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const rates = [0.5, 0.75, 1, 1.25, 1.5, 2];
+                              const next = rates[(rates.indexOf(dvrSpeed) + 1) % rates.length];
+                              setDvrSpeed(next);
+                              if (dvrAudioRef.current) dvrAudioRef.current.playbackRate = next;
+                            }}
+                            title="Playback speed (< / >)"
+                            aria-label={`Playback speed ${dvrSpeed}x`}
+                            className={`hidden sm:flex h-9 px-2.5 items-center justify-center rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 text-xs font-bold tabular-nums cursor-pointer whitespace-nowrap ${
+                              dvrSpeed !== 1 ? 'text-sky-300' : 'text-white'
+                            }`}
+                          >
+                            {dvrSpeed}x
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMobileTab('comments');
+                              setFullscreenDrawerTab((cur) => (cur === 'comments' ? null : 'comments'));
+                            }}
+                            title="Comments"
+                            aria-label="Comments"
+                            className={`flex w-8 h-8 sm:w-9 sm:h-9 items-center justify-center rounded-xl active:scale-95 transition-all cursor-pointer ${
+                              fullscreenDrawerTab === 'comments' && (isDvrFullscreen || isDvrLandscape)
+                                ? 'bg-sky-500 text-slate-950'
+                                : 'bg-white/10 hover:bg-white/20 text-white'
+                            }`}
+                          >
+                            <MessageSquare className="w-4 h-4" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMobileTab('materials');
+                              setFullscreenDrawerTab((cur) => (cur === 'materials' ? null : 'materials'));
+                            }}
+                            title="Notes & Materials"
+                            aria-label="Notes and materials"
+                            className={`flex w-8 h-8 sm:w-9 sm:h-9 items-center justify-center rounded-xl active:scale-95 transition-all cursor-pointer ${
+                              fullscreenDrawerTab === 'materials' && (isDvrFullscreen || isDvrLandscape)
+                                ? 'bg-sky-500 text-slate-950'
+                                : 'bg-white/10 hover:bg-white/20 text-white'
+                            }`}
+                          >
+                            <FileText className="w-4 h-4" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setDvrSettingsOpen((cur) => (cur === 'none' ? 'main' : 'none'))}
+                            title="Speed & Quality"
+                            aria-label="Replay settings"
+                            className={`w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-xl hover:bg-white/20 active:scale-95 transition-all cursor-pointer ${
+                              dvrSettingsOpen !== 'none' ? 'bg-white/25 text-sky-300' : 'bg-white/10'
+                            }`}
+                          >
+                            <Settings className="w-4 h-4" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => void toggleDvrFullscreen()}
+                            title={isDvrFullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
+                            aria-label={isDvrFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+                            className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-xl bg-white/10 hover:bg-white/20 active:scale-95 transition-all cursor-pointer"
+                          >
+                            {isDvrFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                          </button>
+
+                          {/* Frosted Glass Settings Popover */}
+                          {dvrSettingsOpen !== 'none' && (
+                            <div className="absolute bottom-12 right-0 w-60 max-h-[min(62dvh,280px)] overflow-y-auto overscroll-contain rounded-2xl bg-[#14141d]/96 backdrop-blur-md border border-white/12 shadow-2xl text-xs text-slate-100 z-40">
+                              {dvrSettingsOpen === 'main' && (
+                                <div className="p-2 space-y-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setDvrSettingsOpen('speed')}
+                                    className="w-full px-3 py-2.5 rounded-xl flex items-center justify-between hover:bg-white/10 cursor-pointer"
+                                  >
+                                    <span className="font-medium text-slate-200">Speed</span>
+                                    <span className="px-2.5 py-1 rounded-lg bg-white/10 font-bold tabular-nums inline-flex items-center gap-1">
+                                      {dvrSpeed}x <ChevronRight className="w-3 h-3" />
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setDvrSettingsOpen('quality')}
+                                    className="w-full px-3 py-2.5 rounded-xl flex items-center justify-between hover:bg-white/10 cursor-pointer"
+                                  >
+                                    <span className="font-medium text-slate-200">Quality</span>
+                                    <span className="px-2.5 py-1 rounded-lg bg-white/10 font-bold inline-flex items-center gap-1">
+                                      {dvrQuality} <ChevronRight className="w-3 h-3" />
+                                    </span>
+                                  </button>
+                                </div>
+                              )}
+
+                              {dvrSettingsOpen === 'speed' && (
+                                <div className="py-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setDvrSettingsOpen('main')}
+                                    className="w-full px-3.5 py-2 text-left text-[11px] font-bold text-slate-400 border-b border-white/10 hover:bg-white/5 cursor-pointer"
+                                  >
+                                    ← Speed
+                                  </button>
+                                  {[0.5, 0.75, 1, 1.25, 1.5, 2].map((r) => (
+                                    <button
+                                      key={r}
+                                      type="button"
+                                      onClick={() => {
+                                        setDvrSpeed(r);
+                                        if (dvrAudioRef.current) dvrAudioRef.current.playbackRate = r;
+                                        setDvrSettingsOpen('none');
+                                      }}
+                                      className="w-full px-3.5 py-2 flex items-center justify-between hover:bg-white/10 cursor-pointer"
+                                    >
+                                      <span className="tabular-nums">{r === 1 ? '1x (Normal)' : `${r}x`}</span>
+                                      {dvrSpeed === r && <Check className="w-3.5 h-3.5 text-blue-400" />}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+
+                              {dvrSettingsOpen === 'quality' && (
+                                <div className="py-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setDvrSettingsOpen('main')}
+                                    className="w-full px-3.5 py-2 text-left text-[11px] font-bold text-slate-400 border-b border-white/10 hover:bg-white/5 cursor-pointer"
+                                  >
+                                    ← Quality
+                                  </button>
+                                  {(['auto', '720p', '480p', '360p', '240p'] as const).map((ql) => (
+                                    <button
+                                      key={ql}
+                                      type="button"
+                                      onClick={() => handleDvrQualityChange(ql)}
+                                      className="w-full px-3.5 py-2 flex items-center justify-between hover:bg-white/10 cursor-pointer"
+                                    >
+                                      <span className="capitalize">{ql === 'auto' ? 'Auto (Source)' : ql}</span>
+                                      {dvrQuality === ql && <Check className="w-3.5 h-3.5 text-blue-400" />}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
-                      )}
                       </div>
                     </div>
                   </div>
                 </div>
+
+                {/* Landscape / Fullscreen Side-by-Side Comments, Notes & Details Drawer */}
+                {(isDvrFullscreen || isDvrLandscape) && fullscreenDrawerTab && (
+                  <aside
+                    data-dvr-control
+                    onClick={(e) => e.stopPropagation()}
+                    className="relative z-[45] h-full w-[clamp(245px,36vw,360px)] shrink-0 bg-neutral-950/98 border-l border-white/15 text-slate-100 flex flex-col shadow-2xl"
+                  >
+                    <div className="h-11 px-3 border-b border-white/12 flex items-center justify-between gap-2 shrink-0">
+                      <div className="flex items-center gap-1 p-0.5 rounded-lg bg-white/10 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => setFullscreenDrawerTab('comments')}
+                          className={`px-2 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                            fullscreenDrawerTab === 'comments' ? 'bg-sky-500 text-slate-950' : 'text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          Comments
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setFullscreenDrawerTab('materials')}
+                          className={`px-2 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                            fullscreenDrawerTab === 'materials' ? 'bg-sky-500 text-slate-950' : 'text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          Notes
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setFullscreenDrawerTab('details')}
+                          className={`px-2 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                            fullscreenDrawerTab === 'details' ? 'bg-sky-500 text-slate-950' : 'text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          Info
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setFullscreenDrawerTab(null)}
+                        aria-label="Close panel"
+                        className="w-8 h-8 rounded-full hover:bg-white/15 flex items-center justify-center cursor-pointer shrink-0"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <div className="flex-1 min-h-0 overflow-hidden">
+                      {fullscreenDrawerTab === 'comments' ? (
+                        renderCommentsSection(true)
+                      ) : fullscreenDrawerTab === 'materials' ? (
+                        <div className="overflow-y-auto h-full">{renderMaterialsSection(true)}</div>
+                      ) : (
+                        <div className="overflow-y-auto h-full">{renderDetails(true)}</div>
+                      )}
+                    </div>
+                  </aside>
+                )}
               </div>
             ) : (
               <div className="w-full aspect-video bg-slate-900 sm:rounded-2xl flex flex-col items-center justify-center gap-3 p-6 text-center text-slate-200">

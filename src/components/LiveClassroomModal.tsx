@@ -855,6 +855,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             setFloatingReactions([]);
           }
         }
+        if (signal.payload.status === 'ENDED' || signal.payload.status === 'CANCELLED') {
+          try {
+            const rawEnded = localStorage.getItem('edunova_ended_class_ids_v1');
+            const set = new Set<string>(rawEnded ? JSON.parse(rawEnded) : []);
+            set.add(liveClass.id);
+            localStorage.setItem('edunova_ended_class_ids_v1', JSON.stringify(Array.from(set).slice(-300)));
+          } catch {}
+        }
         setClassroomData((prev) => ({ ...prev, ...signal.payload }));
       } else if (signal.type === 'poll_updated' && signal.payload?.poll?.id) {
         const incoming = signal.payload.poll as LivePoll;
@@ -3486,7 +3494,17 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     [dvrServerMode, dvrBounds.newest, dvrBehindLive, dvrCursorTs, handleDvrSeekTs]
   );
 
-  // Fast desktop keyboard shortcuts for students (Space/K play-pause, J/← -10s, L/→ +10s, M mute, F fullscreen, C chat)
+  const handleDvrCycleSpeed = useCallback(() => {
+    const idx = DVR_SPEED_OPTIONS.indexOf(dvrSpeed as any);
+    const next = DVR_SPEED_OPTIONS[(idx + 1) % DVR_SPEED_OPTIONS.length];
+    setDvrSpeed(next);
+    if (dvrAudioRef.current) {
+      dvrAudioRef.current.playbackRate = next;
+    }
+    triggerPlayerFlash(`${next}x`, 'center');
+  }, [dvrSpeed, triggerPlayerFlash]);
+
+  // Fast desktop keyboard shortcuts for students (Space/K play-pause, J/← -10s, L/→ +10s, ↑/↓ volume, </> speed, M mute, F fullscreen, C chat)
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -3519,6 +3537,16 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           });
           return;
         }
+        if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+          e.preventDefault();
+          const delta = e.key === 'ArrowUp' ? 0.05 : -0.05;
+          const nextVol = Math.round(Math.max(0, Math.min(1, (teacherAudioMutedRef.current ? 0 : teacherAudioVolumeRef.current) + delta)) * 100) / 100;
+          setTeacherAudioVolume(nextVol);
+          setTeacherAudioMuted(nextVol === 0);
+          if (nextVol > 0) unlockAllStudentAudio();
+          triggerPlayerFlash(nextVol === 0 ? 'Muted' : `Volume ${Math.round(nextVol * 100)}%`, 'center');
+          return;
+        }
         if (classroomData.dvrEnabled !== false) {
           if (key === ' ' || key === 'k') {
             e.preventDefault();
@@ -3532,6 +3560,16 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             e.preventDefault();
             handleDvrSeekOffsetSeconds(10);
             triggerPlayerFlash('+10s', 'right');
+          } else if (e.key === '>' || e.key === '<') {
+            e.preventDefault();
+            const dir = e.key === '>' ? 1 : -1;
+            const curIdx = DVR_SPEED_OPTIONS.indexOf(dvrSpeed as any);
+            const safeIdx = curIdx === -1 ? DVR_SPEED_OPTIONS.indexOf(1) : curIdx;
+            const nextIdx = Math.max(0, Math.min(DVR_SPEED_OPTIONS.length - 1, safeIdx + dir));
+            const nextRate = DVR_SPEED_OPTIONS[nextIdx];
+            setDvrSpeed(nextRate);
+            if (dvrAudioRef.current) dvrAudioRef.current.playbackRate = nextRate;
+            triggerPlayerFlash(`${nextRate}x`, 'center');
           }
         }
       }
@@ -3543,21 +3581,12 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     isTeacher,
     classroomData.dvrEnabled,
     dvrPaused,
+    dvrSpeed,
     handleDvrTogglePause,
     handleDvrSeekOffsetSeconds,
     triggerPlayerFlash,
+    unlockAllStudentAudio,
   ]);
-
-  const handleDvrCycleSpeed = useCallback(() => {
-    setDvrSpeed((cur) => {
-      const idx = DVR_SPEED_OPTIONS.indexOf(cur as any);
-      const next = DVR_SPEED_OPTIONS[(idx + 1) % DVR_SPEED_OPTIONS.length];
-      if (dvrAudioRef.current) {
-        dvrAudioRef.current.playbackRate = next;
-      }
-      return next;
-    });
-  }, []);
 
   // Advance DVR playback smoothly when unpaused behind live edge (syncs audio + frames + WB!)
   useEffect(() => {
@@ -4976,12 +5005,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     const outputStream = canvas.captureStream(30);
 
     // Rock-solid drop-free audio pipeline:
-    // ONE persistent AudioContext + silent keepalive oscillator connected to MediaStreamAudioDestinationNode
-    // BEFORE MediaRecorder starts. Mic and screen audio nodes are dynamically mixed into that permanent
-    // destination WITHOUT ever calling outputStream.removeTrack()/addTrack() mid-recording!
+    // ONE persistent AudioContext + silent keepalive oscillator + voice compressor connected to
+    // MediaStreamAudioDestinationNode BEFORE MediaRecorder starts. If a browser refuses to unlock
+    // AudioContext before auto-start, we fall back to a direct cloned live mic track so voice is
+    // never silently dropped.
     let audioCtx: AudioContext | null = null;
     let audioDest: MediaStreamAudioDestinationNode | null = null;
     let micGain: GainNode | null = null;
+    let micCompressor: DynamicsCompressorNode | null = null;
     let screenGain: GainNode | null = null;
     let keepaliveOsc: OscillatorNode | null = null;
     let keepaliveGain: GainNode | null = null;
@@ -4992,6 +5023,33 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     let clonedFallbackTrack: MediaStreamTrack | null = null;
     let audioWatchTimer: ReturnType<typeof setInterval> | null = null;
     let hasAudioTrack = false;
+    let usingDirectFallback = false;
+
+    const pickBestLiveMic = (): { track: MediaStreamTrack | null; unmuted: boolean } => {
+      const lkPub = livekitRoomRefForRec.current?.localParticipant?.getTrackPublication(
+        Track.Source.Microphone
+      );
+      const lkTrack = lkPub?.track?.mediaStreamTrack || null;
+      const localTracks = liveLocalStreamRef.current?.getAudioTracks() || [];
+      const liveUnmutedLocal = localTracks.find(
+        (t) => t.readyState === 'live' && !t.muted && t.enabled
+      );
+      const lkLive = lkTrack && lkTrack.readyState === 'live' ? lkTrack : null;
+      const lkUnmuted = Boolean(lkLive && !lkPub?.isMuted && !lkLive.muted);
+
+      // Prefer whichever live track is actively unmuted and producing signal
+      if (lkLive && lkUnmuted) return { track: lkLive, unmuted: true };
+      if (liveUnmutedLocal) return { track: liveUnmutedLocal, unmuted: true };
+
+      const anyLiveLocal = localTracks.find((t) => t.readyState === 'live') || null;
+      const bestTrack = lkLive || anyLiveLocal;
+      const isEffectivelyOn = Boolean(
+        bestTrack &&
+          (liveMicEnabledRef.current || Boolean(lkPub && !lkPub.isMuted)) &&
+          bestTrack.enabled
+      );
+      return { track: bestTrack, unmuted: isEffectivelyOn };
+    };
 
     const resumeAudioCtx = () => {
       if (audioCtx && audioCtx.state === 'suspended') {
@@ -5000,6 +5058,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     };
     audioCtxResumeFnRef.current = resumeAudioCtx;
 
+    const initialMic = pickBestLiveMic();
     const AC = window.AudioContext || (window as any).webkitAudioContext;
     if (AC) {
       try {
@@ -5007,30 +5066,58 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         if (audioCtx.state === 'suspended') {
           audioCtx.resume().catch(() => {});
         }
-        audioDest = audioCtx.createMediaStreamDestination();
+        // If browser keeps AudioContext suspended (e.g. timer auto-start without fresh gesture)
+        // AND we already have a live mic track, use direct cloned mic track so voice records reliably!
+        if (audioCtx.state === 'suspended' && initialMic.track && !usingDirectFallback) {
+          try {
+            clonedFallbackTrack = initialMic.track.clone();
+            clonedFallbackTrack.enabled = Boolean(initialMic.unmuted || liveMicEnabledRef.current);
+            outputStream.addTrack(clonedFallbackTrack);
+            hasAudioTrack = true;
+            usingDirectFallback = true;
+            audioCtx.close().catch(() => {});
+            audioCtx = null;
+          } catch {
+            clonedFallbackTrack = null;
+            usingDirectFallback = false;
+          }
+        }
 
-        // Silent keepalive oscillator keeps the audio track frame clock running continuously
-        // even when mic is toggled off or while switching between Camera <-> Whiteboard!
-        keepaliveOsc = audioCtx.createOscillator();
-        keepaliveGain = audioCtx.createGain();
-        keepaliveOsc.frequency.value = 30;
-        keepaliveGain.gain.value = 0.00001;
-        keepaliveOsc.connect(keepaliveGain);
-        keepaliveGain.connect(audioDest);
-        keepaliveOsc.start();
+        if (audioCtx) {
+          audioDest = audioCtx.createMediaStreamDestination();
 
-        micGain = audioCtx.createGain();
-        micGain.gain.value = liveMicEnabledRef.current ? 1 : 0;
-        micGain.connect(audioDest);
+          // Silent keepalive oscillator keeps the audio track frame clock running continuously
+          // even when mic is toggled off or while switching between Camera <-> Whiteboard!
+          keepaliveOsc = audioCtx.createOscillator();
+          keepaliveGain = audioCtx.createGain();
+          keepaliveOsc.frequency.value = 30;
+          keepaliveGain.gain.value = 0.00001;
+          keepaliveOsc.connect(keepaliveGain);
+          keepaliveGain.connect(audioDest);
+          keepaliveOsc.start();
 
-        screenGain = audioCtx.createGain();
-        screenGain.gain.value = 0.9;
-        screenGain.connect(audioDest);
+          // Soft broadcast compressor + slight makeup gain so teacher voice is clear & balanced
+          micCompressor = audioCtx.createDynamicsCompressor();
+          micCompressor.threshold.value = -24;
+          micCompressor.knee.value = 18;
+          micCompressor.ratio.value = 3.5;
+          micCompressor.attack.value = 0.005;
+          micCompressor.release.value = 0.15;
 
-        audioDest.stream.getAudioTracks().forEach((t) => {
-          outputStream.addTrack(t);
-          hasAudioTrack = true;
-        });
+          micGain = audioCtx.createGain();
+          micGain.gain.value = initialMic.unmuted || liveMicEnabledRef.current ? 1.35 : 0;
+          micGain.connect(micCompressor);
+          micCompressor.connect(audioDest);
+
+          screenGain = audioCtx.createGain();
+          screenGain.gain.value = 0.9;
+          screenGain.connect(audioDest);
+
+          audioDest.stream.getAudioTracks().forEach((t) => {
+            outputStream.addTrack(t);
+            hasAudioTrack = true;
+          });
+        }
       } catch {
         audioCtx = null;
       }
@@ -5039,12 +5126,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     const remoteAudioSrcsMap = new Map<string, { src: MediaStreamAudioSourceNode; gain: GainNode }>();
 
     const syncAudioSources = () => {
-      const lkMicTrack = livekitRoomRefForRec.current?.localParticipant
-        ?.getTrackPublication(Track.Source.Microphone)
-        ?.track?.mediaStreamTrack;
-      const liveMic =
-        liveLocalStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') ||
-        (lkMicTrack && lkMicTrack.readyState === 'live' ? lkMicTrack : null);
+      const { track: liveMic, unmuted: micIsOn } = pickBestLiveMic();
       const liveScreenAudio =
         liveScreenStreamRef.current?.getAudioTracks().find((t) => t.readyState === 'live') || null;
 
@@ -5052,20 +5134,27 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         if (!hasAudioTrack && liveMic) {
           try {
             clonedFallbackTrack = liveMic.clone();
-            clonedFallbackTrack.enabled = Boolean(liveMicEnabledRef.current);
+            clonedFallbackTrack.enabled = Boolean(micIsOn || liveMicEnabledRef.current);
             outputStream.addTrack(clonedFallbackTrack);
             hasAudioTrack = true;
+            usingDirectFallback = true;
           } catch {}
         }
         if (clonedFallbackTrack) {
-          clonedFallbackTrack.enabled = Boolean(liveMicEnabledRef.current);
+          clonedFallbackTrack.enabled = Boolean(micIsOn || liveMicEnabledRef.current);
         }
         return;
       }
 
       resumeAudioCtx();
 
-      if (liveMic && (liveMic.id !== connectedMicTrackId || !currentMicSrc)) {
+      if (!liveMic && currentMicSrc) {
+        try {
+          currentMicSrc.disconnect();
+        } catch {}
+        currentMicSrc = null;
+        connectedMicTrackId = null;
+      } else if (liveMic && (liveMic.id !== connectedMicTrackId || !currentMicSrc)) {
         try {
           currentMicSrc?.disconnect();
         } catch {}
@@ -5079,7 +5168,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         }
       }
 
-      micGain.gain.value = liveMic && liveMicEnabledRef.current ? 1 : 0;
+      const targetGain = liveMic && (micIsOn || liveMicEnabledRef.current) ? 1.35 : 0;
+      if (Math.abs(micGain.gain.value - targetGain) > 0.01) {
+        micGain.gain.setTargetAtTime(targetGain, audioCtx.currentTime, 0.015);
+      }
 
       if (liveScreenAudio && screenGain && (liveScreenAudio.id !== connectedScreenAudioTrackId || !currentScreenAudioSrc)) {
         try {
@@ -5135,20 +5227,26 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     syncAudioSources();
 
     console.info('[Recording][Audio]', {
-      mode: audioCtx ? `persistent-audio-ctx:${audioCtx.state}` : 'fallback-clone',
+      mode: audioCtx ? `persistent-audio-ctx:${audioCtx.state}` : usingDirectFallback ? 'direct-mic-fallback' : 'no-audio',
       hasAudioTrack,
-      micEnabled: Boolean(liveMicEnabledRef.current),
+      micEnabled: Boolean(liveMicEnabledRef.current || initialMic.unmuted),
       outputAudioTracks: outputStream.getAudioTracks().length,
     });
 
     window.addEventListener('pointerdown', resumeAudioCtx, { passive: true });
+    window.addEventListener('touchstart', resumeAudioCtx, { passive: true });
+    window.addEventListener('touchend', resumeAudioCtx, { passive: true });
+    window.addEventListener('click', resumeAudioCtx, { passive: true });
     window.addEventListener('keydown', resumeAudioCtx, { passive: true });
-    audioWatchTimer = setInterval(syncAudioSources, 350);
+    audioWatchTimer = setInterval(syncAudioSources, 300);
 
     const cleanup = () => {
       clearInterval(timer);
       if (audioWatchTimer) clearInterval(audioWatchTimer);
       window.removeEventListener('pointerdown', resumeAudioCtx);
+      window.removeEventListener('touchstart', resumeAudioCtx);
+      window.removeEventListener('touchend', resumeAudioCtx);
+      window.removeEventListener('click', resumeAudioCtx);
       window.removeEventListener('keydown', resumeAudioCtx);
       audioCtxResumeFnRef.current = null;
       if (clonedFallbackTrack) {
@@ -5175,6 +5273,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         });
         remoteAudioSrcsMap.clear();
         micGain?.disconnect();
+        micCompressor?.disconnect();
         screenGain?.disconnect();
       } catch {}
       if (audioCtx) {
@@ -5459,8 +5558,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         clearInterval(waitTimer);
         return;
       }
+      const lkMicReady = Boolean(
+        livekitRoomRefForRec.current?.localParticipant
+          ?.getTrackPublication(Track.Source.Microphone)
+          ?.track?.mediaStreamTrack?.readyState === 'live'
+      );
       const micReady = Boolean(
-        liveLocalStreamRef.current?.getAudioTracks().some((t) => t.readyState === 'live')
+        lkMicReady ||
+          liveLocalStreamRef.current?.getAudioTracks().some((t) => t.readyState === 'live')
       );
       const waitedMs = Date.now() - startedWaitingAt;
       if (micReady || waitedMs >= 10_000) {
@@ -5759,20 +5864,34 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       setRecordingStatus('PROCESSING');
     }
 
-    // Close the classroom immediately for snappy UX — never block on upload or Gemini notes!
+    // Immediately notify all connected students & persist local ended tombstone so it never flips back to LIVE
     const endedAtIso = new Date().toISOString();
-    if (auth.currentUser) {
-      setDoc(
-        doc(db, 'liveClasses', classId),
-        {
-          status: 'ENDED',
-          actualEndedAt: endedAtIso,
-          updatedAt: endedAtIso,
-          ...(wasRecording ? { recordingStatus: 'PROCESSING' } : {}),
-        },
-        { merge: true }
-      ).catch(() => {});
-    }
+    try {
+      const rawEnded = localStorage.getItem('edunova_ended_class_ids_v1');
+      const set = new Set<string>(rawEnded ? JSON.parse(rawEnded) : []);
+      set.add(classId);
+      localStorage.setItem('edunova_ended_class_ids_v1', JSON.stringify(Array.from(set).slice(-300)));
+    } catch {}
+    void media
+      .sendSignal('class_state_changed', {
+        status: 'ENDED',
+        actualEndedAt: endedAtIso,
+        updatedAt: endedAtIso,
+      })
+      .catch(() => {});
+
+    const firestoreEndPromise = auth.currentUser
+      ? setDoc(
+          doc(db, 'liveClasses', classId),
+          {
+            status: 'ENDED',
+            actualEndedAt: endedAtIso,
+            updatedAt: endedAtIso,
+            ...(wasRecording ? { recordingStatus: 'PROCESSING' } : {}),
+          },
+          { merge: true }
+        ).catch(() => {})
+      : Promise.resolve();
 
     fetch(`/api/live/relay/clear?roomId=${encodeURIComponent(roomId)}`, {
       method: 'POST',
@@ -5926,6 +6045,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         }
       }
     })();
+
+    await Promise.race([
+      Promise.allSettled([endPromise, firestoreEndPromise]),
+      new Promise((resolve) => setTimeout(resolve, 2200)),
+    ]);
 
     media.cleanupAll();
     onClassEnded?.();
@@ -7740,10 +7864,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 type="button"
                 data-no-autohide
                 onClick={() => void unlockAllStudentAudio()}
-                className="absolute top-14 left-1/2 -translate-x-1/2 z-[45] px-4 py-2 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-xs font-extrabold shadow-[0_10px_30px_rgba(37,99,235,0.55)] border border-white/30 flex items-center gap-2 cursor-pointer animate-pulse"
+                className="absolute top-14 left-1/2 -translate-x-1/2 z-[45] min-h-[40px] px-4 py-2 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow-[0_10px_30px_rgba(0,0,0,0.55)] border border-white/30 flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap"
               >
-                <Volume2 className="w-4 h-4" />
-                Tap to Enable Class Audio
+                <Volume2 className="w-4 h-4 shrink-0" />
+                <span>Tap to Enable Class Audio</span>
               </button>
             ) : !isTeacher && !dvrBehindLive && media.transportMode === 'livekit' && remoteTeacherPeer && !media.teacherAudioLive && remoteTeacherPeer.isMuted ? (
               <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-[44] px-3 py-1 rounded-full bg-[#091224]/90 border border-white/15 text-slate-200 text-[11px] font-semibold flex items-center gap-1.5 shadow-lg">
@@ -8297,10 +8421,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                   triggerPlayerFlash(sec < 0 ? `${sec}s` : `+${sec}s`, sec < 0 ? 'left' : 'right');
                 }}
                 onSeekTs={handleDvrSeekTs}
-                onCycleSpeed={() => {
-                  handleDvrCycleSpeed();
-                  triggerPlayerFlash('Speed', 'center');
-                }}
+                onCycleSpeed={handleDvrCycleSpeed}
                 onGoLive={handleDvrGoLive}
                 onResumeSavedProgress={handleDvrResumeSavedProgress}
                 onDismissResumePrompt={() => setDvrResumePromptMs(null)}
@@ -8312,6 +8433,14 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                     return next;
                   });
                 }}
+                onVolumeChange={(nextVol) => {
+                  const clamped = Math.round(Math.max(0, Math.min(1, nextVol)) * 100) / 100;
+                  setTeacherAudioVolume(clamped);
+                  setTeacherAudioMuted(clamped === 0);
+                  if (clamped > 0) unlockAllStudentAudio();
+                }}
+                isFullscreen={isFullscreen}
+                onToggleFullscreen={() => void handleToggleFullscreen()}
                 onToggleHand={handleToggleHand}
                 onToggleChat={() => {
                   if (activeDrawer === 'chat' && !chatMinimized) {

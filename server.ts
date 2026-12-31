@@ -3458,7 +3458,7 @@ app.get('/api/live/classes', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const pageParams = parsePagination(req.query as Record<string, unknown>, 25, 100);
   const cacheKey = `live:classes:${pageParams.page}:${pageParams.limit}:${pageParams.requested ? 'p' : 'all'}`;
-  const { value, hit } = await cacheService.getOrSet(cacheKey, 15, () => {
+  const { value, hit } = await cacheService.getOrSet(cacheKey, 3, () => {
     const visible = serverLiveClasses.filter((c) => c?.id && !deletedLiveClassIds.has(c.id));
     const deletedIds = Array.from(deletedLiveClassIds).slice(-200);
     if (pageParams.requested) {
@@ -3604,7 +3604,11 @@ app.post('/api/live/classes/:id/whiteboard-presence', (req: Request, res: Respon
 
 // Public single-class lookup for guest student invite links (even unpublished/testing classes)
 app.get('/api/live/classes/:id', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const classId = String(req.params.id || '').trim();
+  if (deletedLiveClassIds.has(classId)) {
+    return res.status(404).json({ error: 'Live class has been deleted.' });
+  }
   const found = serverLiveClasses.find((c) => c.id === classId);
   if (!found) {
     const lifecycle = classLifecycleMap.get(classId);
@@ -3653,6 +3657,7 @@ app.delete('/api/live/classes/:id', (req: Request, res: Response) => {
   persistDeletedLiveClassIds();
   void cacheService.invalidatePrefix('live:classes:');
   void cacheService.invalidatePrefix('recordings:');
+  scheduleAutoBackup('class_deleted');
   return res.json({ ok: true, id: classId, deletedIds: Array.from(deletedLiveClassIds).slice(-200) });
 });
 
@@ -4154,46 +4159,68 @@ Each question must have exactly 4 plausible options, one correct option index (0
         systemInstruction = `You are an assessment expert creating fast, accurate, high-school and college prep MCQ questions.${HUMAN_OUTPUT_RULES}`;
       }
 
-      const rawText = await callGeminiInteraction({
-        systemInstruction,
-        input: prompt,
-        fastFirst: true,
-        timeoutMs: 12_000,
-        thinkingLevel: 'minimal',
-        responseFormat: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              questions: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    question: { type: 'string' },
-                    options: {
-                      type: 'array',
-                      items: { type: 'string' },
+      const extractQuestionsFromRaw = (text: string) => {
+        const container = parseJsonSafely<any>(text, null);
+        if (Array.isArray(container)) return container;
+        if (Array.isArray(container?.questions)) return container.questions;
+        if (Array.isArray(container?.quiz)) return container.quiz;
+        if (Array.isArray(container?.items)) return container.items;
+        return [];
+      };
+
+      let rawText = '';
+      let parsedRaw: any[] = [];
+      try {
+        rawText = await callGeminiInteraction({
+          systemInstruction,
+          input: prompt,
+          fastFirst: true,
+          timeoutMs: 28_000,
+          responseFormat: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                questions: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      question: { type: 'string' },
+                      options: {
+                        type: 'array',
+                        items: { type: 'string' },
+                      },
+                      correctOption: { type: 'integer' },
+                      explanation: { type: 'string' },
                     },
-                    correctOption: { type: 'integer' },
-                    explanation: { type: 'string' },
+                    required: ['question', 'options', 'correctOption', 'explanation'],
                   },
-                  required: ['question', 'options', 'correctOption', 'explanation'],
                 },
               },
+              required: ['questions'],
             },
-            required: ['questions'],
           },
-        },
-      });
+        });
+        parsedRaw = extractQuestionsFromRaw(rawText);
+      } catch (primaryErr: any) {
+        logger.warn('ai_quiz_strict_schema_retry', { message: primaryErr?.message || String(primaryErr) });
+        // Retry once with plain JSON mime_type (no strict schema) for maximum model compatibility
+        const fallbackPrompt = `${prompt}\n\nReturn ONLY valid JSON in this exact shape:\n{"questions":[{"question":"...","options":["A","B","C","D"],"correctOption":0,"explanation":"..."}]}`;
+        rawText = await callGeminiInteraction({
+          systemInstruction,
+          input: fallbackPrompt,
+          fastFirst: true,
+          timeoutMs: 28_000,
+          responseFormat: {
+            type: 'text',
+            mime_type: 'application/json',
+          },
+        });
+        parsedRaw = extractQuestionsFromRaw(rawText);
+      }
 
-      const parsedContainer = parseJsonSafely<any>(rawText, []);
-      const parsedRaw = Array.isArray(parsedContainer)
-        ? parsedContainer
-        : Array.isArray(parsedContainer?.questions)
-        ? parsedContainer.questions
-        : [];
       return Array.isArray(parsedRaw)
         ? parsedRaw
             .map((q) => {
@@ -4750,6 +4777,9 @@ app.post('/api/classes/:id/start', (req: Request, res: Response) => {
     return res.status(403).json({ error: 'Only the assigned teacher or admin can start a live class.' });
   }
   const classId = String(req.params.id);
+  if (deletedLiveClassIds.has(classId)) {
+    return res.status(404).json({ error: 'This live class has been deleted.' });
+  }
   const item = getOrCreateLifecycle(classId);
   const nowIso = new Date().toISOString();
   const existingServer = serverLiveClasses.find((c) => c.id === classId);
@@ -4808,6 +4838,9 @@ app.post('/api/classes/:id/start', (req: Request, res: Response) => {
   item.status = 'LIVE';
   item.startTime = patch.actualStartedAt || nowIso;
   item.updatedAt = nowIso;
+  void cacheService.invalidatePrefix('live:classes:');
+  void cacheService.invalidatePrefix('recordings:');
+  scheduleAutoBackup('class_started');
   persistLifecycleStore();
   const ev = emitClassEvent('class.started', classId, actor.uid, { startedAt: item.startTime });
   recordAudit({
@@ -4902,6 +4935,9 @@ app.post('/api/classes/:id/end', (req: Request, res: Response) => {
   if (resolvedEnded?.classLevel) (item as any).classLevel = resolvedEnded.classLevel;
   liveDvrEngine.markEnded(classId, nextStatus);
   persistLifecycleStore();
+  void cacheService.invalidatePrefix('live:classes:');
+  void cacheService.invalidatePrefix('recordings:');
+  scheduleAutoBackup('class_ended');
   const ev = emitClassEvent('class.ended', classId, actor.uid, { endedAt: item.endTime });
   recordAudit({
     action: 'class.ended',

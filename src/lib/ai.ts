@@ -137,7 +137,7 @@ export async function generateAIFlashcards(params: FlashcardGenerationRequest): 
 
 export async function generateAIQuiz(params: QuizGenerationRequest): Promise<GeneratedQuizQuestion[]> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 45_000);
+  const timeout = setTimeout(() => controller.abort(), 65_000);
   try {
     const res = await fetch('/api/ai/quiz', {
       method: 'POST',

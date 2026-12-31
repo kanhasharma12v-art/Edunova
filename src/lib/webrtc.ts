@@ -518,8 +518,8 @@ export class ClassroomRecorder {
       mr.onstop = finalize;
       mr.onerror = finalize;
 
-      // Safety timeout long enough for mobile encoders to flush the final chunk
-      const safetyTimer = setTimeout(finalize, 2600);
+      // Safety timeout long enough for mobile encoders to flush the final audio/video chunk
+      const safetyTimer = setTimeout(finalize, 3600);
       const safeFinalize = () => {
         clearTimeout(safetyTimer);
         finalize();

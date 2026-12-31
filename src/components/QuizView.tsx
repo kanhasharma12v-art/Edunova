@@ -53,6 +53,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
   const [genTopic, setGenTopic] = useState<string>('');
   const [genCount, setGenCount] = useState<number>(5);
   const [genLoading, setGenLoading] = useState<boolean>(false);
+  const [genError, setGenError] = useState<string | null>(null);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => getQuizSoundEnabled());
   const celebrationCleanupRef = useRef<(() => void) | null>(null);
 
@@ -128,6 +129,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
 
     try {
       setGenLoading(true);
+      setGenError(null);
       const questions = await generateAIQuiz({
         subject: genSubject,
         topic: genTopic.trim(),
@@ -145,9 +147,12 @@ export const QuizView: React.FC<QuizViewProps> = ({
         setShowGeneratorModal(false);
         setGenTopic('');
         startQuiz(newQuiz);
+      } else {
+        setGenError('Could not generate valid questions for this topic. Please try a clearer topic name.');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error generating quiz:', err);
+      setGenError(err?.message || 'Quiz generation failed. Please try again in a moment.');
     } finally {
       setGenLoading(false);
     }
@@ -567,6 +572,12 @@ export const QuizView: React.FC<QuizViewProps> = ({
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
               </div>
+
+              {genError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium leading-relaxed">
+                  {genError}
+                </div>
+              )}
 
               <div className="flex items-center justify-end space-x-2 pt-2">
                 <button

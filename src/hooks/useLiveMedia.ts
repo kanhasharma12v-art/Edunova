@@ -673,8 +673,8 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
     async (room: Room, preferredDeviceId?: string): Promise<boolean> => {
       const publishOpts = {
         audioPreset: { maxBitrate: 64_000 },
-        dtx: true,
-        red: false,
+        dtx: false,
+        red: true,
       };
       const baseCaptureOpts = {
         echoCancellation: true,

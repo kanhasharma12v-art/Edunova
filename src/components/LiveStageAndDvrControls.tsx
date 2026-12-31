@@ -4,6 +4,7 @@ import {
   Pause,
   RotateCcw,
   RotateCw,
+  Volume1,
   Volume2,
   VolumeX,
   Hand,
@@ -15,6 +16,9 @@ import {
   BarChart2,
   SmilePlus,
   Settings,
+  Maximize2,
+  Minimize2,
+  Radio,
 } from 'lucide-react';
 
 export interface DvrFrameEntry {
@@ -103,6 +107,7 @@ export const LiveDvrBar: React.FC<LiveDvrBarProps> = ({
   compactOffset = false,
 }) => {
   const [hoverPct, setHoverPct] = React.useState<number | null>(null);
+  const [isDragging, setIsDragging] = React.useState(false);
   const draggingRef = React.useRef(false);
 
   if (!visible && !isBehindLive && !resumePromptMs) return null;
@@ -122,19 +127,40 @@ export const LiveDvrBar: React.FC<LiveDvrBarProps> = ({
     return sliderMin + rel * (sliderMax - sliderMin);
   };
 
+  const handleSliderKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (disabled || bufferedCount === 0) return;
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      e.stopPropagation();
+      onSeekOffsetSeconds(-10);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      e.stopPropagation();
+      onSeekOffsetSeconds(10);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      e.stopPropagation();
+      onSeekTs(sliderMin);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      e.stopPropagation();
+      onGoLive();
+    }
+  };
+
   if (!visible && isBehindLive) {
     return (
       <button
         type="button"
         data-no-autohide
         onClick={onGoLive}
-        className="absolute top-14 left-3 z-30 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#09101f]/92 border border-amber-400/50 text-amber-200 text-[10px] font-bold shadow-lg cursor-pointer hover:bg-amber-500/20"
+        className="absolute top-14 left-3 z-30 flex items-center gap-2 min-h-[36px] px-3 py-1 rounded-full bg-[#09101f]/92 border border-amber-400/50 text-amber-200 text-xs font-semibold shadow-lg cursor-pointer hover:bg-amber-500/20 transition-colors"
       >
-        <History className="w-3 h-3 shrink-0" />
+        <History className="w-3.5 h-3.5 shrink-0" />
         <span className="tabular-nums">
-          {isPaused ? 'PAUSED' : 'LIVE'} · {formatBehindLabel(behindMs)}
+          {isPaused ? 'Paused' : 'Behind'} · {formatBehindLabel(behindMs)}
         </span>
-        <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9px] font-black uppercase">
+        <span className="px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-bold">
           Go Live
         </span>
       </button>
@@ -182,10 +208,11 @@ export const LiveDvrBar: React.FC<LiveDvrBarProps> = ({
           type="button"
           onClick={onTogglePause}
           disabled={disabled || bufferedCount === 0}
-          aria-label={isPaused || !isBehindLive ? 'Pause live playback' : 'Play DVR playback'}
-          className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white flex items-center justify-center shrink-0 cursor-pointer transition-transform active:scale-95"
+          aria-label={isPaused ? 'Resume playback' : 'Pause live playback'}
+          title={isPaused ? 'Resume (Space)' : 'Pause (Space)'}
+          className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white flex items-center justify-center shrink-0 cursor-pointer transition-transform active:scale-95"
         >
-          {isPaused ? <Play className="w-3 h-3 fill-current ml-0.5" /> : <Pause className="w-3 h-3 fill-current" />}
+          {isPaused ? <Play className="w-3.5 h-3.5 fill-current ml-0.5" /> : <Pause className="w-3.5 h-3.5 fill-current" />}
         </button>
 
         <button
@@ -194,12 +221,12 @@ export const LiveDvrBar: React.FC<LiveDvrBarProps> = ({
           disabled={disabled || bufferedCount === 0}
           aria-label="Rewind 10 seconds"
           title="Rewind 10s"
-          className="w-6 h-6 rounded-full bg-white/[0.08] hover:bg-white/[0.18] disabled:opacity-40 text-slate-200 flex items-center justify-center shrink-0 cursor-pointer"
+          className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.18] disabled:opacity-40 text-slate-200 flex items-center justify-center shrink-0 cursor-pointer"
         >
-          <RotateCcw className="w-3 h-3" />
+          <RotateCcw className="w-3.5 h-3.5" />
         </button>
 
-        <span className="hidden xs:inline text-[9.5px] font-semibold text-slate-300 tabular-nums shrink-0 pl-0.5">
+        <span className="hidden sm:inline text-[11px] font-semibold text-slate-200 tabular-nums shrink-0 pl-0.5">
           {bufferedCount === 0 ? '--:--' : formatOffset(positionMs)}
         </span>
 
@@ -209,13 +236,16 @@ export const LiveDvrBar: React.FC<LiveDvrBarProps> = ({
           aria-valuemin={0}
           aria-valuemax={Math.round(spanMs / 1000)}
           aria-valuenow={Math.round(positionMs / 1000)}
+          aria-valuetext={bufferedCount === 0 ? 'No buffer yet' : `${formatOffset(positionMs)} of ${formatOffset(spanMs)}`}
           tabIndex={0}
-          className={`relative flex-1 min-w-[60px] flex items-center h-5 touch-none group/dvr mx-1 ${
+          onKeyDown={handleSliderKeyDown}
+          className={`relative flex-1 min-w-[60px] flex items-center h-7 touch-none group/dvr mx-1 focus:outline-none focus-visible:ring-1 focus-visible:ring-sky-400 rounded ${
             disabled || bufferedCount === 0 ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
           }`}
           onPointerDown={(e) => {
             if (disabled || bufferedCount === 0) return;
             draggingRef.current = true;
+            setIsDragging(true);
             try {
               e.currentTarget.setPointerCapture(e.pointerId);
             } catch {}
@@ -229,6 +259,8 @@ export const LiveDvrBar: React.FC<LiveDvrBarProps> = ({
           onPointerUp={(e) => {
             if (draggingRef.current) {
               draggingRef.current = false;
+              setIsDragging(false);
+              if (e.pointerType !== 'mouse') setHoverPct(null);
               try {
                 e.currentTarget.releasePointerCapture(e.pointerId);
               } catch {}
@@ -236,6 +268,8 @@ export const LiveDvrBar: React.FC<LiveDvrBarProps> = ({
           }}
           onPointerCancel={() => {
             draggingRef.current = false;
+            setIsDragging(false);
+            setHoverPct(null);
           }}
           onMouseLeave={() => {
             if (!draggingRef.current) setHoverPct(null);
@@ -243,13 +277,13 @@ export const LiveDvrBar: React.FC<LiveDvrBarProps> = ({
         >
           {hoverPct !== null && bufferedCount > 0 && (
             <span
-              className="pointer-events-none absolute -top-6 -translate-x-1/2 px-1.5 py-0.5 rounded bg-slate-950/95 border border-white/20 text-sky-300 text-[9.5px] font-bold tabular-nums shadow-lg whitespace-nowrap"
+              className="pointer-events-none absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-slate-950/95 border border-white/20 text-sky-300 text-[10px] font-bold tabular-nums shadow-lg whitespace-nowrap"
               style={{ left: `${Math.max(8, Math.min(92, hoverPct))}%` }}
             >
               {formatOffset((hoverPct / 100) * spanMs)}
             </span>
           )}
-          <div className="w-full h-1 group-hover/dvr:h-1.5 rounded-full bg-white/20 overflow-hidden relative transition-[height]">
+          <div className="w-full h-1.5 group-hover/dvr:h-2 rounded-full bg-white/20 overflow-hidden relative transition-[height]">
             <div
               className={`h-full rounded-full ${
                 isBehindLive
@@ -273,7 +307,9 @@ export const LiveDvrBar: React.FC<LiveDvrBarProps> = ({
               })}
           </div>
           <span
-            className="pointer-events-none absolute w-2.5 h-2.5 rounded-full bg-white border border-sky-400 shadow -translate-x-1/2"
+            className={`pointer-events-none absolute w-3 h-3 rounded-full bg-white border border-sky-400 shadow -translate-x-1/2 transition-transform ${
+              isDragging ? 'scale-125' : 'scale-100'
+            }`}
             style={{ left: `${Math.max(0, Math.min(100, pct))}%` }}
           />
         </div>
@@ -284,16 +320,17 @@ export const LiveDvrBar: React.FC<LiveDvrBarProps> = ({
           disabled={disabled || !isBehindLive}
           aria-label="Forward 10 seconds"
           title="Forward 10s"
-          className="w-6 h-6 rounded-full bg-white/[0.08] hover:bg-white/[0.16] disabled:opacity-30 text-slate-200 flex items-center justify-center shrink-0 cursor-pointer"
+          className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.16] disabled:opacity-30 text-slate-200 flex items-center justify-center shrink-0 cursor-pointer"
         >
-          <RotateCw className="w-3 h-3" />
+          <RotateCw className="w-3.5 h-3.5" />
         </button>
 
         <button
           type="button"
           onClick={onCycleSpeed}
           title="Playback speed"
-          className="h-6 px-1.5 rounded-full bg-white/[0.08] hover:bg-white/[0.16] text-sky-300 text-[9.5px] font-bold tabular-nums shrink-0 cursor-pointer"
+          aria-label={`Playback speed ${playbackSpeed}x`}
+          className="h-8 px-2 rounded-full bg-white/[0.08] hover:bg-white/[0.16] text-sky-300 text-[11px] font-bold tabular-nums shrink-0 cursor-pointer whitespace-nowrap"
         >
           {playbackSpeed}x
         </button>
@@ -301,14 +338,17 @@ export const LiveDvrBar: React.FC<LiveDvrBarProps> = ({
         <button
           type="button"
           onClick={onGoLive}
-          className={`h-6 px-2 rounded-full text-[9.5px] font-black uppercase tracking-wide flex items-center gap-1 shrink-0 cursor-pointer transition ${
+          title={isBehindLive ? 'Jump to live edge' : 'At live edge'}
+          className={`h-8 px-2.5 rounded-full text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer transition whitespace-nowrap ${
             isBehindLive
               ? 'bg-rose-600 hover:bg-rose-500 text-white'
-              : 'bg-rose-500/20 text-rose-300 border border-rose-500/35'
+              : 'bg-rose-500/20 text-rose-200 border border-rose-500/35'
           }`}
         >
-          <span className={`w-1.5 h-1.5 rounded-full ${isBehindLive ? 'bg-white animate-pulse' : 'bg-rose-400'}`} />
-          <span>{isBehindLive ? `-${Math.floor(behindMs / 1000)}s` : 'LIVE'}</span>
+          <Radio className="w-3.5 h-3.5 shrink-0" />
+          <span className="tabular-nums">
+            {isBehindLive ? `-${formatOffset(behindMs)}` : 'Live'}
+          </span>
         </button>
 
         {onClose && !isBehindLive && (
@@ -354,6 +394,9 @@ export interface LiveStudentDockProps {
   onResumeSavedProgress?: () => void;
   onDismissResumePrompt?: () => void;
   onToggleMute: () => void;
+  onVolumeChange?: (volume: number) => void;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
   onToggleHand: () => void;
   onToggleChat: () => void;
   onToggleDoubts: () => void;
@@ -395,6 +438,9 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
   onResumeSavedProgress,
   onDismissResumePrompt,
   onToggleMute,
+  onVolumeChange,
+  isFullscreen = false,
+  onToggleFullscreen,
   onToggleHand,
   onToggleChat,
   onToggleDoubts,
@@ -403,15 +449,17 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
   onOpenSettings,
 }) => {
   const [hoverPct, setHoverPct] = React.useState<number | null>(null);
+  const [isDragging, setIsDragging] = React.useState(false);
   const draggingRef = React.useRef(false);
 
   const spanMs = Math.max(0, newestTs - oldestTs);
   const behindMs = Math.max(0, newestTs - cursorTs);
+  const positionMs = Math.max(0, (isBehindLive ? cursorTs : newestTs) - oldestTs);
   const sliderMin = oldestTs || 0;
   const sliderMax = Math.max(sliderMin + 1000, newestTs || 1000);
   const sliderVal = Math.max(sliderMin, Math.min(sliderMax, isBehindLive ? cursorTs : sliderMax));
   const pct = sliderMax > sliderMin ? ((sliderVal - sliderMin) / (sliderMax - sliderMin)) * 100 : 100;
-  const behindSec = Math.max(0, Math.floor(behindMs / 1000));
+  const VolumeIcon = teacherAudioMuted || teacherAudioVolume === 0 ? VolumeX : teacherAudioVolume < 0.5 ? Volume1 : Volume2;
 
   const seekFromEvent = (e: React.PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -420,8 +468,29 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
     return sliderMin + rel * (sliderMax - sliderMin);
   };
 
+  const handleSliderKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (bufferedCount === 0) return;
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      e.stopPropagation();
+      onSeekOffsetSeconds(-10);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      e.stopPropagation();
+      onSeekOffsetSeconds(10);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      e.stopPropagation();
+      onSeekTs(sliderMin);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      e.stopPropagation();
+      onGoLive();
+    }
+  };
+
   return (
-    <div className="pointer-events-auto w-full max-w-3xl rounded-2xl bg-[#080f1e]/92 border border-white/15 shadow-[0_12px_36px_rgba(0,0,0,0.55)] overflow-hidden">
+    <div className="pointer-events-auto w-full max-w-3xl rounded-2xl bg-[#080f1e]/94 border border-white/15 shadow-[0_12px_36px_rgba(0,0,0,0.55)] overflow-visible">
       {/* Compact Resume Watching prompt */}
       {dvrEnabled && resumePromptMs && resumePromptMs > 5000 && onResumeSavedProgress ? (
         <div className="px-3 py-1 bg-sky-500/20 border-b border-sky-400/30 flex items-center justify-between gap-2 text-[10.5px] text-sky-100">
@@ -451,22 +520,35 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
         </div>
       ) : null}
 
-      {/* Integrated YouTube-Style Timeline / DVR Scrubber */}
+      {/* Integrated Timeline / DVR Scrubber */}
       {dvrEnabled ? (
-        <div className="px-3 pt-1.5 pb-0.5 flex items-center gap-2">
+        <div className="px-3 pt-2 pb-0.5 flex items-center gap-2.5">
+          <span className="hidden sm:inline text-[11px] font-medium text-slate-300 tabular-nums shrink-0">
+            {bufferedCount === 0 ? '--:--' : formatOffset(positionMs)}
+          </span>
+
           <div
             role="slider"
             aria-label="Live class timeline"
             aria-valuemin={0}
             aria-valuemax={Math.round(spanMs / 1000)}
-            aria-valuenow={Math.round((isBehindLive ? cursorTs - sliderMin : spanMs) / 1000)}
+            aria-valuenow={Math.round(positionMs / 1000)}
+            aria-valuetext={
+              bufferedCount === 0
+                ? 'Timeline loading'
+                : isBehindLive
+                ? `${formatBehindLabel(behindMs)}`
+                : 'Watching live'
+            }
             tabIndex={0}
-            className={`relative flex-1 min-w-[60px] flex items-center h-4 touch-none group/bar ${
+            onKeyDown={handleSliderKeyDown}
+            className={`relative flex-1 min-w-[60px] flex items-center h-6 touch-none group/bar focus:outline-none focus-visible:ring-1 focus-visible:ring-sky-400 rounded ${
               bufferedCount === 0 ? 'opacity-45 cursor-not-allowed' : 'cursor-pointer'
             }`}
             onPointerDown={(e) => {
               if (bufferedCount === 0) return;
               draggingRef.current = true;
+              setIsDragging(true);
               try {
                 e.currentTarget.setPointerCapture(e.pointerId);
               } catch {}
@@ -480,6 +562,8 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
             onPointerUp={(e) => {
               if (draggingRef.current) {
                 draggingRef.current = false;
+                setIsDragging(false);
+                if (e.pointerType !== 'mouse') setHoverPct(null);
                 try {
                   e.currentTarget.releasePointerCapture(e.pointerId);
                 } catch {}
@@ -487,6 +571,8 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
             }}
             onPointerCancel={() => {
               draggingRef.current = false;
+              setIsDragging(false);
+              setHoverPct(null);
             }}
             onMouseLeave={() => {
               if (!draggingRef.current) setHoverPct(null);
@@ -494,13 +580,13 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
           >
             {hoverPct !== null && bufferedCount > 0 ? (
               <span
-                className="pointer-events-none absolute -top-6 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[#050912] border border-white/20 text-sky-300 text-[9.5px] font-bold tabular-nums shadow-lg whitespace-nowrap"
+                className="pointer-events-none absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded bg-[#050912] border border-white/20 text-sky-300 text-[10px] font-bold tabular-nums shadow-lg whitespace-nowrap"
                 style={{ left: `${Math.max(8, Math.min(92, hoverPct))}%` }}
               >
                 {formatOffset((hoverPct / 100) * spanMs)}
               </span>
             ) : null}
-            <div className="w-full h-1 group-hover/bar:h-1.5 rounded-full bg-white/20 overflow-hidden relative transition-[height]">
+            <div className="w-full h-1.5 group-hover/bar:h-2 rounded-full bg-white/20 overflow-hidden relative transition-[height]">
               <div
                 className={`h-full rounded-full ${
                   isBehindLive
@@ -530,7 +616,9 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
                 })}
             </div>
             <span
-              className={`pointer-events-none absolute w-2.5 h-2.5 rounded-full shadow -translate-x-1/2 ${
+              className={`pointer-events-none absolute w-3 h-3 rounded-full shadow -translate-x-1/2 transition-transform ${
+                isDragging ? 'scale-125' : 'scale-100'
+              } ${
                 isBehindLive ? 'bg-amber-300 border border-slate-900' : 'bg-rose-500 border border-white'
               }`}
               style={{ left: `${Math.max(0, Math.min(100, pct))}%` }}
@@ -540,27 +628,25 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
           <button
             type="button"
             onClick={onGoLive}
-            title={isBehindLive ? 'Jump to Live' : 'Watching Live'}
-            className={`h-5 px-2 rounded-full text-[9.5px] font-black uppercase tracking-wide flex items-center gap-1 shrink-0 cursor-pointer active:scale-95 transition-transform ${
+            title={isBehindLive ? 'Jump to live broadcast' : 'Watching live'}
+            className={`h-6 px-2.5 rounded-full text-[10.5px] font-bold flex items-center gap-1 shrink-0 cursor-pointer active:scale-95 transition-transform whitespace-nowrap ${
               isBehindLive
                 ? 'bg-amber-400 hover:bg-amber-300 text-slate-950'
                 : 'bg-rose-600/95 text-white'
             }`}
           >
-            <span
-              className={`w-1.5 h-1.5 rounded-full ${
-                isBehindLive ? 'bg-slate-950' : 'bg-white animate-pulse'
-              }`}
-            />
-            <span>{isBehindLive ? `-${behindSec >= 60 ? `${Math.floor(behindSec / 60)}m` : `${behindSec}s`} LIVE` : 'LIVE'}</span>
+            <Radio className="w-3 h-3 shrink-0" />
+            <span className="tabular-nums">
+              {isBehindLive ? `Go Live · -${formatOffset(behindMs)}` : 'Live'}
+            </span>
           </button>
         </div>
       ) : null}
 
-      {/* Ultra-simple Single-Row Controls */}
-      <div className="px-2 sm:px-3 py-1.5 flex items-center justify-between gap-1 sm:gap-2">
-        {/* Left: Playback + Audio */}
-        <div className="flex items-center gap-1 min-w-0">
+      {/* Clean Single-Row Controls */}
+      <div className="px-2 sm:px-3 py-1.5 flex items-center justify-between gap-1 sm:gap-2 overflow-x-auto sm:overflow-visible scrollbar-none">
+        {/* Left: Playback + Audio + Speed */}
+        <div className="flex items-center gap-1 shrink-0">
           {dvrEnabled ? (
             <>
               <button
@@ -569,7 +655,7 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
                 disabled={bufferedCount === 0}
                 aria-label={isPaused ? 'Play' : 'Pause'}
                 title={isPaused ? 'Play (Space)' : 'Pause (Space)'}
-                className="w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-white/12 hover:bg-white/22 disabled:opacity-40 text-white flex items-center justify-center shrink-0 active:scale-90 transition-transform cursor-pointer"
+                className="w-9 h-9 rounded-full bg-white/12 hover:bg-white/22 disabled:opacity-40 text-white flex items-center justify-center shrink-0 active:scale-90 transition-transform cursor-pointer"
               >
                 {isPaused ? <Play className="w-4 h-4 fill-current ml-0.5" /> : <Pause className="w-4 h-4 fill-current" />}
               </button>
@@ -580,9 +666,10 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
                 disabled={bufferedCount === 0}
                 aria-label="Rewind 10 seconds"
                 title="Rewind 10s (J / ←)"
-                className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.18] disabled:opacity-35 text-slate-100 flex items-center justify-center shrink-0 active:scale-90 transition-transform cursor-pointer"
+                className="w-9 h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.18] disabled:opacity-35 text-slate-100 flex items-center justify-center shrink-0 active:scale-90 transition-transform cursor-pointer relative"
               >
-                <RotateCcw className="w-3.5 h-3.5" />
+                <RotateCcw className="w-4 h-4" />
+                <span className="sr-only">Back 10s</span>
               </button>
 
               <button
@@ -591,51 +678,71 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
                 disabled={!isBehindLive}
                 aria-label="Forward 10 seconds"
                 title="Forward 10s (L / →)"
-                className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.18] disabled:opacity-30 text-slate-100 flex items-center justify-center shrink-0 active:scale-90 transition-transform cursor-pointer"
+                className="w-9 h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.18] disabled:opacity-30 text-slate-100 flex items-center justify-center shrink-0 active:scale-90 transition-transform cursor-pointer"
               >
-                <RotateCw className="w-3.5 h-3.5" />
+                <RotateCw className="w-4 h-4" />
               </button>
             </>
           ) : null}
 
-          <button
-            type="button"
-            onClick={onToggleMute}
-            aria-label={teacherAudioMuted ? 'Unmute sound' : 'Mute sound'}
-            title={teacherAudioMuted ? 'Unmute (M)' : 'Mute (M)'}
-            className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center shrink-0 active:scale-90 transition-transform cursor-pointer ${
-              teacherAudioMuted || teacherAudioVolume === 0
-                ? 'bg-rose-500/25 border border-rose-400/45 text-rose-300'
-                : 'bg-white/10 hover:bg-white/20 text-white'
-            }`}
-          >
-            {teacherAudioMuted || teacherAudioVolume === 0 ? (
-              <VolumeX className="w-4 h-4" />
-            ) : (
-              <Volume2 className="w-4 h-4" />
-            )}
-          </button>
+          <div className="relative flex items-center group/livevol shrink-0">
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-label={teacherAudioMuted ? 'Unmute sound' : 'Mute sound'}
+              title={teacherAudioMuted ? 'Unmute (M)' : 'Mute (M)'}
+              className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 active:scale-90 transition-transform cursor-pointer ${
+                teacherAudioMuted || teacherAudioVolume === 0
+                  ? 'bg-rose-500/25 border border-rose-400/45 text-rose-300'
+                  : 'bg-white/10 hover:bg-white/20 text-white'
+              }`}
+            >
+              <VolumeIcon className="w-4 h-4" />
+            </button>
+            {onVolumeChange ? (
+              <div className="hidden sm:block absolute bottom-full left-1/2 -translate-x-1/2 pb-2 opacity-0 pointer-events-none group-hover/livevol:opacity-100 group-hover/livevol:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto transition-opacity duration-150 z-40">
+                <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-[#080f1e]/96 border border-white/15 shadow-2xl">
+                  <input
+                    type="range"
+                    aria-label="Class audio volume"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={teacherAudioMuted ? 0 : teacherAudioVolume}
+                    onChange={(e) => onVolumeChange(Number(e.target.value))}
+                    className="w-24 accent-sky-400 cursor-pointer"
+                  />
+                  <span className="text-[10.5px] font-semibold tabular-nums text-slate-200 w-8 text-right">
+                    {teacherAudioMuted ? '0%' : `${Math.round(teacherAudioVolume * 100)}%`}
+                  </span>
+                </div>
+              </div>
+            ) : null}
+          </div>
 
           {dvrEnabled ? (
             <button
               type="button"
               onClick={onCycleSpeed}
-              title="Playback speed"
-              className="hidden sm:flex h-8 px-2 rounded-full bg-white/[0.08] hover:bg-white/[0.18] text-sky-300 text-[10.5px] font-bold tabular-nums items-center shrink-0 active:scale-90 transition-transform cursor-pointer"
+              title="Playback speed (< / >)"
+              aria-label={`Playback speed ${playbackSpeed}x`}
+              className={`${
+                isBehindLive ? 'flex' : 'hidden sm:flex'
+              } h-9 px-2.5 rounded-full bg-white/[0.08] hover:bg-white/[0.18] text-sky-300 text-xs font-bold tabular-nums items-center shrink-0 active:scale-90 transition-transform cursor-pointer whitespace-nowrap`}
             >
               {playbackSpeed}x
             </button>
           ) : null}
         </div>
 
-        {/* Right: Hand, Chat, Doubts, Poll, React, Settings */}
+        {/* Right: Hand, Chat, Doubts, Poll, React, Settings, Fullscreen */}
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={onToggleHand}
             aria-label={isHandRaised ? 'Lower hand' : 'Raise hand'}
             title={isHandRaised ? 'Lower hand' : 'Raise hand'}
-            className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center active:scale-90 transition-transform cursor-pointer ${
+            className={`w-9 h-9 rounded-full flex items-center justify-center active:scale-90 transition-transform cursor-pointer shrink-0 ${
               isHandRaised
                 ? 'bg-amber-400 text-slate-950 shadow'
                 : 'bg-white/10 hover:bg-white/20 text-white'
@@ -649,7 +756,7 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
             onClick={onToggleChat}
             aria-label="Open live chat"
             title="Live Chat (C)"
-            className={`relative h-8 sm:h-9 px-2.5 rounded-full flex items-center gap-1 text-xs font-semibold active:scale-90 transition-transform cursor-pointer ${
+            className={`relative h-9 px-2.5 rounded-full flex items-center gap-1 text-xs font-semibold active:scale-90 transition-transform cursor-pointer shrink-0 whitespace-nowrap ${
               activeDrawer === 'chat' && !chatMinimized
                 ? 'bg-blue-600 text-white shadow'
                 : 'bg-white/10 hover:bg-white/20 text-white'
@@ -658,7 +765,7 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
             <MessageSquare className="w-4 h-4" />
             <span className="hidden md:inline">Chat</span>
             {unreadChatCount > 0 ? (
-              <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold flex items-center justify-center">
+              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-white text-[9.5px] font-bold flex items-center justify-center tabular-nums">
                 {unreadChatCount > 99 ? '99+' : unreadChatCount}
               </span>
             ) : null}
@@ -669,7 +776,7 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
             onClick={onToggleDoubts}
             aria-label="Open doubts"
             title="Doubts"
-            className={`relative h-8 sm:h-9 px-2.5 rounded-full flex items-center gap-1 text-xs font-semibold active:scale-90 transition-transform cursor-pointer ${
+            className={`relative h-9 px-2.5 rounded-full flex items-center gap-1 text-xs font-semibold active:scale-90 transition-transform cursor-pointer shrink-0 whitespace-nowrap ${
               activeDrawer === 'qa'
                 ? 'bg-blue-600 text-white shadow'
                 : 'bg-white/10 hover:bg-white/20 text-white'
@@ -678,7 +785,7 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
             <HelpCircle className="w-4 h-4" />
             <span className="hidden md:inline">Doubts</span>
             {pendingQuestionsCount > 0 ? (
-              <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-amber-400 text-slate-950 text-[9px] font-bold flex items-center justify-center">
+              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-amber-400 text-slate-950 text-[9.5px] font-bold flex items-center justify-center tabular-nums">
                 {pendingQuestionsCount > 99 ? '99+' : pendingQuestionsCount}
               </span>
             ) : null}
@@ -689,7 +796,7 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
             onClick={onTogglePolls}
             aria-label="Open polls"
             title="Live Polls"
-            className={`relative h-8 sm:h-9 px-2.5 rounded-full flex items-center gap-1 text-xs font-semibold active:scale-90 transition-transform cursor-pointer ${
+            className={`relative h-9 px-2.5 rounded-full flex items-center gap-1 text-xs font-semibold active:scale-90 transition-transform cursor-pointer shrink-0 whitespace-nowrap ${
               activeDrawer === 'polls'
                 ? 'bg-indigo-600 text-white shadow'
                 : activePollsCount > 0
@@ -700,7 +807,7 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
             <BarChart2 className="w-4 h-4" />
             <span className="hidden md:inline">Poll</span>
             {activePollsCount > 0 ? (
-              <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-emerald-400 text-slate-950 text-[9px] font-black flex items-center justify-center animate-pulse">
+              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-emerald-400 text-slate-950 text-[9.5px] font-black flex items-center justify-center tabular-nums">
                 {activePollsCount}
               </span>
             ) : null}
@@ -711,7 +818,7 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
             onClick={onOpenReactions}
             aria-label="Send reaction"
             title={reactionsEnabled ? 'Reactions' : 'Reactions paused'}
-            className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center active:scale-90 transition-transform cursor-pointer ${
+            className={`w-9 h-9 rounded-full flex items-center justify-center active:scale-90 transition-transform cursor-pointer shrink-0 ${
               reactionsEnabled
                 ? 'bg-white/10 hover:bg-white/20 text-white'
                 : 'bg-white/[0.04] text-slate-500 border border-white/10'
@@ -724,11 +831,23 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
             type="button"
             onClick={onOpenSettings}
             aria-label="Settings"
-            title="Quality & Speed Settings"
-            className="w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center active:scale-90 transition-transform cursor-pointer"
+            title="Quality & Audio Settings"
+            className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center active:scale-90 transition-transform cursor-pointer shrink-0"
           >
             <Settings className="w-4 h-4" />
           </button>
+
+          {onToggleFullscreen ? (
+            <button
+              type="button"
+              onClick={onToggleFullscreen}
+              aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+              title={isFullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
+              className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center active:scale-90 transition-transform cursor-pointer shrink-0"
+            >
+              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+            </button>
+          ) : null}
         </div>
       </div>
     </div>

@@ -13,6 +13,7 @@ import {
 } from 'firebase/firestore';
 import { db } from './lib/firebase';
 import { matchesStudentClass, mergeLiveClassLists, normalizeClassLevel, SUBJECTS } from './lib/constants';
+import { startAutomaticBackupLoop } from './lib/autoBackup';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider, useTheme } from './context/ThemeContext';
 import { Navbar } from './components/Navbar';
@@ -692,10 +693,30 @@ function MainApp() {
         );
       } catch {}
     };
-    const mergeLiveLists = (fsList: LiveClass[], srvList: LiveClass[]): LiveClass[] =>
-      mergeLiveClassLists(fsList, srvList).filter(
-        (item) => !deletedLiveClassIdsRef.current.has(String(item.id))
-      );
+    const mergeLiveLists = (fsList: LiveClass[], srvList: LiveClass[]): LiveClass[] => {
+      let endedSet = new Set<string>();
+      try {
+        const rawEnded = localStorage.getItem('edunova_ended_class_ids_v1');
+        if (rawEnded) {
+          const parsed = JSON.parse(rawEnded);
+          if (Array.isArray(parsed)) endedSet = new Set(parsed.map(String));
+        }
+      } catch {}
+      return mergeLiveClassLists(fsList, srvList)
+        .filter((item) => !deletedLiveClassIdsRef.current.has(String(item.id)))
+        .map((item) => {
+          if (
+            endedSet.has(String(item.id)) &&
+            (item.status === 'LIVE' || item.status === 'SCHEDULED')
+          ) {
+            return {
+              ...item,
+              status: (item.recordingUrl ? 'AVAILABLE' : 'ENDED') as LiveClass['status'],
+            };
+          }
+          return item;
+        });
+    };
 
     const syncLiveClassesFromServer = async () => {
       try {
@@ -727,9 +748,10 @@ function MainApp() {
     void syncLibraryFromServer();
     void syncLiveClassesFromServer();
 
+    const stopAutoBackup = startAutomaticBackupLoop();
     const syncTimer = setInterval(syncDoubtsFromServer, 12000);
     const libSyncTimer = setInterval(syncLibraryFromServer, 8000);
-    const liveSyncTimer = setInterval(syncLiveClassesFromServer, 20000);
+    const liveSyncTimer = setInterval(syncLiveClassesFromServer, 8000);
 
     const liveUnsub = onSnapshot(
       collection(db, 'liveClasses'),
@@ -748,6 +770,7 @@ function MainApp() {
 
     return () => {
       cancelledSync = true;
+      stopAutoBackup();
       clearInterval(syncTimer);
       clearInterval(libSyncTimer);
       clearInterval(liveSyncTimer);

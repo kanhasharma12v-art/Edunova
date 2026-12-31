@@ -21,6 +21,7 @@ import { db, auth } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { ALL_CLASS_LEVELS, ManagedSubject, publishManagedSubjects } from '../lib/subjectsStore';
 import { LiveClass } from '../types';
+import { getLocalAutoBackupMeta, runLocalAutoBackup } from '../lib/autoBackup';
 
 interface AggregatedReport {
   id: string;
@@ -74,6 +75,17 @@ export const AdminPlatformControlsPanel: React.FC = () => {
   const [blockingId, setBlockingId] = useState<string | null>(null);
 
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [backupStatus, setBackupStatus] = useState<{
+    lastBackupAt: string | null;
+    snapshotCount: number;
+    retentionCount: number;
+  } | null>(null);
+  const [backupSnapshots, setBackupSnapshots] = useState<
+    Array<{ id: string; createdAt: string; files: string[]; totalBytes: number }>
+  >([]);
+  const [localBackupAt, setLocalBackupAt] = useState<string | null>(() => getLocalAutoBackupMeta()?.savedAt || null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [restoringSnapId, setRestoringSnapId] = useState<string | null>(null);
 
   const flash = (type: 'ok' | 'err', text: string) => {
     setNotice({ type, text });
@@ -148,6 +160,16 @@ export const AdminPlatformControlsPanel: React.FC = () => {
       }
     }
     setLoadingReports(false);
+
+    try {
+      const bRes = await fetch('/api/ops/backups', { headers: authHeaders, cache: 'no-store' });
+      if (bRes.ok) {
+        const bData = await bRes.json().catch(() => ({}));
+        if (bData?.status) setBackupStatus(bData.status);
+        if (Array.isArray(bData?.snapshots)) setBackupSnapshots(bData.snapshots);
+      }
+    } catch {}
+    setLocalBackupAt(getLocalAutoBackupMeta()?.savedAt || null);
   }, [token]);
 
   useEffect(() => {
@@ -739,6 +761,115 @@ export const AdminPlatformControlsPanel: React.FC = () => {
                     </button>
                   )}
                 </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* 4. Automatic Backup & Recovery */}
+      <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+              <RefreshCw className="w-4 h-4 text-emerald-600" /> Auto-Backup &amp; Recovery
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              All classes, recordings, subjects, chapters, student names, and tests are backed up automatically on changes and every hour.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={backupBusy}
+            onClick={async () => {
+              setBackupBusy(true);
+              try {
+                const localMeta = await runLocalAutoBackup();
+                if (localMeta?.savedAt) setLocalBackupAt(localMeta.savedAt);
+                const res = await fetch('/api/ops/backups/run', {
+                  method: 'POST',
+                  headers: authHeaders,
+                });
+                if (!res.ok) throw new Error('Backup failed.');
+                await new Promise((r) => setTimeout(r, 400));
+                const listRes = await fetch('/api/ops/backups', { headers: authHeaders, cache: 'no-store' });
+                if (listRes.ok) {
+                  const bData = await listRes.json().catch(() => ({}));
+                  if (bData?.status) setBackupStatus(bData.status);
+                  if (Array.isArray(bData?.snapshots)) setBackupSnapshots(bData.snapshots);
+                }
+                flash('ok', 'Full backup snapshot saved.');
+              } catch (err: any) {
+                flash('err', err?.message || 'Backup could not complete.');
+              } finally {
+                setBackupBusy(false);
+              }
+            }}
+            className="h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+          >
+            {backupBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+            <span>Backup Now</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
+          <span>
+            Server snapshots: <strong className="tabular-nums">{backupStatus?.snapshotCount ?? backupSnapshots.length}</strong>
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>
+            Last server backup:{' '}
+            <strong className="tabular-nums">
+              {backupStatus?.lastBackupAt ? new Date(backupStatus.lastBackupAt).toLocaleString() : 'Active'}
+            </strong>
+          </span>
+          {localBackupAt && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>
+                Browser backup: <strong className="tabular-nums">{new Date(localBackupAt).toLocaleTimeString()}</strong>
+              </span>
+            </>
+          )}
+        </div>
+
+        {backupSnapshots.length > 0 && (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-52 overflow-y-auto">
+            {backupSnapshots.slice(0, 6).map((snap) => (
+              <div key={snap.id} className="py-2 flex items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  <p className="font-semibold text-slate-900 dark:text-white truncate tabular-nums">
+                    {snap.createdAt ? new Date(snap.createdAt).toLocaleString() : snap.id}
+                  </p>
+                  <p className="text-[11px] text-slate-500 tabular-nums">
+                    {snap.files.length} files · {Math.max(1, Math.round(snap.totalBytes / 1024))} KB
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={restoringSnapId === snap.id}
+                  onClick={async () => {
+                    setRestoringSnapId(snap.id);
+                    try {
+                      const res = await fetch('/api/ops/backups/restore', {
+                        method: 'POST',
+                        headers: authHeaders,
+                        body: JSON.stringify({ snapshotId: snap.id }),
+                      });
+                      const data = await res.json().catch(() => ({}));
+                      if (!res.ok) throw new Error(data?.error || 'Restore failed.');
+                      flash('ok', `Restored ${data.restoredFiles?.length || 0} files from backup.`);
+                      void loadAll();
+                    } catch (err: any) {
+                      flash('err', err?.message || 'Could not restore snapshot.');
+                    } finally {
+                      setRestoringSnapId(null);
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-[11px] font-bold cursor-pointer shrink-0 disabled:opacity-50"
+                >
+                  {restoringSnapId === snap.id ? 'Restoring...' : 'Restore'}
+                </button>
               </div>
             ))}
           </div>
