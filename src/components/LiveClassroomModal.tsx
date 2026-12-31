@@ -458,6 +458,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const audioCtxResumeFnRef = useRef<(() => void) | null>(null);
   const recImgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const recBgCacheRef = useRef<{ canvas: HTMLCanvasElement; key: string } | null>(null);
+  const recTopBarCacheRef = useRef<{ canvas: HTMLCanvasElement; key: string } | null>(null);
+  const recDockCacheRef = useRef<{ canvas: HTMLCanvasElement; key: string } | null>(null);
   const liveModeRef = useRef<TeachingMode>('camera');
   const liveLocalStreamRef = useRef<MediaStream | null>(null);
   const liveScreenStreamRef = useRef<MediaStream | null>(null);
@@ -523,6 +525,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
   // Exit notices (replaces window.alert)
   const [exitNotice, setExitNotice] = useState<{ title: string; body: string } | null>(null);
+  const [recordingAudioBlocked, setRecordingAudioBlocked] = useState<boolean>(false);
 
   // Toast / inline banners
   const [toast, setToast] = useState<{ id: number; text: string; tone?: 'info' | 'warn' | 'success' | 'error' } | null>(null);
@@ -862,6 +865,12 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             set.add(liveClass.id);
             localStorage.setItem('edunova_ended_class_ids_v1', JSON.stringify(Array.from(set).slice(-300)));
           } catch {}
+          if (!isTeacher) {
+            setExitNotice({
+              title: 'Class Has Ended',
+              body: 'The instructor ended this live classroom session. Recordings and notes will appear in the post-class hub.',
+            });
+          }
         }
         setClassroomData((prev) => ({ ...prev, ...signal.payload }));
       } else if (signal.type === 'poll_updated' && signal.payload?.poll?.id) {
@@ -1173,7 +1182,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             setFloatingReactions([]);
           }
           setClassroomData(data);
-          if (data.status === 'ENDED' && !isTeacher) {
+          if ((data.status === 'ENDED' || data.status === 'CANCELLED') && !isTeacher) {
+            try {
+              const rawEnded = localStorage.getItem('edunova_ended_class_ids_v1');
+              const set = new Set<string>(rawEnded ? JSON.parse(rawEnded) : []);
+              set.add(liveClass.id);
+              localStorage.setItem('edunova_ended_class_ids_v1', JSON.stringify(Array.from(set).slice(-300)));
+            } catch {}
             setExitNotice({
               title: 'Class Has Ended',
               body: 'The instructor ended this live classroom session. Recordings and notes will appear in the post-class hub.',
@@ -4350,21 +4365,80 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
     const camVideo = document.createElement('video');
     camVideo.muted = true;
+    camVideo.autoplay = true;
     camVideo.playsInline = true;
     const screenVideo = document.createElement('video');
     screenVideo.muted = true;
+    screenVideo.autoplay = true;
     screenVideo.playsInline = true;
 
     let currentCamTrackId = '';
     let currentScreenTrackId = '';
+    let lastDomCamScanMs = 0;
+    let cachedDomCamEl: HTMLVideoElement | null = null;
 
-    const roundPath = (x: number, y: number, rw: number, rh: number, rad: number) => {
-      if (!ctx) return;
-      ctx.beginPath();
-      if (typeof (ctx as any).roundRect === 'function') {
-        (ctx as any).roundRect(x, y, rw, rh, rad);
+    const findBestLocalCamVideoEl = (camTrack?: MediaStreamTrack): HTMLVideoElement | null => {
+      // Reuse cached live DOM video if still mounted & decoding
+      if (
+        cachedDomCamEl &&
+        cachedDomCamEl.isConnected &&
+        cachedDomCamEl.readyState >= 2 &&
+        cachedDomCamEl.videoWidth > 0 &&
+        !cachedDomCamEl.paused
+      ) {
+        return cachedDomCamEl;
+      }
+      const now = Date.now();
+      if (now - lastDomCamScanMs > 400) {
+        lastDomCamScanMs = now;
+        cachedDomCamEl = null;
+        try {
+          const videos = Array.from(document.querySelectorAll('video')) as HTMLVideoElement[];
+          // 1. Exact track match on any playing on-screen video element
+          if (camTrack) {
+            const exact = videos.find((v) => {
+              const ms = v.srcObject as MediaStream | null;
+              return (
+                v !== camVideo &&
+                v !== screenVideo &&
+                ms?.getVideoTracks?.().some((t) => t.id === camTrack.id) &&
+                v.readyState >= 2 &&
+                v.videoWidth > 0
+              );
+            });
+            if (exact) cachedDomCamEl = exact;
+          }
+          // 2. LiveKit local participant camera tile
+          if (!cachedDomCamEl) {
+            const lkLocal = videos.find(
+              (v) =>
+                v !== camVideo &&
+                v !== screenVideo &&
+                Boolean(v.closest('[data-lk-local-participant="true"]')) &&
+                v.readyState >= 2 &&
+                v.videoWidth > 0
+            );
+            if (lkLocal) cachedDomCamEl = lkLocal;
+          }
+        } catch {
+          // ignore DOM query errors
+        }
+      }
+      if (cachedDomCamEl && cachedDomCamEl.readyState >= 2 && cachedDomCamEl.videoWidth > 0) {
+        return cachedDomCamEl;
+      }
+      if (camVideo.readyState >= 2 && camVideo.videoWidth > 0) {
+        return camVideo;
+      }
+      return null;
+    };
+
+    const roundPath = (targetCtx: CanvasRenderingContext2D, x: number, y: number, rw: number, rh: number, rad: number) => {
+      targetCtx.beginPath();
+      if (typeof (targetCtx as any).roundRect === 'function') {
+        (targetCtx as any).roundRect(x, y, rw, rh, rad);
       } else {
-        ctx.rect(x, y, rw, rh);
+        targetCtx.rect(x, y, rw, rh);
       }
     };
 
@@ -4372,10 +4446,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       if (!ctx) return;
       const vw = vid.videoWidth;
       const vh = vid.videoHeight;
-      if (!vw || !vh) {
-        ctx.drawImage(vid, dx, dy, dw, dh);
-        return;
-      }
+      if (!vw || !vh) return;
       const targetRatio = dw / dh;
       const vidRatio = vw / vh;
       let sx = 0;
@@ -4404,21 +4475,34 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         ?.getTrackPublication(Track.Source.Camera)
         ?.track?.mediaStreamTrack;
       const camTrack =
-        camStream?.getVideoTracks().find((t) => t.readyState === 'live') ||
-        (lkCamTrack && lkCamTrack.readyState === 'live' ? lkCamTrack : undefined);
+        (lkCamTrack && lkCamTrack.readyState === 'live' && lkCamTrack.enabled ? lkCamTrack : undefined) ||
+        camStream?.getVideoTracks().find((t) => t.readyState === 'live' && t.enabled) ||
+        (lkCamTrack && lkCamTrack.readyState === 'live' ? lkCamTrack : undefined) ||
+        camStream?.getVideoTracks().find((t) => t.readyState === 'live');
       if (camTrack && camTrack.id !== currentCamTrackId) {
         currentCamTrackId = camTrack.id;
         camVideo.srcObject = new MediaStream([camTrack]);
+        camVideo.play().catch(() => {});
+      } else if (camTrack && camVideo.paused && camVideo.srcObject) {
         camVideo.play().catch(() => {});
       } else if (!camTrack && currentCamTrackId) {
         currentCamTrackId = '';
         camVideo.srcObject = null;
       }
+      const activeCamVideoEl = findBestLocalCamVideoEl(camTrack);
+      const isCamLiveAndVisible = Boolean(
+        activeCamVideoEl &&
+          ((camTrack && camTrack.readyState === 'live' && camTrack.enabled && !camTrack.muted) ||
+            liveCamEnabledRef.current)
+      );
+
       const scrStream = liveScreenStreamRef.current;
       const scrTrack = scrStream?.getVideoTracks().find((t) => t.readyState === 'live');
       if (scrTrack && scrTrack.id !== currentScreenTrackId) {
         currentScreenTrackId = scrTrack.id;
         screenVideo.srcObject = new MediaStream([scrTrack]);
+        screenVideo.play().catch(() => {});
+      } else if (scrTrack && screenVideo.paused && screenVideo.srcObject) {
         screenVideo.play().catch(() => {});
       }
 
@@ -4562,7 +4646,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           ctx.fillStyle = 'rgba(254, 243, 199, 0.92)';
           ctx.strokeStyle = 'rgba(217, 119, 6, 0.85)';
           ctx.lineWidth = 2;
-          roundPath(0, 0, rLen, rH, 6);
+          roundPath(ctx, 0, 0, rLen, rH, 6);
           ctx.fill();
           ctx.stroke();
           ctx.strokeStyle = '#78350f';
@@ -4618,7 +4702,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           const by = Math.max(66, Math.min(h - 140, ty));
           ctx.save();
           ctx.fillStyle = ov.timer.alarmActive ? 'rgba(190, 18, 60, 0.94)' : 'rgba(15, 23, 42, 0.94)';
-          roundPath(bx, by, 152, 54, 14);
+          roundPath(ctx, bx, by, 152, 54, 14);
           ctx.fill();
           ctx.strokeStyle = ov.timer.running ? 'rgba(52, 211, 153, 0.65)' : 'rgba(255,255,255,0.22)';
           ctx.lineWidth = 1.5;
@@ -4636,7 +4720,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           const cy0 = Math.max(66, Math.min(h - 210, (ov.calculator.yPct / 100) * h));
           ctx.save();
           ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-          roundPath(cx0, cy0, 220, 118, 16);
+          roundPath(ctx, cx0, cy0, 220, 118, 16);
           ctx.fill();
           ctx.strokeStyle = 'rgba(34, 211, 238, 0.5)';
           ctx.lineWidth = 1.5;
@@ -4645,7 +4729,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           ctx.font = '700 10px system-ui, sans-serif';
           ctx.fillText(`CALCULATOR · ${ov.calculator.tab.toUpperCase()} (${ov.calculator.angleMode})`, cx0 + 14, cy0 + 22);
           ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
-          roundPath(cx0 + 12, cy0 + 32, 196, 72, 10);
+          roundPath(ctx, cx0 + 12, cy0 + 32, 196, 72, 10);
           ctx.fill();
           ctx.fillStyle = '#94a3b8';
           ctx.font = '600 12px ui-monospace, monospace';
@@ -4656,18 +4740,20 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           ctx.restore();
         }
 
-        // 5. Teacher active cursor / laser / eraser ring
+        // 5. Teacher active cursor / laser / eraser ring (fast translucent halo, zero expensive shadowBlur)
         if (tp && typeof tp.cursorX === 'number' && typeof tp.cursorY === 'number') {
           const cx = tp.cursorX * w;
           const cy = tp.cursorY * h;
           ctx.save();
           if (tp.activeTool === 'laser') {
-            ctx.fillStyle = 'rgba(244, 63, 94, 0.28)';
+            ctx.fillStyle = 'rgba(244, 63, 94, 0.16)';
             ctx.beginPath();
-            ctx.arc(cx, cy, 16, 0, Math.PI * 2);
+            ctx.arc(cx, cy, 22, 0, Math.PI * 2);
             ctx.fill();
-            ctx.shadowColor = '#f43f5e';
-            ctx.shadowBlur = 16;
+            ctx.fillStyle = 'rgba(244, 63, 94, 0.34)';
+            ctx.beginPath();
+            ctx.arc(cx, cy, 14, 0, Math.PI * 2);
+            ctx.fill();
             ctx.fillStyle = '#f43f5e';
             ctx.beginPath();
             ctx.arc(cx, cy, 7, 0, Math.PI * 2);
@@ -4687,11 +4773,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             ctx.stroke();
             ctx.setLineDash([]);
           } else {
-            ctx.shadowColor = 'rgba(0,0,0,0.45)';
-            ctx.shadowBlur = 10;
+            ctx.fillStyle = 'rgba(0,0,0,0.28)';
+            ctx.beginPath();
+            ctx.arc(cx, cy, tp.cursorDown ? 11 : 9, 0, Math.PI * 2);
+            ctx.fill();
             if (tp.cursorDown) {
               ctx.strokeStyle = 'rgba(255,255,255,0.65)';
-              ctx.lineWidth = 3;
+              ctx.lineWidth = 2.5;
               ctx.beginPath();
               ctx.arc(cx, cy, 11, 0, Math.PI * 2);
               ctx.stroke();
@@ -4707,215 +4795,214 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           ctx.restore();
         }
 
-        // 6. 1:1 TOP SMARTBOARD BAR (Page X / Y, + Add, Saved | Zoom %, View, Send Notes, More)
+        // 6. CACHED 1:1 TOP SMARTBOARD BAR (redraws only when page/zoom/save state changes)
         if (!tp?.focusZenMode) {
-          ctx.save();
-          const barY = 12;
-          const barH = 38;
           const pIdx = (comp?.pageIndex ?? tp?.activePageIndex ?? 0) + 1;
           const pTot = Math.max(1, comp?.totalPages ?? tp?.totalPages ?? 1);
           const sState = comp?.saveState || tp?.saveState || 'saved';
           const zPct = Math.round(wbZoom * 100);
+          const topKey = `${w}:${pIdx}:${pTot}:${sState}:${zPct}:${tp?.viewMode ? 1 : 0}`;
+          if (!recTopBarCacheRef.current || recTopBarCacheRef.current.key !== topKey) {
+            const tCan = recTopBarCacheRef.current?.canvas || document.createElement('canvas');
+            tCan.width = w;
+            tCan.height = 58;
+            const tCtx = tCan.getContext('2d');
+            if (tCtx) {
+              tCtx.clearRect(0, 0, w, 58);
+              const barY = 12;
+              const barH = 38;
+              const leftCapsuleW = 226;
+              tCtx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+              roundPath(tCtx, 12, barY, leftCapsuleW, barH, 16);
+              tCtx.fill();
+              tCtx.strokeStyle = 'rgba(255,255,255,0.16)';
+              tCtx.lineWidth = 1;
+              tCtx.stroke();
+              tCtx.fillStyle = '#94a3b8';
+              tCtx.font = '700 13px system-ui, sans-serif';
+              tCtx.textBaseline = 'middle';
+              tCtx.fillText('‹', 24, barY + barH / 2);
+              tCtx.fillText('›', 142, barY + barH / 2);
+              tCtx.fillStyle = '#38bdf8';
+              tCtx.font = '700 12px system-ui, sans-serif';
+              tCtx.fillText('≡', 44, barY + barH / 2);
+              tCtx.fillStyle = '#ffffff';
+              tCtx.fillText(`Page ${pIdx} / ${pTot}`, 60, barY + barH / 2);
+              tCtx.fillStyle = '#2563eb';
+              roundPath(tCtx, 162, barY + 5, 68, barH - 10, 11);
+              tCtx.fill();
+              tCtx.fillStyle = '#ffffff';
+              tCtx.fillText('+ Add', 178, barY + barH / 2);
 
-          // Left capsule: < Page X / Y > | + Add
-          const leftCapsuleW = 226;
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-          roundPath(12, barY, leftCapsuleW, barH, 16);
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-          ctx.lineWidth = 1;
-          ctx.stroke();
+              tCtx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+              roundPath(tCtx, 246, barY, 84, barH, 16);
+              tCtx.fill();
+              tCtx.strokeStyle = 'rgba(255,255,255,0.14)';
+              tCtx.stroke();
+              tCtx.fillStyle = sState === 'saving' ? '#38bdf8' : '#34d399';
+              tCtx.beginPath();
+              tCtx.arc(262, barY + barH / 2, 4, 0, Math.PI * 2);
+              tCtx.fill();
+              tCtx.fillStyle = '#f8fafc';
+              tCtx.font = '600 11px system-ui, sans-serif';
+              tCtx.fillText(sState === 'saving' ? 'Saving' : 'Saved', 274, barY + barH / 2);
 
-          ctx.fillStyle = '#94a3b8';
-          ctx.font = '700 13px system-ui, sans-serif';
-          ctx.textBaseline = 'middle';
-          ctx.fillText('‹', 24, barY + barH / 2);
-          ctx.fillText('›', 142, barY + barH / 2);
-          ctx.fillStyle = '#38bdf8';
-          ctx.font = '700 12px system-ui, sans-serif';
-          ctx.fillText('≡', 44, barY + barH / 2);
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText(`Page ${pIdx} / ${pTot}`, 60, barY + barH / 2);
-          // + Add button
-          ctx.fillStyle = '#2563eb';
-          roundPath(162, barY + 5, 68, barH - 10, 11);
-          ctx.fill();
-          ctx.fillStyle = '#ffffff';
-          ctx.font = '700 12px system-ui, sans-serif';
-          ctx.fillText('+ Add', 178, barY + barH / 2);
+              const rightEnd = w - 12;
+              const moreW = 38;
+              const sendW = 104;
+              const viewW = 72;
+              const zoomW = 112;
+              const rGap = 8;
+              const moreX = rightEnd - moreW;
+              const sendX = moreX - rGap - sendW;
+              const viewX = sendX - rGap - viewW;
+              const zoomX = viewX - rGap - zoomW;
 
-          // Saved status pill
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-          roundPath(246, barY, 84, barH, 16);
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-          ctx.stroke();
-          ctx.fillStyle = sState === 'saving' ? '#38bdf8' : '#34d399';
-          ctx.beginPath();
-          ctx.arc(262, barY + barH / 2, 4, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.fillStyle = '#f8fafc';
-          ctx.font = '600 11px system-ui, sans-serif';
-          ctx.fillText(sState === 'saving' ? 'Saving' : 'Saved', 274, barY + barH / 2);
+              tCtx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+              roundPath(tCtx, zoomX, barY, zoomW, barH, 16);
+              tCtx.fill();
+              tCtx.strokeStyle = 'rgba(255,255,255,0.15)';
+              tCtx.stroke();
+              tCtx.fillStyle = '#e2e8f0';
+              tCtx.font = '700 12px system-ui, sans-serif';
+              tCtx.fillText('−', zoomX + 14, barY + barH / 2);
+              tCtx.textAlign = 'center';
+              tCtx.fillText(`${zPct}%`, zoomX + zoomW / 2, barY + barH / 2);
+              tCtx.textAlign = 'left';
+              tCtx.fillText('+', zoomX + zoomW - 22, barY + barH / 2);
 
-          // Right cluster: Zoom % pill + View + Send Notes + More
-          const rightEnd = w - 12;
-          const moreW = 38;
-          const sendW = 104;
-          const viewW = 72;
-          const zoomW = 112;
-          const rGap = 8;
+              tCtx.fillStyle = tp?.viewMode ? '#f59e0b' : 'rgba(15, 23, 42, 0.94)';
+              roundPath(tCtx, viewX, barY, viewW, barH, 16);
+              tCtx.fill();
+              tCtx.strokeStyle = 'rgba(255,255,255,0.15)';
+              tCtx.stroke();
+              tCtx.fillStyle = tp?.viewMode ? '#0f172a' : '#f8fafc';
+              tCtx.textAlign = 'center';
+              tCtx.fillText(tp?.viewMode ? 'View On' : 'View', viewX + viewW / 2, barY + barH / 2);
 
-          const moreX = rightEnd - moreW;
-          const sendX = moreX - rGap - sendW;
-          const viewX = sendX - rGap - viewW;
-          const zoomX = viewX - rGap - zoomW;
+              tCtx.fillStyle = '#2563eb';
+              roundPath(tCtx, sendX, barY, sendW, barH, 16);
+              tCtx.fill();
+              tCtx.fillStyle = '#ffffff';
+              tCtx.fillText('Send Notes', sendX + sendW / 2, barY + barH / 2);
 
-          // Zoom capsule
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-          roundPath(zoomX, barY, zoomW, barH, 16);
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(255,255,255,0.15)';
-          ctx.stroke();
-          ctx.fillStyle = '#e2e8f0';
-          ctx.font = '700 12px system-ui, sans-serif';
-          ctx.fillText('−', zoomX + 14, barY + barH / 2);
-          ctx.textAlign = 'center';
-          ctx.fillText(`${zPct}%`, zoomX + zoomW / 2, barY + barH / 2);
-          ctx.textAlign = 'left';
-          ctx.fillText('+', zoomX + zoomW - 22, barY + barH / 2);
-
-          // View toggle pill
-          ctx.fillStyle = tp?.viewMode ? '#f59e0b' : 'rgba(15, 23, 42, 0.95)';
-          roundPath(viewX, barY, viewW, barH, 16);
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(255,255,255,0.15)';
-          ctx.stroke();
-          ctx.fillStyle = tp?.viewMode ? '#0f172a' : '#f8fafc';
-          ctx.textAlign = 'center';
-          ctx.fillText(tp?.viewMode ? 'View On' : 'View', viewX + viewW / 2, barY + barH / 2);
-
-          // Send Notes button
-          ctx.fillStyle = '#2563eb';
-          roundPath(sendX, barY, sendW, barH, 16);
-          ctx.fill();
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText('Send Notes', sendX + sendW / 2, barY + barH / 2);
-
-          // More (...)
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-          roundPath(moreX, barY, moreW, barH, 16);
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(255,255,255,0.15)';
-          ctx.stroke();
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText('•••', moreX + moreW / 2, barY + barH / 2);
-          ctx.textAlign = 'left';
-          ctx.restore();
+              tCtx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+              roundPath(tCtx, moreX, barY, moreW, barH, 16);
+              tCtx.fill();
+              tCtx.strokeStyle = 'rgba(255,255,255,0.15)';
+              tCtx.stroke();
+              tCtx.fillStyle = '#ffffff';
+              tCtx.fillText('•••', moreX + moreW / 2, barY + barH / 2);
+              tCtx.textAlign = 'left';
+            }
+            recTopBarCacheRef.current = { canvas: tCan, key: topKey };
+          }
+          ctx.drawImage(recTopBarCacheRef.current.canvas, 0, 0);
         }
 
-        // 7. 1:1 LABELED BOTTOM DOCK (Select, Draw, Eraser, Undo, Redo | Shapes, Math, Calc, Timer, Text, Insert, ... , Layers, Search)
+        // 7. CACHED 1:1 LABELED BOTTOM DOCK
         if (!tp?.focusZenMode && !tp?.viewMode) {
-          ctx.save();
           const rawTool = String(tp?.activeTool || 'pen').toLowerCase();
           const rawPanel = String(tp?.activePanel || '').toLowerCase();
-          const isSelectOn = rawTool === 'select';
-          const isPenOn =
-            rawPanel === 'drawing' ||
-            ['pen', 'pencil', 'calligraphy', 'marker', 'brush', 'finepen', 'thickpen', 'highlighter', 'laser'].includes(rawTool);
-          const isEraserOn = rawPanel === 'eraser' || rawTool === 'eraser' || rawTool === 'areaeraser';
-          const isShapesOn =
-            rawPanel === 'geometry' ||
-            rawPanel === 'shapes' ||
-            ['line', 'dashedline', 'arrow', 'doublearrow', 'rect', 'circle', 'triangle', 'ellipse', 'polygon', 'compass'].includes(rawTool) ||
-            Boolean(ov?.ruler || ov?.protractor || ov?.setSquare);
-          const isMathOn = rawPanel === 'math' || rawPanel === 'equation' || Boolean(ov?.tableOpen);
-          const isCalcOn = Boolean(ov?.calculatorOpen || ov?.calculator || rawPanel.includes('calc'));
-          const isTimerOn = Boolean(ov?.timer);
-          const isTextOn = rawTool === 'text';
-          const isPlusOn = rawPanel === 'insert';
-          const isLayersOn = rawPanel === 'layers';
+          const dockKey = `${w}:${rawTool}:${rawPanel}:${comp?.hasUndo ? 1 : 0}:${comp?.hasRedo ? 1 : 0}:${ov?.timer ? 1 : 0}:${ov?.calculator ? 1 : 0}:${ov?.ruler ? 1 : 0}`;
+          if (!recDockCacheRef.current || recDockCacheRef.current.key !== dockKey) {
+            const dCan = recDockCacheRef.current?.canvas || document.createElement('canvas');
+            dCan.width = w;
+            dCan.height = 68;
+            const dCtx = dCan.getContext('2d');
+            if (dCtx) {
+              dCtx.clearRect(0, 0, w, 68);
+              const isSelectOn = rawTool === 'select';
+              const isPenOn =
+                rawPanel === 'drawing' ||
+                ['pen', 'pencil', 'calligraphy', 'marker', 'brush', 'finepen', 'thickpen', 'highlighter', 'laser'].includes(rawTool);
+              const isEraserOn = rawPanel === 'eraser' || rawTool === 'eraser' || rawTool === 'areaeraser';
+              const isShapesOn =
+                rawPanel === 'geometry' ||
+                rawPanel === 'shapes' ||
+                ['line', 'dashedline', 'arrow', 'doublearrow', 'rect', 'circle', 'triangle', 'ellipse', 'polygon', 'compass'].includes(rawTool) ||
+                Boolean(ov?.ruler || ov?.protractor || ov?.setSquare);
+              const isMathOn = rawPanel === 'math' || rawPanel === 'equation' || Boolean(ov?.tableOpen);
+              const isCalcOn = Boolean(ov?.calculatorOpen || ov?.calculator || rawPanel.includes('calc'));
+              const isTimerOn = Boolean(ov?.timer);
+              const isTextOn = rawTool === 'text';
+              const isPlusOn = rawPanel === 'insert';
+              const isLayersOn = rawPanel === 'layers';
 
-          type LabeledSlot = {
-            id: string;
-            label: string;
-            glyph: string;
-            bg?: string;
-            color: string;
-            dividerAfter?: boolean;
-          };
-          const slots: LabeledSlot[] = [
-            { id: 'select', label: 'Select', glyph: '⌖', bg: isSelectOn ? '#2563eb' : undefined, color: isSelectOn ? '#ffffff' : '#e2e8f0' },
-            { id: 'pen', label: 'Draw', glyph: '✎', bg: isPenOn ? '#2563eb' : undefined, color: isPenOn ? '#ffffff' : '#e2e8f0' },
-            { id: 'eraser', label: 'Eraser', glyph: '⌫', bg: isEraserOn ? '#e11d48' : undefined, color: isEraserOn ? '#ffffff' : '#e2e8f0' },
-            { id: 'undo', label: 'Undo', glyph: '↶', color: comp?.hasUndo ? '#e2e8f0' : 'rgba(226,232,240,0.35)' },
-            { id: 'redo', label: 'Redo', glyph: '↷', color: comp?.hasRedo ? '#e2e8f0' : 'rgba(226,232,240,0.35)', dividerAfter: true },
-            { id: 'shapes', label: 'Shapes', glyph: '△', bg: isShapesOn ? '#2563eb' : undefined, color: isShapesOn ? '#ffffff' : '#e2e8f0' },
-            { id: 'math', label: 'Math', glyph: 'Σ', bg: isMathOn ? '#4f46e5' : undefined, color: isMathOn ? '#ffffff' : '#fcd34d' },
-            { id: 'calc', label: 'Calc', glyph: '⊞', bg: isCalcOn ? '#0891b2' : undefined, color: isCalcOn ? '#ffffff' : '#67e8f9' },
-            { id: 'timer', label: 'Timer', glyph: '⏱', bg: isTimerOn ? '#059669' : undefined, color: isTimerOn ? '#ffffff' : '#6ee7b7' },
-            { id: 'text', label: 'Text', glyph: 'T', bg: isTextOn ? '#2563eb' : undefined, color: isTextOn ? '#ffffff' : '#e2e8f0' },
-            { id: 'insert', label: 'Insert', glyph: '+', bg: isPlusOn ? '#0d9488' : undefined, color: isPlusOn ? '#ffffff' : '#5eead4', dividerAfter: true },
-            { id: 'layers', label: 'Layers', glyph: '▤', bg: isLayersOn ? '#9333ea' : undefined, color: isLayersOn ? '#ffffff' : '#e2e8f0' },
-            { id: 'search', label: 'Search', glyph: '⌕', color: '#7dd3fc' },
-          ];
+              const slots: Array<{ id: string; label: string; glyph: string; bg?: string; color: string; dividerAfter?: boolean }> = [
+                { id: 'select', label: 'Select', glyph: '⌖', bg: isSelectOn ? '#2563eb' : undefined, color: isSelectOn ? '#ffffff' : '#e2e8f0' },
+                { id: 'pen', label: 'Draw', glyph: '✎', bg: isPenOn ? '#2563eb' : undefined, color: isPenOn ? '#ffffff' : '#e2e8f0' },
+                { id: 'eraser', label: 'Eraser', glyph: '⌫', bg: isEraserOn ? '#e11d48' : undefined, color: isEraserOn ? '#ffffff' : '#e2e8f0' },
+                { id: 'undo', label: 'Undo', glyph: '↶', color: comp?.hasUndo ? '#e2e8f0' : 'rgba(226,232,240,0.35)' },
+                { id: 'redo', label: 'Redo', glyph: '↷', color: comp?.hasRedo ? '#e2e8f0' : 'rgba(226,232,240,0.35)', dividerAfter: true },
+                { id: 'shapes', label: 'Shapes', glyph: '△', bg: isShapesOn ? '#2563eb' : undefined, color: isShapesOn ? '#ffffff' : '#e2e8f0' },
+                { id: 'math', label: 'Math', glyph: 'Σ', bg: isMathOn ? '#4f46e5' : undefined, color: isMathOn ? '#ffffff' : '#fcd34d' },
+                { id: 'calc', label: 'Calc', glyph: '⊞', bg: isCalcOn ? '#0891b2' : undefined, color: isCalcOn ? '#ffffff' : '#67e8f9' },
+                { id: 'timer', label: 'Timer', glyph: '⏱', bg: isTimerOn ? '#059669' : undefined, color: isTimerOn ? '#ffffff' : '#6ee7b7' },
+                { id: 'text', label: 'Text', glyph: 'T', bg: isTextOn ? '#2563eb' : undefined, color: isTextOn ? '#ffffff' : '#e2e8f0' },
+                { id: 'insert', label: 'Insert', glyph: '+', bg: isPlusOn ? '#0d9488' : undefined, color: isPlusOn ? '#ffffff' : '#5eead4', dividerAfter: true },
+                { id: 'layers', label: 'Layers', glyph: '▤', bg: isLayersOn ? '#9333ea' : undefined, color: isLayersOn ? '#ffffff' : '#e2e8f0' },
+                { id: 'search', label: 'Search', glyph: '⌕', color: '#7dd3fc' },
+              ];
+              const slotGap = 5;
+              const divW = 10;
+              const padX = 10;
+              const dockH = 44;
+              const slotWidths = slots.map((s) => 28 + s.label.length * 6.4);
+              const totalSlotsW = slotWidths.reduce((a, b) => a + b, 0);
+              const divCount = slots.filter((s) => s.dividerAfter).length;
+              const dockW = totalSlotsW + (slots.length - 1) * slotGap + divCount * divW + padX * 2;
+              const dockX = Math.max(12, (w - dockW) / 2);
+              const dockY = 10;
 
-          const slotGap = 5;
-          const divW = 10;
-          const padX = 10;
-          const dockH = 44;
-          const slotWidths = slots.map((s) => 28 + s.label.length * 6.4);
-          const totalSlotsW = slotWidths.reduce((a, b) => a + b, 0);
-          const divCount = slots.filter((s) => s.dividerAfter).length;
-          const dockW = totalSlotsW + (slots.length - 1) * slotGap + divCount * divW + padX * 2;
-          const dockX = Math.max(12, (w - dockW) / 2);
-          const dockY = h - dockH - 14;
+              dCtx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+              roundPath(dCtx, dockX, dockY, dockW, dockH, 16);
+              dCtx.fill();
+              dCtx.strokeStyle = 'rgba(255,255,255,0.16)';
+              dCtx.lineWidth = 1;
+              dCtx.stroke();
 
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.96)';
-          roundPath(dockX, dockY, dockW, dockH, 16);
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-          ctx.lineWidth = 1;
-          ctx.stroke();
-
-          let curX = dockX + padX;
-          const cy = dockY + dockH / 2;
-          ctx.textBaseline = 'middle';
-          slots.forEach((slot, idx) => {
-            const sw = slotWidths[idx];
-            if (slot.bg) {
-              ctx.fillStyle = slot.bg;
-              roundPath(curX, dockY + 5, sw, dockH - 10, 11);
-              ctx.fill();
+              let curX = dockX + padX;
+              const cy = dockY + dockH / 2;
+              dCtx.textBaseline = 'middle';
+              slots.forEach((slot, idx) => {
+                const sw = slotWidths[idx];
+                if (slot.bg) {
+                  dCtx.fillStyle = slot.bg;
+                  roundPath(dCtx, curX, dockY + 5, sw, dockH - 10, 11);
+                  dCtx.fill();
+                }
+                dCtx.fillStyle = slot.color;
+                dCtx.font = '700 12px system-ui, sans-serif';
+                dCtx.fillText(slot.glyph, curX + 8, cy);
+                dCtx.font = '700 11px system-ui, sans-serif';
+                dCtx.fillText(slot.label, curX + 22, cy);
+                curX += sw + slotGap;
+                if (slot.dividerAfter) {
+                  dCtx.fillStyle = 'rgba(255,255,255,0.18)';
+                  dCtx.fillRect(curX + 2, dockY + 11, 1, dockH - 22);
+                  curX += divW;
+                }
+              });
             }
-            ctx.fillStyle = slot.color;
-            ctx.font = '700 12px system-ui, sans-serif';
-            ctx.fillText(slot.glyph, curX + 8, cy);
-            ctx.font = '700 11px system-ui, sans-serif';
-            ctx.fillText(slot.label, curX + 22, cy);
-            curX += sw + slotGap;
-            if (slot.dividerAfter) {
-              ctx.fillStyle = 'rgba(255,255,255,0.18)';
-              ctx.fillRect(curX + 2, dockY + 11, 1, dockH - 22);
-              curX += divW;
-            }
-          });
-          ctx.restore();
+            recDockCacheRef.current = { canvas: dCan, key: dockKey };
+          }
+          ctx.drawImage(recDockCacheRef.current.canvas, 0, h - 68);
         }
 
-        // 8. Corner teacher webcam Picture-in-Picture (renders rounded facecam or crisp placeholder when camera is off)
+        // 8. Corner teacher webcam Picture-in-Picture (uses live DOM video or offscreen video so face always renders!)
         {
-          const bw = teacherPipSize === 'lg' ? 248 : teacherPipSize === 'md' ? 196 : 156;
+          const bw = teacherPipSize === 'lg' ? 248 : teacherPipSize === 'md' ? 196 : 164;
           const bh = Math.round(bw * 0.62);
           const pipX = teacherPipCorner === 'tl' || teacherPipCorner === 'bl' ? 16 : w - bw - 16;
-          const pipY = teacherPipCorner === 'tl' || teacherPipCorner === 'tr' ? 62 : h - bh - 70;
+          const pipY = teacherPipCorner === 'tl' || teacherPipCorner === 'tr' ? 62 : h - bh - 76;
           ctx.save();
-          roundPath(pipX, pipY, bw, bh, 14);
+          roundPath(ctx, pipX, pipY, bw, bh, 14);
           ctx.clip();
           ctx.fillStyle = '#0f172a';
           ctx.fillRect(pipX, pipY, bw, bh);
-          if (liveCamEnabledRef.current && camVideo.readyState >= 2) {
-            drawVideoCover(camVideo, pipX, pipY, bw, bh);
+          if (isCamLiveAndVisible && activeCamVideoEl) {
+            drawVideoCover(activeCamVideoEl, pipX, pipY, bw, bh);
           } else {
             const initials = (currentDisplayName || 'T')
               .split(/\s+/)
@@ -4939,9 +5026,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           }
           ctx.restore();
           ctx.save();
-          ctx.strokeStyle = 'rgba(255,255,255,0.62)';
+          ctx.strokeStyle = 'rgba(255,255,255,0.72)';
           ctx.lineWidth = 2.5;
-          roundPath(pipX, pipY, bw, bh, 14);
+          roundPath(ctx, pipX, pipY, bw, bh, 14);
           ctx.stroke();
           ctx.restore();
         }
@@ -4956,28 +5043,25 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         const dw = screenVideo.videoWidth * ratio;
         const dh = screenVideo.videoHeight * ratio;
         ctx.drawImage(screenVideo, (w - dw) / 2, (h - dh) / 2, dw, dh);
-        if (liveCamEnabledRef.current && camVideo.readyState >= 2) {
+        if (isCamLiveAndVisible && activeCamVideoEl) {
           const bw = 200;
           const bh = 120;
           ctx.save();
-          roundPath(w - bw - 20, h - bh - 20, bw, bh, 14);
+          roundPath(ctx, w - bw - 20, h - bh - 20, bw, bh, 14);
           ctx.clip();
-          drawVideoCover(camVideo, w - bw - 20, h - bh - 20, bw, bh);
+          drawVideoCover(activeCamVideoEl, w - bw - 20, h - bh - 20, bw, bh);
           ctx.restore();
           ctx.save();
-          ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+          ctx.strokeStyle = 'rgba(255,255,255,0.7)';
           ctx.lineWidth = 3;
-          roundPath(w - bw - 20, h - bh - 20, bw, bh, 14);
+          roundPath(ctx, w - bw - 20, h - bh - 20, bw, bh, 14);
           ctx.stroke();
           ctx.restore();
         }
-      } else if (mode !== 'audio-only' && liveCamEnabledRef.current && camVideo.readyState >= 2) {
+      } else if (mode !== 'audio-only' && isCamLiveAndVisible && activeCamVideoEl) {
         ctx.fillStyle = '#060b14';
         ctx.fillRect(0, 0, w, h);
-        const ratio = Math.max(w / camVideo.videoWidth, h / camVideo.videoHeight);
-        const dw = camVideo.videoWidth * ratio;
-        const dh = camVideo.videoHeight * ratio;
-        ctx.drawImage(camVideo, (w - dw) / 2, (h - dh) / 2, dw, dh);
+        drawVideoCover(activeCamVideoEl, 0, 0, w, h);
       } else {
         // Branded EduNova slide when camera is off or in audio-only mode
         const grad = ctx.createLinearGradient(0, 0, w, h);
@@ -4999,16 +5083,30 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       }
     };
 
+    // Smooth steady 30fps compositor loop: requestAnimationFrame in foreground, setInterval fallback in background tab
+    let stopped = false;
+    let rafId = 0;
+    let lastDrawMs = 0;
+    const rafLoop = (ts: number) => {
+      if (stopped) return;
+      if (!document.hidden && ts - lastDrawMs >= 31) {
+        lastDrawMs = ts;
+        drawLoop();
+      }
+      rafId = requestAnimationFrame(rafLoop);
+    };
     drawLoop();
-    const timer = setInterval(drawLoop, 33); // smooth 30fps composite capture across desktop & mobile
+    rafId = requestAnimationFrame(rafLoop);
+    const bgTimer = setInterval(() => {
+      if (!stopped && document.hidden) drawLoop();
+    }, 50);
 
     const outputStream = canvas.captureStream(30);
 
     // Rock-solid drop-free audio pipeline:
-    // ONE persistent AudioContext + silent keepalive oscillator + voice compressor connected to
-    // MediaStreamAudioDestinationNode BEFORE MediaRecorder starts. If a browser refuses to unlock
-    // AudioContext before auto-start, we fall back to a direct cloned live mic track so voice is
-    // never silently dropped.
+    // Keep ONE persistent AudioContext alive (never close synchronously on frame 0!).
+    // If browser leaves AudioContext suspended without a gesture, show an explicit unlock button
+    // and only engage a direct cloned mic track fallback if still suspended after 1500ms.
     let audioCtx: AudioContext | null = null;
     let audioDest: MediaStreamAudioDestinationNode | null = null;
     let micGain: GainNode | null = null;
@@ -5021,9 +5119,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     let connectedMicTrackId: string | null = null;
     let connectedScreenAudioTrackId: string | null = null;
     let clonedFallbackTrack: MediaStreamTrack | null = null;
+    let fallbackTrackSourceId: string | null = null;
     let audioWatchTimer: ReturnType<typeof setInterval> | null = null;
     let hasAudioTrack = false;
     let usingDirectFallback = false;
+    const startedAtMs = Date.now();
 
     const pickBestLiveMic = (): { track: MediaStreamTrack | null; unmuted: boolean } => {
       const lkPub = livekitRoomRefForRec.current?.localParticipant?.getTrackPublication(
@@ -5037,7 +5137,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       const lkLive = lkTrack && lkTrack.readyState === 'live' ? lkTrack : null;
       const lkUnmuted = Boolean(lkLive && !lkPub?.isMuted && !lkLive.muted);
 
-      // Prefer whichever live track is actively unmuted and producing signal
       if (lkLive && lkUnmuted) return { track: lkLive, unmuted: true };
       if (liveUnmutedLocal) return { track: liveUnmutedLocal, unmuted: true };
 
@@ -5053,7 +5152,16 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
     const resumeAudioCtx = () => {
       if (audioCtx && audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
+        audioCtx
+          .resume()
+          .then(() => {
+            if (audioCtx && audioCtx.state === 'running') {
+              setRecordingAudioBlocked(false);
+            }
+          })
+          .catch(() => {});
+      } else if (audioCtx && audioCtx.state === 'running') {
+        setRecordingAudioBlocked(false);
       }
     };
     audioCtxResumeFnRef.current = resumeAudioCtx;
@@ -5064,23 +5172,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       try {
         audioCtx = new AC();
         if (audioCtx.state === 'suspended') {
-          audioCtx.resume().catch(() => {});
-        }
-        // If browser keeps AudioContext suspended (e.g. timer auto-start without fresh gesture)
-        // AND we already have a live mic track, use direct cloned mic track so voice records reliably!
-        if (audioCtx.state === 'suspended' && initialMic.track && !usingDirectFallback) {
-          try {
-            clonedFallbackTrack = initialMic.track.clone();
-            clonedFallbackTrack.enabled = Boolean(initialMic.unmuted || liveMicEnabledRef.current);
-            outputStream.addTrack(clonedFallbackTrack);
-            hasAudioTrack = true;
-            usingDirectFallback = true;
-            audioCtx.close().catch(() => {});
-            audioCtx = null;
-          } catch {
-            clonedFallbackTrack = null;
-            usingDirectFallback = false;
-          }
+          setRecordingAudioBlocked(true);
+          audioCtx
+            .resume()
+            .then(() => {
+              if (audioCtx && audioCtx.state === 'running') setRecordingAudioBlocked(false);
+            })
+            .catch(() => {});
+        } else {
+          setRecordingAudioBlocked(false);
         }
 
         if (audioCtx) {
@@ -5147,6 +5247,43 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       }
 
       resumeAudioCtx();
+
+      if (audioCtx.state === 'suspended') {
+        setRecordingAudioBlocked(true);
+        // Only engage direct cloned mic fallback if AudioContext stays suspended > 1.5s
+        if (!usingDirectFallback && liveMic && Date.now() - startedAtMs > 1500) {
+          try {
+            clonedFallbackTrack = liveMic.clone();
+            clonedFallbackTrack.enabled = Boolean(micIsOn || liveMicEnabledRef.current);
+            outputStream.addTrack(clonedFallbackTrack);
+            fallbackTrackSourceId = liveMic.id;
+            usingDirectFallback = true;
+            hasAudioTrack = true;
+          } catch {}
+        } else if (usingDirectFallback && liveMic && liveMic.id !== fallbackTrackSourceId) {
+          try {
+            if (clonedFallbackTrack) {
+              outputStream.removeTrack(clonedFallbackTrack);
+              clonedFallbackTrack.stop();
+            }
+            clonedFallbackTrack = liveMic.clone();
+            clonedFallbackTrack.enabled = Boolean(micIsOn || liveMicEnabledRef.current);
+            outputStream.addTrack(clonedFallbackTrack);
+            fallbackTrackSourceId = liveMic.id;
+          } catch {}
+        }
+      } else {
+        setRecordingAudioBlocked(false);
+        if (usingDirectFallback && clonedFallbackTrack) {
+          try {
+            outputStream.removeTrack(clonedFallbackTrack);
+            clonedFallbackTrack.stop();
+          } catch {}
+          clonedFallbackTrack = null;
+          fallbackTrackSourceId = null;
+          usingDirectFallback = false;
+        }
+      }
 
       if (!liveMic && currentMicSrc) {
         try {
@@ -5226,13 +5363,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
     syncAudioSources();
 
-    console.info('[Recording][Audio]', {
-      mode: audioCtx ? `persistent-audio-ctx:${audioCtx.state}` : usingDirectFallback ? 'direct-mic-fallback' : 'no-audio',
-      hasAudioTrack,
-      micEnabled: Boolean(liveMicEnabledRef.current || initialMic.unmuted),
-      outputAudioTracks: outputStream.getAudioTracks().length,
-    });
-
     window.addEventListener('pointerdown', resumeAudioCtx, { passive: true });
     window.addEventListener('touchstart', resumeAudioCtx, { passive: true });
     window.addEventListener('touchend', resumeAudioCtx, { passive: true });
@@ -5241,7 +5371,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     audioWatchTimer = setInterval(syncAudioSources, 300);
 
     const cleanup = () => {
-      clearInterval(timer);
+      stopped = true;
+      cancelAnimationFrame(rafId);
+      clearInterval(bgTimer);
       if (audioWatchTimer) clearInterval(audioWatchTimer);
       window.removeEventListener('pointerdown', resumeAudioCtx);
       window.removeEventListener('touchstart', resumeAudioCtx);
@@ -5249,6 +5381,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       window.removeEventListener('click', resumeAudioCtx);
       window.removeEventListener('keydown', resumeAudioCtx);
       audioCtxResumeFnRef.current = null;
+      setRecordingAudioBlocked(false);
       if (clonedFallbackTrack) {
         try {
           clonedFallbackTrack.stop();
@@ -5879,6 +6012,15 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         updatedAt: endedAtIso,
       })
       .catch(() => {});
+    window.setTimeout(() => {
+      void media
+        .sendSignal('class_state_changed', {
+          status: 'ENDED',
+          actualEndedAt: endedAtIso,
+          updatedAt: endedAtIso,
+        })
+        .catch(() => {});
+    }, 180);
 
     const firestoreEndPromise = auth.currentUser
       ? setDoc(
@@ -5903,32 +6045,37 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       body: JSON.stringify({ roomId, role: role || 'teacher' }),
     }).catch(() => {});
 
-    const endPromise = fetch(`/api/classes/${encodeURIComponent(classId)}/end`, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-edunova-role': role || 'teacher',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({
-        role: role || 'teacher',
-        userId: currentUid,
-        userName: currentDisplayName,
-        title: classroomData.title || liveClass.title,
-        classLevel: classroomData.classLevel || liveClass.classLevel,
-        subjectId: classroomData.subjectId || liveClass.subjectId,
-        subjectName: classroomData.subjectName || liveClass.subjectName,
-        teacherId: classroomData.teacherId || liveClass.teacherId,
-        teacherName: classroomData.teacherName || liveClass.teacherName,
-        chapterTitle: classroomData.chapterTitle || liveClass.chapterTitle,
-        subjectFolderId: classroomData.subjectFolderId || liveClass.subjectFolderId,
-        chapterFolderId: classroomData.chapterFolderId || liveClass.chapterFolderId,
-        scheduledDate: classroomData.scheduledDate || liveClass.scheduledDate,
-        scheduledStartAt: classroomData.scheduledStartAt || liveClass.scheduledStartAt,
-        actualStartedAt: classroomData.actualStartedAt || liveClass.actualStartedAt,
-      }),
-    }).catch(() => {});
+    const sendEndRequest = () =>
+      fetch(`/api/classes/${encodeURIComponent(classId)}/end`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-edunova-role': role || 'teacher',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          role: role || 'teacher',
+          userId: currentUid,
+          userName: currentDisplayName,
+          title: classroomData.title || liveClass.title,
+          classLevel: classroomData.classLevel || liveClass.classLevel,
+          subjectId: classroomData.subjectId || liveClass.subjectId,
+          subjectName: classroomData.subjectName || liveClass.subjectName,
+          teacherId: classroomData.teacherId || liveClass.teacherId,
+          teacherName: classroomData.teacherName || liveClass.teacherName,
+          chapterTitle: classroomData.chapterTitle || liveClass.chapterTitle,
+          subjectFolderId: classroomData.subjectFolderId || liveClass.subjectFolderId,
+          chapterFolderId: classroomData.chapterFolderId || liveClass.chapterFolderId,
+          scheduledDate: classroomData.scheduledDate || liveClass.scheduledDate,
+          scheduledStartAt: classroomData.scheduledStartAt || liveClass.scheduledStartAt,
+          actualStartedAt: classroomData.actualStartedAt || liveClass.actualStartedAt,
+        }),
+      });
+
+    const endPromise = sendEndRequest()
+      .then((res) => (res.ok ? res : sendEndRequest()))
+      .catch(() => sendEndRequest().catch(() => {}));
 
     // Run recording upload in the background after modal closes (authoritative server first, Firestore sync best-effort)
     void (async () => {
@@ -6048,7 +6195,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
     await Promise.race([
       Promise.allSettled([endPromise, firestoreEndPromise]),
-      new Promise((resolve) => setTimeout(resolve, 2200)),
+      new Promise((resolve) => setTimeout(resolve, 4500)),
     ]);
 
     media.cleanupAll();
@@ -7702,6 +7849,19 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/30 text-amber-100 text-[9px] font-bold shrink-0">
                       <Loader2 className="w-2.5 h-2.5 animate-spin" /> Saving
                     </span>
+                  ) : null}
+                  {isTeacher && recordingStatus === 'RECORDING' && recordingAudioBlocked ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        audioCtxResumeFnRef.current?.();
+                        setRecordingAudioBlocked(false);
+                        showToast('Recording microphone audio enabled.', 'success', 2600);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[9.5px] font-bold cursor-pointer shrink-0 shadow"
+                    >
+                      <VolumeX className="w-3 h-3" /> Tap to Enable Rec Audio
+                    </button>
                   ) : null}
                 </div>
               </div>

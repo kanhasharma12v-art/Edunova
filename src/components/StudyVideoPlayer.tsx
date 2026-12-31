@@ -216,6 +216,8 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
   const tapTimerRef = useRef<number | null>(null);
   const lastTapRef = useRef<{ time: number; side: 'left' | 'right' | 'center' }>({ time: 0, side: 'center' });
   const rippleTimerRef = useRef<number | null>(null);
+  const hudTimerRef = useRef<number | null>(null);
+  const pendingSeekRef = useRef<{ timeSec: number; resumePlay: boolean } | null>(null);
   const volumeRef = useRef<number>(readStoredVolume());
   const isMutedRef = useRef<boolean>(false);
   const onTimeChangeRef = useRef(onTimeChange);
@@ -254,9 +256,17 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
   const [selectedQualityId, setSelectedQualityId] = useState<number>(-1);
   const [resumeNoticeSec, setResumeNoticeSec] = useState<number | null>(null);
   const [seekRipple, setSeekRipple] = useState<{ side: 'left' | 'right'; delta: number; key: number } | null>(null);
+  const [actionHud, setActionHud] = useState<{ label: string; key: number } | null>(null);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
 
   const hasHls = isHlsStream(activeSrc);
+  const shouldPreloadAuto = isLive || /\.webm(\?|#|$)/i.test(activeSrc) || /live_recordings|\/recordings\//i.test(activeSrc);
+
+  const showActionHud = useCallback((label: string) => {
+    if (hudTimerRef.current !== null) window.clearTimeout(hudTimerRef.current);
+    setActionHud({ label, key: Date.now() });
+    hudTimerRef.current = window.setTimeout(() => setActionHud(null), 900);
+  }, []);
 
   useEffect(() => {
     setActiveSrc(src);
@@ -366,7 +376,12 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
   }, [paintTimeline, stopRafLoop]);
 
   useEffect(() => {
-    return () => stopRafLoop();
+    return () => {
+      stopRafLoop();
+      if (hudTimerRef.current !== null) window.clearTimeout(hudTimerRef.current);
+      if (rippleTimerRef.current !== null) window.clearTimeout(rippleTimerRef.current);
+      if (tapTimerRef.current !== null) window.clearTimeout(tapTimerRef.current);
+    };
   }, [stopRafLoop]);
 
   // ---------------------------------------------------------------------------
@@ -630,6 +645,7 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
         // Safari native HLS fallback
         video.src = activeSrc;
+        video.load();
         setQualities([{ id: -1, label: 'Auto' }]);
         tryAutoplay();
       } else {
@@ -637,8 +653,9 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
         setStreamError('This browser does not support HLS video playback.');
       }
     } else {
-      // Standard MP4 / WebM progressive playback
+      // Standard MP4 / WebM / MOV progressive playback
       video.src = activeSrc;
+      video.load();
       if (qualitySources.length > 0) {
         setQualities(qualitySources.map((q, idx) => ({ id: idx, label: q.label })));
       } else {
@@ -763,17 +780,22 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
     const video = videoRef.current;
     if (!video) return;
     if (video.paused || video.ended) {
-      video.play().catch(() => {
-        video.muted = true;
-        setIsMuted(true);
-        setAutoplayBlocked(true);
-        void video.play().catch(() => {});
-      });
+      video
+        .play()
+        .then(() => showActionHud('Playing'))
+        .catch(() => {
+          video.muted = true;
+          setIsMuted(true);
+          setAutoplayBlocked(true);
+          showActionHud('Muted · Tap to Unmute');
+          void video.play().catch(() => {});
+        });
     } else {
       video.pause();
+      showActionHud('Paused');
     }
     revealControls();
-  }, [revealControls]);
+  }, [revealControls, showActionHud]);
 
   const seekBy = useCallback(
     (deltaSec: number, rippleSide?: 'left' | 'right') => {
@@ -818,8 +840,9 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
       void video.play().catch(() => {});
     }
     paintTimeline(target);
+    showActionHud('Live Edge');
     revealControls();
-  }, [paintTimeline, revealControls]);
+  }, [paintTimeline, revealControls, showActionHud]);
 
   const handleVolumeChange = useCallback(
     (nextVol: number) => {
@@ -837,8 +860,9 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
         videoRef.current.volume = clamped;
         videoRef.current.muted = nextMuted;
       }
+      showActionHud(nextMuted ? 'Muted' : `Volume ${Math.round(clamped * 100)}%`);
     },
-    []
+    [showActionHud]
   );
 
   const toggleMute = useCallback(() => {
@@ -854,7 +878,8 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
     if (videoRef.current) {
       videoRef.current.muted = nextMuted;
     }
-  }, []);
+    showActionHud(nextMuted ? 'Muted' : 'Sound On');
+  }, [showActionHud]);
 
   const handleUnmuteTap = useCallback(() => {
     setIsMuted(false);
@@ -866,7 +891,8 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
       videoRef.current.volume = vol;
       void videoRef.current.play().catch(() => {});
     }
-  }, []);
+    showActionHud('Audio Enabled');
+  }, [showActionHud]);
 
   const handleQualitySelect = useCallback(
     (option: QualityOption) => {
@@ -876,24 +902,17 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
         hlsRef.current.currentLevel = option.id;
       } else if (!hasHls && qualitySources[option.id]) {
         const video = videoRef.current;
-        const savedTime = video?.currentTime || 0;
-        const wasPlaying = Boolean(video && !video.paused);
+        pendingSeekRef.current = {
+          timeSec: video?.currentTime || 0,
+          resumePlay: Boolean(video && !video.paused),
+        };
         setActiveSrc(qualitySources[option.id].src);
-        window.setTimeout(() => {
-          if (videoRef.current) {
-            try {
-              videoRef.current.currentTime = savedTime;
-              if (wasPlaying) void videoRef.current.play().catch(() => {});
-            } catch {
-              // ignore
-            }
-          }
-        }, 250);
       }
+      showActionHud(`Quality: ${option.label}`);
       setSettingsOpen('none');
       revealControls();
     },
-    [hasHls, qualitySources, revealControls]
+    [hasHls, qualitySources, revealControls, showActionHud]
   );
 
   const togglePiP = useCallback(async () => {
@@ -1131,11 +1150,26 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
           ref={videoRef}
           poster={poster}
           playsInline
-          preload={isLive ? 'auto' : 'metadata'}
+          preload={shouldPreloadAuto ? 'auto' : 'metadata'}
           className="w-full h-full object-contain bg-black"
           onLoadedMetadata={() => {
+            const pending = pendingSeekRef.current;
+            if (pending && videoRef.current) {
+              pendingSeekRef.current = null;
+              try {
+                videoRef.current.currentTime = pending.timeSec;
+                if (pending.resumePlay) void videoRef.current.play().catch(() => {});
+              } catch {
+                // ignore
+              }
+            } else {
+              void applyResumeIfAvailable();
+            }
             paintTimeline();
-            void applyResumeIfAvailable();
+          }}
+          onLoadedData={() => {
+            setIsBuffering(false);
+            paintTimeline();
           }}
           onDurationChange={() => paintTimeline()}
           onProgress={() => paintTimeline()}
@@ -1168,14 +1202,36 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
             setIsBuffering(false);
             setStreamError(null);
           }}
-          onCanPlay={() => setIsBuffering(false)}
-          onError={() => {
+          onCanPlay={() => {
+            setIsBuffering(false);
+            paintTimeline();
+          }}
+          onError={(e) => {
             // Let hls.js handle fatal HLS errors first
             if (hasHls && hlsRef.current) return;
             setIsBuffering(false);
-            setStreamError('Stream Interrupted — Unable to load this video.');
+            const errCode = (e.currentTarget as HTMLVideoElement)?.error?.code;
+            if (errCode === 2) {
+              setStreamError('Network error while loading this video. Check your connection and retry.');
+            } else if (errCode === 3) {
+              setStreamError('Video playback failed to decode. Try retrying or uploading an MP4 file.');
+            } else if (errCode === 4) {
+              setStreamError('This video format could not be played or the file is unavailable.');
+            } else {
+              setStreamError('Unable to load this video. Please tap Retry.');
+            }
           }}
         />
+
+        {/* Transient Action HUD (Playing, Paused, Speed, Volume, Quality) */}
+        {actionHud && !isLocked && (
+          <div
+            key={actionHud.key}
+            className="pointer-events-none absolute top-14 sm:top-16 left-1/2 -translate-x-1/2 z-[25] px-3.5 py-1.5 rounded-full bg-black/75 backdrop-blur-md border border-white/15 text-white text-xs font-semibold tracking-wide shadow-xl whitespace-nowrap"
+          >
+            {actionHud.label}
+          </div>
+        )}
 
         {/* Dynamic Anti-Piracy Watermark (repositions every 10s, stays inside fullscreen) */}
         <div
@@ -1350,8 +1406,15 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
               </button>
             )}
             <div className="min-w-0">
-              <p className="text-xs sm:text-sm font-semibold truncate leading-tight">{title}</p>
-              {subtitle && <p className="text-[11px] text-slate-300 truncate">{subtitle}</p>}
+              <div className="flex items-center gap-2 min-w-0">
+                <p className="text-xs sm:text-sm font-semibold truncate leading-tight drop-shadow">{title}</p>
+                {isLive && (
+                  <span className="px-1.5 py-0.5 rounded bg-rose-600 text-[9px] font-bold uppercase tracking-wider text-white shrink-0">
+                    Live
+                  </span>
+                )}
+              </div>
+              {subtitle && <p className="text-[11px] text-slate-300/90 truncate">{subtitle}</p>}
             </div>
           </div>
 
@@ -1363,12 +1426,14 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
               }}
               aria-label="Player settings"
               title="Quality & Speed"
-              className={`h-9 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer transition-colors whitespace-nowrap ${
-                settingsOpen !== 'none' ? 'bg-white/20 text-sky-300' : 'hover:bg-white/15'
+              className={`h-9 px-2.5 rounded-xl bg-black/40 backdrop-blur-md border border-white/10 inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                settingsOpen !== 'none' ? 'bg-white/20 text-sky-300 border-sky-400/40' : 'hover:bg-white/15'
               }`}
             >
               <Settings className="w-4 h-4 shrink-0" />
-              <span className="hidden sm:inline tabular-nums">{activeQualityLabel}</span>
+              <span className="hidden sm:inline tabular-nums">
+                {isLive ? activeQualityLabel : `${playbackRate}x · ${activeQualityLabel}`}
+              </span>
             </button>
 
             {/* Settings Popover (Quality + Playback Speed) */}
@@ -1446,6 +1511,7 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
                         type="button"
                         onClick={() => {
                           setPlaybackRate(rate);
+                          showActionHud(`Speed: ${rate}x`);
                           setSettingsOpen('none');
                         }}
                         className="w-full px-3.5 py-2 flex items-center justify-between hover:bg-white/10 cursor-pointer"
@@ -1461,265 +1527,274 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
           </div>
         </div>
 
-        {/* BOTTOM OVERLAY BAR */}
+        {/* BOTTOM FLOATING FROSTED-GLASS CONTROL TRAY */}
         <div
           data-player-control
           onClick={(e) => e.stopPropagation()}
-          className={`absolute inset-x-0 bottom-0 z-20 px-2.5 sm:px-4 pt-8 pb-2 sm:pb-2.5 bg-gradient-to-t from-black/90 via-black/45 to-transparent transition-[transform,opacity,visibility] duration-250 ease-out ${
+          className={`absolute inset-x-0 bottom-0 z-20 px-2 pb-2 sm:px-3 sm:pb-3 pt-6 transition-[transform,opacity,visibility] duration-250 ease-out ${
             chromeShown
               ? 'translate-y-0 opacity-100 visible pointer-events-auto'
-              : 'translate-y-[120%] opacity-0 invisible pointer-events-none'
+              : 'translate-y-[125%] opacity-0 invisible pointer-events-none'
           }`}
         >
-          {/* Interactive Timeline / DVR Scrub Bar (100% direct-DOM updated at 60fps) */}
-          <div
-            ref={scrubTrackRef}
-            role="slider"
-            aria-label={isLive ? 'Live stream DVR timeline' : 'Video progress timeline'}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            tabIndex={0}
-            onPointerDown={handleScrubPointerDown}
-            onPointerMove={handleScrubPointerMove}
-            onPointerUp={handleScrubPointerUp}
-            onPointerCancel={handleScrubPointerUp}
-            onMouseLeave={hideHoverPreview}
-            className="relative h-7 flex items-center cursor-pointer group/scrub touch-none"
-          >
-            {/* Hover timestamp preview tooltip (direct-DOM updated) */}
+          <div className="rounded-2xl bg-neutral-950/72 backdrop-blur-xl border border-white/12 shadow-[0_14px_38px_rgba(0,0,0,0.6)] px-2.5 sm:px-3.5 pt-1.5 pb-1.5 sm:pb-2">
+            {/* Interactive Timeline / DVR Scrub Bar (100% direct-DOM updated at 60fps) */}
             <div
-              ref={hoverTooltipRef}
-              className="pointer-events-none absolute -top-8 -translate-x-1/2 px-2 py-0.5 rounded bg-neutral-950/95 border border-white/20 text-white text-[11px] font-semibold tabular-nums shadow-xl opacity-0 transition-opacity duration-100 whitespace-nowrap"
+              ref={scrubTrackRef}
+              role="slider"
+              aria-label={isLive ? 'Live stream DVR timeline' : 'Video progress timeline'}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              tabIndex={0}
+              onPointerDown={handleScrubPointerDown}
+              onPointerMove={handleScrubPointerMove}
+              onPointerUp={handleScrubPointerUp}
+              onPointerCancel={handleScrubPointerUp}
+              onMouseLeave={hideHoverPreview}
+              className="relative h-7 flex items-center cursor-pointer group/scrub touch-none"
             >
-              <span ref={hoverTimeRef}>00:00</span>
-            </div>
-
-            <div className="relative w-full h-1 group-hover/scrub:h-1.5 rounded-full bg-white/25 overflow-hidden transition-[height] duration-150">
-              {/* Buffered indicator */}
+              {/* Hover timestamp preview tooltip (direct-DOM updated) */}
               <div
-                ref={bufferedFillRef}
-                className="absolute inset-y-0 left-0 bg-white/35 rounded-full"
-              />
-              {/* Played progress indicator */}
-              <div
-                ref={progressFillRef}
-                className={`absolute inset-y-0 left-0 rounded-full ${
-                  isLive ? 'bg-rose-500' : 'bg-sky-400'
-                }`}
-              />
-              {/* Optional Chapter ticks */}
-              {!isLive &&
-                sortedChapters.length > 0 &&
-                (() => {
-                  const total = getSeekableRange(videoRef.current, fallbackDurationRef.current).duration;
-                  if (total <= 0) return null;
-                  return sortedChapters.map((ch) => {
-                    const pct = Math.max(0, Math.min(100, (ch.timeSec / total) * 100));
-                    return (
-                      <span
-                        key={ch.id}
-                        title={ch.label}
-                        className="absolute top-0 bottom-0 w-0.5 bg-black/75"
-                        style={{ left: `${pct}%` }}
-                      />
-                    );
-                  });
-                })()}
-            </div>
-
-            {/* Scrubber Thumb */}
-            <div
-              ref={progressThumbRef}
-              className={`pointer-events-none absolute w-3.5 h-3.5 rounded-full -translate-x-1/2 shadow-lg transition-transform duration-150 group-hover/scrub:scale-125 ${
-                isLive ? 'bg-rose-500 ring-2 ring-white' : 'bg-white ring-2 ring-sky-400'
-              }`}
-            />
-          </div>
-
-          {/* Control Buttons Row */}
-          <div className="flex items-center justify-between gap-1 text-white pt-0.5">
-            {/* Left Group */}
-            <div className="flex items-center gap-0.5 sm:gap-1 min-w-0">
-              <button
-                type="button"
-                onClick={togglePlay}
-                aria-label={isPlaying ? 'Pause' : 'Play'}
-                title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
-                className="w-9 h-9 flex items-center justify-center rounded-lg hover:bg-white/15 active:scale-95 transition-transform cursor-pointer shrink-0"
+                ref={hoverTooltipRef}
+                className="pointer-events-none absolute -top-8 -translate-x-1/2 px-2.5 py-0.5 rounded-lg bg-neutral-950/95 border border-white/20 text-white text-[11px] font-semibold tabular-nums shadow-xl opacity-0 transition-opacity duration-100 whitespace-nowrap"
               >
-                {isPlaying ? (
-                  <Pause className="w-5 h-5 fill-current" />
-                ) : (
-                  <Play className="w-5 h-5 fill-current ml-0.5" />
-                )}
-              </button>
-
-              {!isLive && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => seekBy(-10, 'left')}
-                    aria-label="Rewind 10 seconds"
-                    title="Rewind 10s (←)"
-                    className="w-9 h-9 flex items-center justify-center rounded-lg hover:bg-white/15 active:scale-95 transition-transform cursor-pointer relative shrink-0"
-                  >
-                    <RotateCcw className="w-4 h-4" />
-                    <span className="absolute text-[7px] font-black mt-0.5 tabular-nums">10</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => seekBy(10, 'right')}
-                    aria-label="Forward 10 seconds"
-                    title="Forward 10s (→)"
-                    className="w-9 h-9 flex items-center justify-center rounded-lg hover:bg-white/15 active:scale-95 transition-transform cursor-pointer relative shrink-0"
-                  >
-                    <RotateCw className="w-4 h-4" />
-                    <span className="absolute text-[7px] font-black mt-0.5 tabular-nums">10</span>
-                  </button>
-                </>
-              )}
-
-              {/* Volume Button + Slider */}
-              <div className="flex items-center group/vol shrink-0">
-                <button
-                  type="button"
-                  onClick={toggleMute}
-                  aria-label={isMuted ? 'Unmute' : 'Mute'}
-                  title={isMuted ? 'Unmute (M)' : 'Mute (M)'}
-                  className="w-9 h-9 flex items-center justify-center rounded-lg hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
-                >
-                  <VolumeIcon className={`w-4 h-4 sm:w-[18px] sm:h-[18px] ${isMuted ? 'text-rose-300' : ''}`} />
-                </button>
-                <div className="hidden sm:flex items-center w-0 group-hover/vol:w-20 focus-within:w-20 overflow-hidden transition-[width] duration-200 ease-out">
-                  <input
-                    type="range"
-                    aria-label="Volume"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={isMuted ? 0 : volume}
-                    onChange={(e) => handleVolumeChange(Number(e.target.value))}
-                    className="w-18 accent-sky-400 cursor-pointer ml-0.5"
-                  />
-                </div>
+                <span ref={hoverTimeRef}>00:00</span>
               </div>
 
-              {/* Live Badge OR Direct-DOM Timecode */}
-              {isLive ? (
-                <button
-                  ref={liveEdgeBtnRef}
-                  data-at-live="true"
-                  type="button"
-                  onClick={jumpToLiveEdge}
-                  title="Jump to real-time live edge (L)"
-                  className="study-player-live-btn h-7 px-2.5 ml-1 rounded-md bg-rose-600/90 hover:bg-rose-500 border border-rose-400/50 text-white text-[11px] font-bold tracking-wide uppercase inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
-                >
-                  <span className="study-live-dot w-2 h-2 rounded-full bg-white shrink-0" />
-                  <span ref={timeTextRef} className="tabular-nums">
-                    Live
-                  </span>
-                </button>
-              ) : (
-                <span
-                  ref={timeTextRef}
-                  className="text-[11px] sm:text-xs font-medium tabular-nums text-white/95 ml-1 whitespace-nowrap shrink-0"
-                >
-                  00:00 / --:--
-                </span>
-              )}
+              <div className="relative w-full h-1.5 group-hover/scrub:h-2.5 rounded-full bg-white/25 overflow-hidden transition-[height] duration-150">
+                {/* Buffered indicator */}
+                <div
+                  ref={bufferedFillRef}
+                  className="absolute inset-y-0 left-0 bg-white/35 rounded-full"
+                />
+                {/* Played progress indicator */}
+                <div
+                  ref={progressFillRef}
+                  className={`absolute inset-y-0 left-0 rounded-full ${
+                    isLive ? 'bg-rose-500' : 'bg-gradient-to-r from-sky-400 to-cyan-300'
+                  }`}
+                />
+                {/* Optional Chapter ticks */}
+                {!isLive &&
+                  sortedChapters.length > 0 &&
+                  (() => {
+                    const total = getSeekableRange(videoRef.current, fallbackDurationRef.current).duration;
+                    if (total <= 0) return null;
+                    return sortedChapters.map((ch) => {
+                      const pct = Math.max(0, Math.min(100, (ch.timeSec / total) * 100));
+                      return (
+                        <span
+                          key={ch.id}
+                          title={ch.label}
+                          className="absolute top-0 bottom-0 w-0.5 bg-black/75"
+                          style={{ left: `${pct}%` }}
+                        />
+                      );
+                    });
+                  })()}
+              </div>
+
+              {/* Scrubber Thumb */}
+              <div
+                ref={progressThumbRef}
+                className={`pointer-events-none absolute w-4 h-4 rounded-full -translate-x-1/2 shadow-[0_2px_10px_rgba(0,0,0,0.65)] transition-transform duration-150 group-hover/scrub:scale-120 ${
+                  isLive ? 'bg-rose-500 ring-2 ring-white' : 'bg-white ring-2 ring-sky-400'
+                }`}
+              />
             </div>
 
-            {/* Right Group */}
-            <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
-              {!isLive && (
+            {/* Control Buttons Row */}
+            <div className="flex items-center justify-between gap-1 text-white pt-0.5">
+              {/* Left Group */}
+              <div className="flex items-center gap-0.5 sm:gap-1 min-w-0">
+                <button
+                  type="button"
+                  onClick={togglePlay}
+                  aria-label={isPlaying ? 'Pause' : 'Play'}
+                  title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
+                  className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform cursor-pointer shrink-0"
+                >
+                  {isPlaying ? (
+                    <Pause className="w-5 h-5 fill-current" />
+                  ) : (
+                    <Play className="w-5 h-5 fill-current ml-0.5" />
+                  )}
+                </button>
+
+                {!isLive && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => seekBy(-10, 'left')}
+                      aria-label="Rewind 10 seconds"
+                      title="Rewind 10s (←)"
+                      className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform cursor-pointer relative shrink-0"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      <span className="absolute text-[7px] font-black mt-0.5 tabular-nums">10</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => seekBy(10, 'right')}
+                      aria-label="Forward 10 seconds"
+                      title="Forward 10s (→)"
+                      className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform cursor-pointer relative shrink-0"
+                    >
+                      <RotateCw className="w-4 h-4" />
+                      <span className="absolute text-[7px] font-black mt-0.5 tabular-nums">10</span>
+                    </button>
+                  </>
+                )}
+
+                {/* Volume Button + Expanding Slider with % */}
+                <div className="flex items-center group/vol shrink-0">
+                  <button
+                    type="button"
+                    onClick={toggleMute}
+                    aria-label={isMuted ? 'Unmute' : 'Mute'}
+                    title={isMuted ? 'Unmute (M)' : 'Mute (M)'}
+                    className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
+                  >
+                    <VolumeIcon className={`w-4 h-4 sm:w-[18px] sm:h-[18px] ${isMuted ? 'text-rose-300' : ''}`} />
+                  </button>
+                  <div className="hidden sm:flex items-center gap-1.5 w-0 group-hover/vol:w-28 focus-within:w-28 overflow-hidden transition-[width] duration-200 ease-out">
+                    <input
+                      type="range"
+                      aria-label="Volume"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={isMuted ? 0 : volume}
+                      onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                      className="w-18 accent-sky-400 cursor-pointer ml-0.5"
+                    />
+                    <span className="text-[10px] text-slate-300 font-semibold tabular-nums w-7 shrink-0">
+                      {isMuted ? '0%' : `${Math.round(volume * 100)}%`}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Live Badge OR Direct-DOM Timecode */}
+                {isLive ? (
+                  <button
+                    ref={liveEdgeBtnRef}
+                    data-at-live="true"
+                    type="button"
+                    onClick={jumpToLiveEdge}
+                    title="Jump to real-time live edge (L)"
+                    className="study-player-live-btn h-7 px-2.5 ml-1 rounded-lg bg-rose-600/90 hover:bg-rose-500 border border-rose-400/50 text-white text-[11px] font-bold tracking-wide uppercase inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <span className="study-live-dot w-2 h-2 rounded-full bg-white shrink-0" />
+                    <span ref={timeTextRef} className="tabular-nums">
+                      Live
+                    </span>
+                  </button>
+                ) : (
+                  <span
+                    ref={timeTextRef}
+                    className="text-[11px] sm:text-xs font-medium tabular-nums text-white/95 ml-1 whitespace-nowrap shrink-0"
+                  >
+                    00:00 / --:--
+                  </span>
+                )}
+              </div>
+
+              {/* Right Group */}
+              <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                {!isLive && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextIdx = (SPEED_OPTIONS.indexOf(playbackRate) + 1) % SPEED_OPTIONS.length;
+                      const nextRate = SPEED_OPTIONS[nextIdx];
+                      setPlaybackRate(nextRate);
+                      showActionHud(`Speed: ${nextRate}x`);
+                    }}
+                    title="Cycle playback speed"
+                    aria-label={`Playback speed ${playbackRate}x`}
+                    className={`h-8 sm:h-9 px-2 sm:px-2.5 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 text-[11px] sm:text-xs font-bold tabular-nums cursor-pointer whitespace-nowrap border transition-colors ${
+                      playbackRate !== 1
+                        ? 'text-sky-300 border-sky-400/35 bg-sky-500/15'
+                        : 'text-white border-transparent'
+                    }`}
+                  >
+                    {playbackRate}x
+                  </button>
+                )}
+
+                {onToggleComments && (
+                  <button
+                    type="button"
+                    onClick={onToggleComments}
+                    aria-label="Comments"
+                    title="Comments"
+                    className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                  </button>
+                )}
+
+                {onToggleNotes && (
+                  <button
+                    type="button"
+                    onClick={onToggleNotes}
+                    aria-label="Notes and materials"
+                    title="Notes & Materials"
+                    className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
+                  >
+                    <FileText className="w-4 h-4" />
+                  </button>
+                )}
+
+                {onToggleDetails && (
+                  <button
+                    type="button"
+                    onClick={onToggleDetails}
+                    aria-label="Lecture details"
+                    title="Details"
+                    className="hidden md:flex w-9 h-9 items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
+                  >
+                    <Info className="w-4 h-4" />
+                  </button>
+                )}
+
+                {/* Screen Lock Toggle (prevents accidental taps while taking notes) */}
                 <button
                   type="button"
                   onClick={() => {
-                    const nextIdx = (SPEED_OPTIONS.indexOf(playbackRate) + 1) % SPEED_OPTIONS.length;
-                    setPlaybackRate(SPEED_OPTIONS[nextIdx]);
+                    setIsLocked(true);
+                    setSettingsOpen('none');
+                    setControlsVisible(false);
                   }}
-                  title="Cycle playback speed"
-                  aria-label={`Playback speed ${playbackRate}x`}
-                  className={`hidden sm:flex h-8 px-2 items-center justify-center rounded-lg hover:bg-white/15 text-xs font-semibold tabular-nums cursor-pointer whitespace-nowrap ${
-                    playbackRate !== 1 ? 'text-sky-300' : 'text-white'
-                  }`}
+                  aria-label="Lock screen controls"
+                  title="Lock controls"
+                  className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
                 >
-                  {playbackRate}x
+                  <Unlock className="w-4 h-4" />
                 </button>
-              )}
 
-              {onToggleComments && (
+                {typeof document !== 'undefined' && 'pictureInPictureEnabled' in document && (
+                  <button
+                    type="button"
+                    onClick={() => void togglePiP()}
+                    aria-label="Picture in Picture"
+                    title="Picture in Picture"
+                    className="hidden sm:flex w-9 h-9 items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
+                  >
+                    <PictureInPicture2 className="w-4 h-4" />
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={onToggleComments}
-                  aria-label="Comments"
-                  title="Comments"
-                  className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-lg hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
+                  onClick={() => void toggleFullscreen()}
+                  aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                  title={isFullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
+                  className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-xl hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
                 >
-                  <MessageSquare className="w-4 h-4" />
+                  {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
                 </button>
-              )}
-
-              {onToggleNotes && (
-                <button
-                  type="button"
-                  onClick={onToggleNotes}
-                  aria-label="Notes and materials"
-                  title="Notes & Materials"
-                  className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-lg hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
-                >
-                  <FileText className="w-4 h-4" />
-                </button>
-              )}
-
-              {onToggleDetails && (
-                <button
-                  type="button"
-                  onClick={onToggleDetails}
-                  aria-label="Lecture details"
-                  title="Details"
-                  className="hidden md:flex w-9 h-9 items-center justify-center rounded-lg hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
-                >
-                  <Info className="w-4 h-4" />
-                </button>
-              )}
-
-              {/* Screen Lock Toggle (prevents accidental taps while taking notes) */}
-              <button
-                type="button"
-                onClick={() => {
-                  setIsLocked(true);
-                  setSettingsOpen('none');
-                  setControlsVisible(false);
-                }}
-                aria-label="Lock screen controls"
-                title="Lock controls"
-                className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-lg hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
-              >
-                <Unlock className="w-4 h-4" />
-              </button>
-
-              {typeof document !== 'undefined' && 'pictureInPictureEnabled' in document && (
-                <button
-                  type="button"
-                  onClick={() => void togglePiP()}
-                  aria-label="Picture in Picture"
-                  title="Picture in Picture"
-                  className="hidden sm:flex w-9 h-9 items-center justify-center rounded-lg hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
-                >
-                  <PictureInPicture2 className="w-4 h-4" />
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => void toggleFullscreen()}
-                aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-                title={isFullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}
-                className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-lg hover:bg-white/15 active:scale-95 transition-transform cursor-pointer"
-              >
-                {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-              </button>
+              </div>
             </div>
           </div>
         </div>

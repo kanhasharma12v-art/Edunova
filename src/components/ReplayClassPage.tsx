@@ -1208,12 +1208,42 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (file.size > 245 * 1024 * 1024) {
+      setUploadError('Video file must be 245 MB or smaller.');
+      return;
+    }
     setUploading(true);
-    setUploadPct(0);
+    setUploadPct(2);
     setUploadError(null);
+
     try {
-      const url = await uploadMedia(file, `live_recordings/${Date.now()}_${file.name}`, (p: number) => setUploadPct(p), { folder: 'live_recordings' });
-      const nowIso = new Date().toISOString();
+      // Detect exact duration in parallel so seeking & timeline work immediately
+      const durationPromise = new Promise<number>((resolve) => {
+        try {
+          const objUrl = URL.createObjectURL(file);
+          const probe = document.createElement('video');
+          probe.preload = 'metadata';
+          const done = (val: number) => {
+            try {
+              URL.revokeObjectURL(objUrl);
+            } catch {}
+            resolve(Number.isFinite(val) && val > 0 ? Math.round(val) : 0);
+          };
+          const timer = window.setTimeout(() => done(0), 5000);
+          probe.onloadedmetadata = () => {
+            window.clearTimeout(timer);
+            done(probe.duration);
+          };
+          probe.onerror = () => {
+            window.clearTimeout(timer);
+            done(0);
+          };
+          probe.src = objUrl;
+        } catch {
+          resolve(0);
+        }
+      });
+
       const token =
         sessionToken ||
         (() => {
@@ -1223,6 +1253,48 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
             return '';
           }
         })();
+
+      // Upload raw binary video directly (fast, zero Base64 overhead, supports MP4/MOV/WebM/MKV up to 250 MB)
+      const uploadResp = await new Promise<{ ok: boolean; status: number; body: any }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        const endpoint = `/api/upload/media-binary?folder=live_recordings&fileName=${encodeURIComponent(file.name)}`;
+        xhr.open('POST', endpoint, true);
+        xhr.withCredentials = true;
+        xhr.setRequestHeader('Content-Type', file.type || 'video/mp4');
+        if (role) xhr.setRequestHeader('x-edunova-role', role);
+        if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        xhr.timeout = 300_000;
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable) {
+            const pct = Math.min(95, Math.max(5, Math.round((evt.loaded / evt.total) * 95)));
+            setUploadPct(pct);
+          }
+        };
+        xhr.onload = () => {
+          let body: any = {};
+          try {
+            body = JSON.parse(xhr.responseText || '{}');
+          } catch {}
+          resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, body });
+        };
+        xhr.onerror = () => reject(new Error('Network error while uploading video.'));
+        xhr.ontimeout = () => reject(new Error('Video upload timed out. Please try a smaller file or stronger connection.'));
+        xhr.send(file);
+      });
+
+      let url = '';
+      if (uploadResp.ok && uploadResp.body?.url) {
+        url = String(uploadResp.body.url);
+      } else {
+        throw new Error(
+          uploadResp.body?.error || `Video upload failed (HTTP ${uploadResp.status}). Please make sure you are signed in as a teacher.`
+        );
+      }
+
+      const detectedDurationSec = await durationPromise;
+      setUploadPct(97);
+
+      const nowIso = new Date().toISOString();
       const recRes = await fetch(`/api/classes/${encodeURIComponent(liveClass.id)}/recording`, {
         method: 'POST',
         credentials: 'same-origin',
@@ -1236,6 +1308,9 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
           recordingStatus: 'PUBLISHED',
           status: 'AVAILABLE',
           publishedAt: nowIso,
+          ...(detectedDurationSec > 0
+            ? { recordingDurationSeconds: detectedDurationSec, recordedDuration: detectedDurationSec }
+            : {}),
           title: classDoc.title,
           classLevel: classDoc.classLevel,
           subjectId: classDoc.subjectId,
@@ -1247,28 +1322,39 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
           chapterFolderId: classDoc.chapterFolderId,
         }),
       });
-      if (!recRes.ok && !auth.currentUser) {
+      if (!recRes.ok) {
         const errData = await recRes.json().catch(() => ({}));
-        throw new Error(errData?.error || 'Could not save uploaded recording.');
+        if (!auth.currentUser) {
+          throw new Error(errData?.error || 'Could not save uploaded recording.');
+        }
       }
 
       if (auth.currentUser) {
         await updateDoc(doc(db, 'liveClasses', liveClass.id), {
           recordingUrl: url,
+          videoUrl: url,
           recordingStatus: 'PUBLISHED',
           status: 'AVAILABLE',
           publishedAt: nowIso,
           updatedAt: nowIso,
+          ...(detectedDurationSec > 0
+            ? { recordingDurationSeconds: detectedDurationSec, recordedDuration: detectedDurationSec }
+            : {}),
         }).catch(() => {});
       }
 
+      setUploadPct(100);
       setClassDoc((prev) => ({
         ...prev,
         recordingUrl: url,
+        videoUrl: url,
         recordingStatus: 'PUBLISHED',
         status: 'AVAILABLE',
         publishedAt: nowIso,
         updatedAt: nowIso,
+        ...(detectedDurationSec > 0
+          ? { recordingDurationSeconds: detectedDurationSec, recordedDuration: detectedDurationSec }
+          : {}),
       }));
     } catch (err: any) {
       setUploadError(err?.message || 'Video upload failed.');

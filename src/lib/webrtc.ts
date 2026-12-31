@@ -454,8 +454,8 @@ export class ClassroomRecorder {
       }
       const candidates = liveAudioCount > 0
         ? [
-            'video/webm;codecs=vp9,opus',
             'video/webm;codecs=vp8,opus',
+            'video/webm;codecs=vp9,opus',
             'video/webm;codecs=h264,opus',
             'video/webm',
             'video/mp4',
@@ -472,8 +472,8 @@ export class ClassroomRecorder {
       this.mimeType = supported || '';
 
       const options: MediaRecorderOptions = supported
-        ? { mimeType: supported, videoBitsPerSecond: 1_600_000, audioBitsPerSecond: 128_000 }
-        : { videoBitsPerSecond: 1_600_000, audioBitsPerSecond: 128_000 };
+        ? { mimeType: supported, videoBitsPerSecond: 2_200_000, audioBitsPerSecond: 128_000 }
+        : { videoBitsPerSecond: 2_200_000, audioBitsPerSecond: 128_000 };
       this.mediaRecorder = new MediaRecorder(stream, options);
 
       this.mediaRecorder.ondataavailable = (event) => {
