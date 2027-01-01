@@ -1,0 +1,17 @@
+{
+  "id": "snap_2026-12-31T17-50-19-004Z",
+  "createdAt": "2026-12-31T17:50:19.006Z",
+  "files": [
+    "community_store.json",
+    "live_classes_store.json",
+    "playback_progress.json",
+    "replay_comments.json",
+    "sessions_store.json",
+    "subjects_store.json",
+    "teacher_assignments_store.json",
+    "watch_progress.json"
+  ],
+  "totalBytes": 20168,
+  "reason": "startup",
+  "version": "0.1.0"
+}

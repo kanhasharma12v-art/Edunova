@@ -331,9 +331,25 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
 
     const commitMerged = (fsList: LiveClass[], srvList: LiveClass[]) => {
       if (!isSubscribed) return;
-      const merged = mergeClassLists(fsList, srvList).filter(
-        (c) => c?.id && !deletedClassIdsRef.current.has(c.id)
-      );
+      let endedSet = new Set<string>();
+      try {
+        const rawEnded = localStorage.getItem('edunova_ended_class_ids_v1');
+        if (rawEnded) {
+          const parsed = JSON.parse(rawEnded);
+          if (Array.isArray(parsed)) endedSet = new Set(parsed.map(String));
+        }
+      } catch {}
+      const merged = mergeClassLists(fsList, srvList)
+        .filter((c) => c?.id && !deletedClassIdsRef.current.has(c.id))
+        .map((c) => {
+          if (endedSet.has(String(c.id)) && (c.status === 'LIVE' || c.status === 'SCHEDULED')) {
+            return {
+              ...c,
+              status: (c.recordingUrl ? 'AVAILABLE' : 'ENDED') as LiveClass['status'],
+            };
+          }
+          return c;
+        });
       setLiveClasses(merged);
     };
 
@@ -751,12 +767,24 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
   const markClassEndedLocally = (cls: LiveClass): LiveClass => {
     const endedAtIso = new Date().toISOString();
     const endedStatus: LiveClass['status'] = cls.recordingUrl ? 'AVAILABLE' : 'ENDED';
+    const resolvedEndedAt = cls.actualEndedAt || endedAtIso;
     const endedObj: LiveClass = {
       ...cls,
       status: endedStatus,
-      actualEndedAt: cls.actualEndedAt || endedAtIso,
+      actualEndedAt: resolvedEndedAt,
       updatedAt: endedAtIso,
     };
+    try {
+      const rawEnded = localStorage.getItem('edunova_ended_class_ids_v1');
+      const set = new Set<string>(rawEnded ? JSON.parse(rawEnded) : []);
+      set.add(String(cls.id));
+      localStorage.setItem('edunova_ended_class_ids_v1', JSON.stringify(Array.from(set).slice(-300)));
+    } catch {}
+    window.dispatchEvent(
+      new CustomEvent('edunova:live_class_mutated', {
+        detail: { action: 'ended', classId: cls.id, status: endedStatus, actualEndedAt: resolvedEndedAt },
+      })
+    );
     setLiveClasses((prev) => prev.map((c) => (c.id === cls.id ? endedObj : c)));
     return endedObj;
   };
@@ -826,10 +854,18 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
     const { mode, cls } = pendingDeleteAction;
     setDeletingBusy(true);
     try {
-      const idToken = currentUser ? await currentUser.getIdToken().catch(() => null) : null;
-      const bearer = idToken || sessionToken || '';
+      // Use EduNova server sessionToken (NOT Firebase idToken) so resolveRequesterRole() recognizes admin/teacher
+      const serverToken =
+        sessionToken ||
+        (() => {
+          try {
+            return localStorage.getItem('edunova_session_token') || '';
+          } catch {
+            return '';
+          }
+        })();
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (bearer) headers.Authorization = `Bearer ${bearer}`;
+      if (serverToken) headers.Authorization = `Bearer ${serverToken}`;
       headers['x-edunova-role'] = role || 'teacher';
       headers['x-edunova-uid'] = currentUid;
       headers['x-edunova-name'] = encodeURIComponent(userProfile?.displayName || currentUser?.displayName || 'Instructor');
@@ -880,19 +916,30 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
         }
         setSuccessToast(`Recording video removed from "${cls.title}".`);
       } else {
-        const [srvRes] = await Promise.allSettled([
+        const [srvRes, fsRes] = await Promise.allSettled([
           fetch(`/api/live/classes/${encodeURIComponent(cls.id)}`, {
             method: 'DELETE',
             headers,
           }),
-          deleteDoc(doc(db, 'liveClasses', cls.id)).catch(() => {}),
+          deleteDoc(doc(db, 'liveClasses', cls.id)),
         ]);
-        if (srvRes.status === 'fulfilled' && !srvRes.value.ok) {
-          const errJson = await srvRes.value.json().catch(() => ({}));
+        const srvOk =
+          srvRes.status === 'fulfilled' && (srvRes.value.ok || srvRes.value.status === 404);
+        const fsOk = fsRes.status === 'fulfilled';
+        if (!srvOk && !fsOk) {
+          const errJson =
+            srvRes.status === 'fulfilled'
+              ? await srvRes.value.json().catch(() => ({}))
+              : {};
           throw new Error(errJson?.error || 'Could not delete class.');
         }
         deletedClassIdsRef.current.add(cls.id);
         persistDeletedClassIds();
+        window.dispatchEvent(
+          new CustomEvent('edunova:live_class_mutated', {
+            detail: { action: 'deleted', classId: cls.id },
+          })
+        );
         setLiveClasses((prev) => prev.filter((c) => c.id !== cls.id));
         if (selectedClassForReplay?.id === cls.id) {
           closeReplayWithUrl();

@@ -339,6 +339,43 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["id", "studentId", "studentName", "classLevel", "status", "codeSalt", "codeHash"]
+    },
+    "BackupSnapshot": {
+      "title": "BackupSnapshot",
+      "description": "Admin-only cloud backup snapshot metadata summarizing backed-up platform collections",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "label": { "type": "string", "maxLength": 160 },
+        "reason": { "type": "string", "maxLength": 64 },
+        "totalItems": { "type": "number" },
+        "counts": { "type": "object" },
+        "visibilitySummary": { "type": "object" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "label", "totalItems", "createdAt", "createdBy"]
+    },
+    "BackupVaultItem": {
+      "title": "BackupVaultItem",
+      "description": "Admin-only permanent backup vault entry storing entity snapshot and visibility customization",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "collection": { "type": "string", "maxLength": 48 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 240 },
+        "subtitle": { "type": "string", "maxLength": 240 },
+        "visibility": { "type": "string", "enum": ["everyone", "teachers_admin", "admin_only", "trash"] },
+        "hiddenClassLevels": { "type": "array" },
+        "source": { "type": "string", "enum": ["cloud", "server", "local", "snapshot", "import"] },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "snapshotPayload": { "type": "object" },
+        "backedUpAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "collection", "entityId", "title", "visibility", "backedUpAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -417,6 +454,14 @@
     "/studentAccessCodes/{codeId}": {
       "schema": "StudentAccessCode",
       "description": "Admin-only permanent cloud backup of hashed student access code records"
+    },
+    "/backupSnapshots/{snapshotId}": {
+      "schema": "BackupSnapshot",
+      "description": "Admin-only cloud backup snapshot metadata for full platform recovery"
+    },
+    "/backupVault/{itemId}": {
+      "schema": "BackupVaultItem",
+      "description": "Admin-only permanent backup and visibility control vault for classes, students, teachers, subjects, chapters, and assets"
     }
   }
 }

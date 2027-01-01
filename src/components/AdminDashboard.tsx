@@ -55,6 +55,7 @@ import { SUBJECTS } from '../lib/constants';
 import { AdminTeacherAssignmentsPanel } from './AdminTeacherAssignmentsPanel';
 import { AdminPlatformControlsPanel } from './AdminPlatformControlsPanel';
 import { AdminStudentAccessPanel } from './AdminStudentAccessPanel';
+import { AdminBackupVaultPanel } from './AdminBackupVaultPanel';
 import { useAuth } from '../context/AuthContext';
 
 export interface AccessCodeRecord {
@@ -112,6 +113,9 @@ interface AdminDashboardProps {
   quizzes: Quiz[];
   materials: StudyMaterial[];
   topics?: TopicItem[];
+  liveClasses?: any[];
+  subjectFolders?: any[];
+  chapterFolders?: any[];
   onOpenDoubt: (doubt: Doubt) => void;
   onEditDoubtSubject?: (doubt: Doubt) => void;
   onNavigateTab: (tab: TabType) => void;
@@ -134,6 +138,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   quizzes,
   materials,
   topics = [],
+  liveClasses = [],
+  subjectFolders = [],
+  chapterFolders = [],
   onOpenDoubt,
   onEditDoubtSubject,
   onNavigateTab,
@@ -149,7 +156,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onPurgeAllData,
 }) => {
   const { setupAdminPassword } = useAuth();
-  const [activeTab, setActiveTab] = useState<'platform' | 'students' | 'codes' | 'teachers' | 'overview' | 'doubts' | 'solutions' | 'subjects' | 'security'>('teachers');
+  const [activeTab, setActiveTab] = useState<'platform' | 'students' | 'codes' | 'teachers' | 'backups' | 'overview' | 'doubts' | 'solutions' | 'subjects' | 'security'>('teachers');
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'accepted' | 'solved'>('all');
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
@@ -399,6 +406,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           { id: 'teachers' as const, label: 'Teacher Codes' },
           { id: 'students' as const, label: 'Student Codes' },
           { id: 'platform' as const, label: 'Doubt Subjects & Live' },
+          { id: 'backups' as const, label: 'Backup & Recovery' },
           { id: 'overview' as const, label: 'Overview' },
           { id: 'doubts' as const, label: `Doubts (${doubts.length})` },
           { id: 'solutions' as const, label: `Solutions (${solutions.length})` },
@@ -431,6 +439,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* 3c. Tab: Subjects CRUD, All Live Classes End/Delete & Reports 1-Tap Block */}
       {activeTab === 'platform' && <AdminPlatformControlsPanel />}
+
+      {/* 3d. Tab: Full Backup Vault, Disappeared-Data Recovery & Per-Item Visibility */}
+      {activeTab === 'backups' && (
+        <AdminBackupVaultPanel
+          extraLiveData={{
+            liveClasses,
+            subjectFolders,
+            chapterFolders,
+            topics,
+            materials,
+            quizzes,
+            doubts,
+            solutions,
+            students: studentsList,
+          }}
+        />
+      )}
 
       {/* 4. Tab: Overview & Quick Review */}
       {activeTab === 'overview' && (

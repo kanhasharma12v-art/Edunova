@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { collection, getDocs, onSnapshot, query, limit } from 'firebase/firestore';
 import { db, auth } from './firebase';
 import { SUBJECTS, matchesStudentClass } from './constants';
+import { getVisibilityRegistrySync, isItemVisibleForRole } from './visibilityVault';
 
 export const ALL_CLASS_LEVELS = ['Class 9', 'Class 10', 'Class 11', 'Class 12'] as const;
 
@@ -116,6 +117,9 @@ export function filterSubjectsForStudent(
 ): ManagedSubject[] {
   return subjects.filter((sub) => {
     if (sub.visibleToStudents === false) return false;
+    if (!isItemVisibleForRole(getVisibilityRegistrySync(), 'subjects', sub.id, 'student', studentClassLevel)) {
+      return false;
+    }
     if (!studentClassLevel) return true;
     const classes = sub.classLevels && sub.classLevels.length > 0 ? sub.classLevels : undefined;
     if (!classes) return true;
@@ -215,11 +219,17 @@ export function useManagedSubjects(): ManagedSubject[] {
       }
     };
 
+    const visibilityHandler = () => {
+      setSubjects((prev) => [...prev]);
+    };
+
     window.addEventListener(UPDATE_EVENT, handler);
+    window.addEventListener('edunova:visibility_registry_updated', visibilityHandler);
     return () => {
       active = false;
       if (unsubFirestore) unsubFirestore();
       window.removeEventListener(UPDATE_EVENT, handler);
+      window.removeEventListener('edunova:visibility_registry_updated', visibilityHandler);
     };
   }, []);
 

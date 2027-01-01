@@ -26,7 +26,6 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
   allowSkip = true,
 }) => {
   const mainVideoRef = useRef<HTMLVideoElement | null>(null);
-  const ambientVideoRef = useRef<HTMLVideoElement | null>(null);
   const exitCalledRef = useRef(false);
 
   const [exiting, setExiting] = useState(false);
@@ -38,18 +37,16 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
     exitCalledRef.current = true;
     try {
       mainVideoRef.current?.pause();
-      ambientVideoRef.current?.pause();
     } catch {
       // ignore
     }
     setExiting(true);
-    window.setTimeout(() => onComplete(), 360);
+    window.setTimeout(() => onComplete(), 320);
   };
 
   // Attempt unmuted playback immediately; fall back gracefully only if browser blocks autoplay audio
   useEffect(() => {
     const vid = mainVideoRef.current;
-    const amb = ambientVideoRef.current;
     if (!vid) return;
 
     let cancelled = false;
@@ -60,14 +57,12 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
       try {
         await vid.play();
         if (!cancelled) setNeedsSoundTap(false);
-        amb?.play().catch(() => {});
       } catch {
         // Browser blocked unmuted autoplay before gesture: play muted smoothly so user isn't stuck on frame 0
         try {
           vid.muted = true;
           await vid.play();
           if (!cancelled) setNeedsSoundTap(true);
-          amb?.play().catch(() => {});
         } catch {
           if (!cancelled) setNeedsSoundTap(true);
         }
@@ -86,7 +81,6 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
           setNeedsSoundTap(false);
         })
         .catch(() => {});
-      ambientVideoRef.current?.play().catch(() => {});
     };
 
     window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
@@ -96,34 +90,6 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
       cancelled = true;
       window.removeEventListener('pointerdown', unlockOnGesture);
       window.removeEventListener('keydown', unlockOnGesture);
-    };
-  }, []);
-
-  // Keep ambient backdrop synced to main video playback without React re-renders
-  useEffect(() => {
-    const vid = mainVideoRef.current;
-    const amb = ambientVideoRef.current;
-    if (!vid || !amb) return;
-
-    const syncTime = () => {
-      if (Math.abs(amb.currentTime - vid.currentTime) > 0.45) {
-        try {
-          amb.currentTime = vid.currentTime;
-        } catch {
-          // ignore
-        }
-      }
-    };
-    const onPlay = () => amb.play().catch(() => {});
-    const onPause = () => amb.pause();
-
-    vid.addEventListener('timeupdate', syncTime);
-    vid.addEventListener('play', onPlay);
-    vid.addEventListener('pause', onPause);
-    return () => {
-      vid.removeEventListener('timeupdate', syncTime);
-      vid.removeEventListener('play', onPlay);
-      vid.removeEventListener('pause', onPause);
     };
   }, []);
 
@@ -138,7 +104,7 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
     <div
       role="dialog"
       aria-label="EduNova intro animation"
-      className={`fixed inset-0 z-[100] w-screen h-dvh flex items-center justify-center overflow-hidden select-none transition-all duration-350 ${
+      className={`fixed inset-0 z-[100] w-screen h-dvh flex items-center justify-center overflow-hidden select-none transition-all duration-300 ${
         exiting ? 'opacity-0 scale-[1.02] pointer-events-none' : 'opacity-100 scale-100'
       }`}
       style={{
@@ -146,17 +112,14 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
           'radial-gradient(ellipse 80% 70% at 50% 48%, #2e18b5 0%, #160a52 55%, #07041c 100%)',
       }}
     >
-      {/* Ambient full-bleed blurred backdrop on wide/landscape devices (zero harsh black bars) */}
-      <video
-        ref={ambientVideoRef}
-        src={INTRO_VIDEO_SRC}
-        poster={INTRO_POSTER_SRC}
-        muted
-        playsInline
-        loop
-        preload="auto"
+      {/* Instant 0ms ambient backdrop using preloaded poster image (eliminates second 7.6MB video decoder!) */}
+      <img
+        src={INTRO_POSTER_SRC}
+        alt=""
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-42 brightness-75 saturate-125 hidden sm:block will-change-transform"
+        decoding="async"
+        className="pointer-events-none absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-55 brightness-75 saturate-125 hidden sm:block will-change-transform"
+        {...({ fetchPriority: 'high' } as React.ImgHTMLAttributes<HTMLImageElement>)}
       />
 
       {/* Crisp foreground video stage — untouched original quality, zero cropping on any aspect ratio */}
@@ -168,15 +131,17 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
           playsInline
           autoPlay
           preload="auto"
+          onCanPlay={() => setVideoReady(true)}
           onLoadedData={() => setVideoReady(true)}
           onEnded={() => handleExit()}
           onError={handleVideoError}
-          className={`w-full h-full object-cover sm:object-contain drop-shadow-[0_24px_60px_rgba(0,0,0,0.58)] transition-opacity duration-300 will-change-transform ${
+          className={`w-full h-full object-cover sm:object-contain drop-shadow-[0_24px_60px_rgba(0,0,0,0.58)] transition-opacity duration-200 will-change-transform ${
             videoReady ? 'opacity-100' : 'opacity-95'
           }`}
           style={{
             transform: 'translateZ(0)',
           }}
+          {...({ fetchPriority: 'high' } as React.VideoHTMLAttributes<HTMLVideoElement>)}
         />
       </div>
 

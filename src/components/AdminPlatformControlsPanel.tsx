@@ -316,20 +316,39 @@ export const AdminPlatformControlsPanel: React.FC = () => {
     try {
       const endedAt = new Date().toISOString();
       const nextStatus: LiveClass['status'] = cls.recordingUrl ? 'AVAILABLE' : 'ENDED';
-      const res = await fetch(`/api/classes/${encodeURIComponent(cls.id)}/end`, {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({
-          role: 'admin',
-          userId: currentUser?.uid || userProfile?.id || 'admin',
-          userName: userProfile?.displayName || 'Admin',
+      const [srvRes, fsRes] = await Promise.allSettled([
+        fetch(`/api/classes/${encodeURIComponent(cls.id)}/end`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            role: 'admin',
+            userId: currentUser?.uid || userProfile?.id || 'admin',
+            userName: userProfile?.displayName || 'Admin',
+            title: cls.title,
+            classLevel: cls.classLevel,
+            subjectId: cls.subjectId,
+            subjectName: cls.subjectName,
+          }),
         }),
-      });
-      if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
+        setDoc(doc(db, 'liveClasses', cls.id), { status: nextStatus, actualEndedAt: endedAt, updatedAt: endedAt }, { merge: true }),
+      ]);
+      const srvOk = srvRes.status === 'fulfilled' && srvRes.value.ok;
+      const fsOk = fsRes.status === 'fulfilled';
+      if (!srvOk && !fsOk) {
+        const d = srvRes.status === 'fulfilled' ? await srvRes.value.json().catch(() => ({})) : {};
         throw new Error(d.error || 'Could not end class.');
       }
-      await setDoc(doc(db, 'liveClasses', cls.id), { status: nextStatus, actualEndedAt: endedAt, updatedAt: endedAt }, { merge: true }).catch(() => {});
+      try {
+        const rawEnded = localStorage.getItem('edunova_ended_class_ids_v1');
+        const set = new Set<string>(rawEnded ? JSON.parse(rawEnded) : []);
+        set.add(String(cls.id));
+        localStorage.setItem('edunova_ended_class_ids_v1', JSON.stringify(Array.from(set).slice(-300)));
+      } catch {}
+      window.dispatchEvent(
+        new CustomEvent('edunova:live_class_mutated', {
+          detail: { action: 'ended', classId: cls.id, status: nextStatus, actualEndedAt: endedAt },
+        })
+      );
       setLiveClasses((prev) => prev.map((c) => (c.id === cls.id ? { ...c, status: nextStatus, actualEndedAt: endedAt } : c)));
       setConfirmEndClassId(null);
       flash('ok', `Ended "${cls.title}".`);
@@ -340,15 +359,30 @@ export const AdminPlatformControlsPanel: React.FC = () => {
 
   const handleDeleteClass = async (cls: LiveClass) => {
     try {
-      const res = await fetch(`/api/live/classes/${encodeURIComponent(cls.id)}`, {
-        method: 'DELETE',
-        headers: authHeaders,
-      });
-      if (!res.ok && res.status !== 404) {
-        const d = await res.json().catch(() => ({}));
+      const [srvRes, fsRes] = await Promise.allSettled([
+        fetch(`/api/live/classes/${encodeURIComponent(cls.id)}`, {
+          method: 'DELETE',
+          headers: authHeaders,
+        }),
+        deleteDoc(doc(db, 'liveClasses', cls.id)),
+      ]);
+      const srvOk = srvRes.status === 'fulfilled' && (srvRes.value.ok || srvRes.value.status === 404);
+      const fsOk = fsRes.status === 'fulfilled';
+      if (!srvOk && !fsOk) {
+        const d = srvRes.status === 'fulfilled' ? await srvRes.value.json().catch(() => ({})) : {};
         throw new Error(d.error || 'Could not delete class.');
       }
-      await deleteDoc(doc(db, 'liveClasses', cls.id)).catch(() => {});
+      try {
+        const rawDel = localStorage.getItem('edunova_deleted_live_classes_v1');
+        const set = new Set<string>(rawDel ? JSON.parse(rawDel) : []);
+        set.add(String(cls.id));
+        localStorage.setItem('edunova_deleted_live_classes_v1', JSON.stringify(Array.from(set).slice(-500)));
+      } catch {}
+      window.dispatchEvent(
+        new CustomEvent('edunova:live_class_mutated', {
+          detail: { action: 'deleted', classId: cls.id },
+        })
+      );
       setLiveClasses((prev) => prev.filter((c) => c.id !== cls.id));
       setConfirmDeleteClassId(null);
       flash('ok', `Deleted "${cls.title}" permanently.`);

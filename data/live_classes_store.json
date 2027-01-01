@@ -21,13 +21,14 @@
     "classType": "Regular Lecture",
     "recordingPreference": "record",
     "studentAccess": "batch",
-    "status": "LIVE",
+    "status": "ENDED",
     "mediaRoomId": "room-1798626526428-y2m49y",
     "recordingStatus": "NOT_STARTED",
     "createdAt": "2026-12-30T10:28:47.421Z",
-    "updatedAt": "2026-12-30T10:29:02.850Z",
+    "updatedAt": "2026-12-31T17:52:00.627Z",
     "actualStartedAt": "2026-12-30T10:29:02.850Z",
-    "recordingDurationSeconds": 0
+    "recordingDurationSeconds": 0,
+    "actualEndedAt": "2026-12-31T17:52:00.627Z"
   },
   {
     "id": "live_1798624542588_4q7tloj",

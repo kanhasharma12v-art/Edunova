@@ -1,5 +1,5 @@
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
 import dotenv from 'dotenv';
 import path from 'path';
@@ -465,6 +465,41 @@ function mergeRecoveredLiveClass(targetMap: Map<string, any>, candidate: any): b
 function loadPersistedLiveClasses() {
   try {
     const byId = new Map<string, any>();
+    // FIRST restore deleted_live_classes tombstones from rolling backup snapshots
+    // so a missing data/deleted_live_classes.json can NEVER resurrect a deleted class
+    const backupsDir = path.join(DATA_DIR, 'backups');
+    let snapshotDirs: string[] = [];
+    if (fs.existsSync(backupsDir)) {
+      snapshotDirs = fs
+        .readdirSync(backupsDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && d.name.startsWith('snap_'))
+        .map((d) => d.name)
+        .sort()
+        .reverse();
+      let restoredTombstones = false;
+      for (const dirName of snapshotDirs) {
+        const deletedSnapFile = path.join(backupsDir, dirName, 'deleted_live_classes.json');
+        if (!fs.existsSync(deletedSnapFile)) continue;
+        try {
+          const snapDeleted = JSON.parse(fs.readFileSync(deletedSnapFile, 'utf8'));
+          if (Array.isArray(snapDeleted)) {
+            for (const rawId of snapDeleted) {
+              const cleanId = typeof rawId === 'string' ? rawId.trim() : '';
+              if (cleanId && !deletedLiveClassIds.has(cleanId)) {
+                deletedLiveClassIds.add(cleanId);
+                restoredTombstones = true;
+              }
+            }
+          }
+        } catch {
+          // Skip corrupt deleted_live_classes snapshot
+        }
+      }
+      if (restoredTombstones) {
+        persistDeletedLiveClassIds();
+      }
+    }
+
     const parsed = readJsonWithRollback<any[]>(LIVE_CLASSES_FILE, []);
     if (Array.isArray(parsed)) {
       for (const item of parsed) {
@@ -476,15 +511,8 @@ function loadPersistedLiveClasses() {
     const baseCount = byId.size;
     let recovered = false;
     // Recover any non-deleted live classes from rolling backup snapshots so a stale snapshot never wipes classes
-    const backupsDir = path.join(DATA_DIR, 'backups');
-    if (fs.existsSync(backupsDir)) {
-      const dirs = fs
-        .readdirSync(backupsDir, { withFileTypes: true })
-        .filter((d) => d.isDirectory() && d.name.startsWith('snap_'))
-        .map((d) => d.name)
-        .sort()
-        .reverse();
-      for (const dirName of dirs) {
+    if (snapshotDirs.length > 0) {
+      for (const dirName of snapshotDirs) {
         const snapFile = path.join(backupsDir, dirName, 'live_classes_store.json');
         if (!fs.existsSync(snapFile)) continue;
         try {
@@ -3643,10 +3671,15 @@ app.delete('/api/live/classes/:id', (req: Request, res: Response) => {
   if (!classId || !isSafeLibraryId(classId)) {
     return res.status(400).json({ error: 'Invalid live class ID.' });
   }
-  const idx = serverLiveClasses.findIndex((c) => c.id === classId);
-  if (idx >= 0) {
-    safeDeleteLocalUploadFile(serverLiveClasses[idx]?.recordingUrl);
-    serverLiveClasses.splice(idx, 1);
+  let removedAny = false;
+  for (let i = serverLiveClasses.length - 1; i >= 0; i -= 1) {
+    if (serverLiveClasses[i]?.id === classId) {
+      safeDeleteLocalUploadFile(serverLiveClasses[i]?.recordingUrl);
+      serverLiveClasses.splice(i, 1);
+      removedAny = true;
+    }
+  }
+  if (removedAny) {
     savePersistedLiveClasses();
   }
   if (classLifecycleMap.has(classId)) {
@@ -4740,6 +4773,353 @@ app.post('/api/ops/backups/restore', (req: Request, res: Response) => {
   } catch (err: any) {
     return res.status(400).json({ error: err?.message || 'Restore failed.' });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Visibility Registry & Backup Recovery Vault APIs (Server-side mirror)
+// ---------------------------------------------------------------------------
+interface ServerVisibilityRegistry {
+  hiddenFromEveryone: Record<string, string[]>;
+  hiddenFromStudents: Record<string, string[]>;
+  hiddenByClass: Record<string, Record<string, string[]>>;
+  updatedAt: string;
+}
+
+const VISIBILITY_REGISTRY_FILE = path.join(DATA_DIR, 'visibility_registry.json');
+let visibilityRegistry: ServerVisibilityRegistry = {
+  hiddenFromEveryone: {},
+  hiddenFromStudents: {},
+  hiddenByClass: {},
+  updatedAt: '',
+};
+
+function sanitizeStringArrayMap(raw: unknown): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = String(k || '').trim().slice(0, 48);
+    if (!cleanKey || !Array.isArray(v)) continue;
+    const ids = Array.from(new Set(v.map((item) => String(item || '').trim().slice(0, 128)).filter(Boolean))).slice(0, 2000);
+    if (ids.length > 0) out[cleanKey] = ids;
+  }
+  return out;
+}
+
+function sanitizeHiddenByClassMap(raw: unknown): Record<string, Record<string, string[]>> {
+  const out: Record<string, Record<string, string[]>> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [col, entityMap] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanCol = String(col || '').trim().slice(0, 48);
+    if (!cleanCol || !entityMap || typeof entityMap !== 'object') continue;
+    const cleanedEntities: Record<string, string[]> = {};
+    for (const [eid, classes] of Object.entries(entityMap as Record<string, unknown>)) {
+      const cleanEid = String(eid || '').trim().slice(0, 128);
+      if (!cleanEid || !Array.isArray(classes)) continue;
+      const list = Array.from(new Set(classes.map((c) => String(c || '').trim().slice(0, 40)).filter(Boolean))).slice(0, 20);
+      if (list.length > 0) cleanedEntities[cleanEid] = list;
+    }
+    if (Object.keys(cleanedEntities).length > 0) out[cleanCol] = cleanedEntities;
+  }
+  return out;
+}
+
+function loadVisibilityRegistry() {
+  try {
+    const loaded = readJsonWithRollback<Partial<ServerVisibilityRegistry>>(VISIBILITY_REGISTRY_FILE, {});
+    if (loaded && typeof loaded === 'object') {
+      visibilityRegistry = {
+        hiddenFromEveryone: sanitizeStringArrayMap(loaded.hiddenFromEveryone),
+        hiddenFromStudents: sanitizeStringArrayMap(loaded.hiddenFromStudents),
+        hiddenByClass: sanitizeHiddenByClassMap(loaded.hiddenByClass),
+        updatedAt: typeof loaded.updatedAt === 'string' ? loaded.updatedAt : '',
+      };
+    }
+  } catch (err) {
+    logger.warn('visibility_registry_load_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+function saveVisibilityRegistry(overrideUpdatedAt?: string) {
+  try {
+    visibilityRegistry.updatedAt =
+      typeof overrideUpdatedAt === 'string' && overrideUpdatedAt.trim()
+        ? overrideUpdatedAt.trim()
+        : new Date().toISOString();
+    writeJsonAtomic(VISIBILITY_REGISTRY_FILE, visibilityRegistry);
+  } catch (err) {
+    logger.warn('visibility_registry_persist_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+loadVisibilityRegistry();
+
+app.get('/api/visibility', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json({ ok: true, registry: visibilityRegistry });
+});
+
+app.post('/api/admin/visibility', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin authorization required.' });
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  let mirrorUpdatedAt: string | undefined;
+  if (body.registry && typeof body.registry === 'object') {
+    const incomingUpdatedAt =
+      typeof body.registry.updatedAt === 'string' ? body.registry.updatedAt.trim() : '';
+    visibilityRegistry = {
+      hiddenFromEveryone: sanitizeStringArrayMap(body.registry.hiddenFromEveryone),
+      hiddenFromStudents: sanitizeStringArrayMap(body.registry.hiddenFromStudents),
+      hiddenByClass: sanitizeHiddenByClassMap(body.registry.hiddenByClass),
+      updatedAt: incomingUpdatedAt,
+    };
+    mirrorUpdatedAt = incomingUpdatedAt || undefined;
+  } else if (typeof body.collection === 'string' && typeof body.entityId === 'string') {
+    const col = body.collection.trim().slice(0, 48);
+    const eid = body.entityId.trim().slice(0, 128);
+    const mode = String(body.visibility || 'everyone');
+    const nextEveryone = new Set(visibilityRegistry.hiddenFromEveryone[col] || []);
+    const nextStudents = new Set(visibilityRegistry.hiddenFromStudents[col] || []);
+    nextEveryone.delete(eid);
+    nextStudents.delete(eid);
+    if (mode === 'admin_only' || mode === 'trash') nextEveryone.add(eid);
+    else if (mode === 'teachers_admin') nextStudents.add(eid);
+    if (nextEveryone.size > 0) visibilityRegistry.hiddenFromEveryone[col] = Array.from(nextEveryone);
+    else delete visibilityRegistry.hiddenFromEveryone[col];
+    if (nextStudents.size > 0) visibilityRegistry.hiddenFromStudents[col] = Array.from(nextStudents);
+    else delete visibilityRegistry.hiddenFromStudents[col];
+
+    if (Array.isArray(body.hiddenClassLevels)) {
+      const cleanCls: string[] = Array.from(
+        new Set<string>(
+          body.hiddenClassLevels.map((c: unknown) => String(c || '').trim().slice(0, 40)).filter(Boolean)
+        )
+      ).slice(0, 20);
+      if (cleanCls.length > 0) {
+        if (!visibilityRegistry.hiddenByClass[col]) visibilityRegistry.hiddenByClass[col] = {};
+        visibilityRegistry.hiddenByClass[col][eid] = cleanCls;
+      } else if (visibilityRegistry.hiddenByClass[col]) {
+        delete visibilityRegistry.hiddenByClass[col][eid];
+        if (Object.keys(visibilityRegistry.hiddenByClass[col]).length === 0) {
+          delete visibilityRegistry.hiddenByClass[col];
+        }
+      }
+    }
+  }
+  saveVisibilityRegistry(mirrorUpdatedAt);
+  return res.json({ ok: true, registry: visibilityRegistry });
+});
+
+app.get('/api/admin/vault/summary', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin authorization required.' });
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  const studentFile = path.join(DATA_DIR, 'student_access_codes.json');
+  const teacherFile = path.join(DATA_DIR, 'teacher_assignments_store.json');
+  const studentStore = readJsonWithRollback<{ students?: any[] }>(studentFile, { students: [] });
+  const teacherStore = readJsonWithRollback<{
+    teachers?: any[];
+    assignments?: any[];
+    doubts?: any[];
+    solutions?: any[];
+  }>(teacherFile, { teachers: [], assignments: [], doubts: [], solutions: [] });
+
+  return res.json({
+    ok: true,
+    visibilityRegistry,
+    liveClasses: serverLiveClasses.filter((c) => c?.id && !deletedLiveClassIds.has(c.id)),
+    deletedLiveClassIds: Array.from(deletedLiveClassIds),
+    subjects: managedSubjectsList,
+    subjectFolders: libraryStore.subjectFolders,
+    chapterFolders: libraryStore.chapterFolders,
+    materials: libraryStore.materials,
+    quizzes: libraryStore.quizzes,
+    deletedLibraryIds: libraryStore.deletedIds,
+    studentAccessCodes: Array.isArray(studentStore.students) ? studentStore.students : [],
+    teachers: Array.isArray(teacherStore.teachers) ? teacherStore.teachers : [],
+    teacherAssignments: Array.isArray(teacherStore.assignments)
+      ? teacherStore.assignments.map(({ codeSalt: _s, codeHash: _h, codeLookup: _l, ...safe }: any) => safe)
+      : [],
+    doubts: Array.isArray(teacherStore.doubts) ? teacherStore.doubts : [],
+    solutions: Array.isArray(teacherStore.solutions) ? teacherStore.solutions : [],
+  });
+});
+
+app.post('/api/admin/vault/restore-item', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin authorization required.' });
+  }
+  const items: Array<{ collection: string; entityId: string; payload: Record<string, any> }> = Array.isArray(req.body?.items)
+    ? req.body.items
+    : req.body?.collection && req.body?.entityId && req.body?.payload
+      ? [{ collection: req.body.collection, entityId: req.body.entityId, payload: req.body.payload }]
+      : [];
+
+  if (items.length === 0) {
+    return res.status(400).json({ error: 'No items provided to restore.' });
+  }
+
+  let liveClassesChanged = false;
+  let subjectsChanged = false;
+  let libraryChanged = false;
+  let studentChanged = false;
+  let teacherChanged = false;
+  let restoredCount = 0;
+
+  const studentFile = path.join(DATA_DIR, 'student_access_codes.json');
+  const teacherFile = path.join(DATA_DIR, 'teacher_assignments_store.json');
+  const studentStore = readJsonWithRollback<{ students: any[]; updatedAt?: string }>(studentFile, { students: [] });
+  const teacherStore = readJsonWithRollback<{
+    teachers: any[];
+    assignments: any[];
+    doubts: any[];
+    solutions: any[];
+    notifications?: any[];
+    auditLogs?: any[];
+    permissionVersion?: number;
+    updatedAt?: string;
+  }>(teacherFile, { teachers: [], assignments: [], doubts: [], solutions: [] });
+
+  for (const entry of items.slice(0, 400)) {
+    const col = String(entry?.collection || '').trim();
+    const id = String(entry?.entityId || entry?.payload?.id || '').trim();
+    const payload = entry?.payload && typeof entry.payload === 'object' ? stripUndefinedFields({ ...entry.payload, id }) : null;
+    if (!col || !id || !payload) continue;
+
+    if (col === 'liveClasses') {
+      deletedLiveClassIds.delete(id);
+      const idx = serverLiveClasses.findIndex((c) => c.id === id);
+      if (idx >= 0) serverLiveClasses[idx] = { ...serverLiveClasses[idx], ...(payload as any), id };
+      else serverLiveClasses.push(payload as any);
+      liveClassesChanged = true;
+      restoredCount += 1;
+    } else if (col === 'subjects') {
+      const idx = managedSubjectsList.findIndex((s) => s.id === id);
+      if (idx >= 0) managedSubjectsList[idx] = { ...managedSubjectsList[idx], ...(payload as any), id };
+      else managedSubjectsList.push(payload as any);
+      subjectsChanged = true;
+      restoredCount += 1;
+    } else if (col === 'subjectFolders' || col === 'chapterFolders' || col === 'materials' || col === 'quizzes') {
+      libraryStore.deletedIds = (libraryStore.deletedIds || []).filter((d) => d !== id);
+      libraryStore.deletedRecords = (libraryStore.deletedRecords || []).filter((r) => r.id !== id);
+      const arr = libraryStore[col] as any[];
+      const idx = arr.findIndex((x) => x?.id === id);
+      if (idx >= 0) arr[idx] = { ...arr[idx], ...payload, id };
+      else arr.push(payload);
+      libraryChanged = true;
+      restoredCount += 1;
+    } else if (col === 'studentAccessCodes' && typeof payload.codeHash === 'string' && typeof payload.codeSalt === 'string') {
+      const arr = Array.isArray(studentStore.students) ? studentStore.students : [];
+      const idx = arr.findIndex((s) => s?.id === id);
+      if (idx >= 0) arr[idx] = { ...arr[idx], ...payload, id };
+      else arr.push(payload);
+      studentStore.students = arr;
+      studentChanged = true;
+      restoredCount += 1;
+    } else if (col === 'teachers') {
+      const arr = Array.isArray(teacherStore.teachers) ? teacherStore.teachers : [];
+      const idx = arr.findIndex((t) => t?.id === id);
+      if (idx >= 0) arr[idx] = { ...arr[idx], ...payload, id };
+      else arr.push(payload);
+      teacherStore.teachers = arr;
+      teacherChanged = true;
+      restoredCount += 1;
+    } else if (col === 'doubts') {
+      const arr = Array.isArray(teacherStore.doubts) ? teacherStore.doubts : [];
+      const idx = arr.findIndex((d) => d?.id === id);
+      if (idx >= 0) arr[idx] = { ...arr[idx], ...payload, id };
+      else arr.push(payload);
+      teacherStore.doubts = arr;
+      teacherChanged = true;
+      restoredCount += 1;
+    } else if (col === 'solutions') {
+      const arr = Array.isArray(teacherStore.solutions) ? teacherStore.solutions : [];
+      const idx = arr.findIndex((s) => s?.id === id);
+      if (idx >= 0) arr[idx] = { ...arr[idx], ...payload, id };
+      else arr.push(payload);
+      teacherStore.solutions = arr;
+      teacherChanged = true;
+      restoredCount += 1;
+    }
+  }
+
+  if (liveClassesChanged) {
+    persistDeletedLiveClassIds();
+    savePersistedLiveClasses();
+    void cacheService.invalidatePrefix('live:classes');
+  }
+  if (subjectsChanged) savePersistedSubjects();
+  if (libraryChanged) savePersistedLibrary();
+  if (studentChanged) {
+    studentStore.updatedAt = new Date().toISOString();
+    writeJsonAtomic(studentFile, studentStore, 0o600);
+  }
+  if (teacherChanged) {
+    teacherStore.updatedAt = new Date().toISOString();
+    writeJsonAtomic(teacherFile, teacherStore, 0o600);
+  }
+
+  return res.json({ ok: true, restoredCount });
+});
+
+app.post('/api/admin/vault/delete-item', (req: Request, res: Response) => {
+  const actor = resolveRequesterRole(req);
+  if (actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin authorization required.' });
+  }
+  const col = String(req.body?.collection || '').trim();
+  const id = String(req.body?.entityId || '').trim();
+  if (!col || !id) {
+    return res.status(400).json({ error: 'collection and entityId are required.' });
+  }
+
+  if (col === 'liveClasses') {
+    const idx = serverLiveClasses.findIndex((c) => c.id === id);
+    if (idx >= 0) serverLiveClasses.splice(idx, 1);
+    deletedLiveClassIds.add(id);
+    persistDeletedLiveClassIds();
+    savePersistedLiveClasses();
+    void cacheService.invalidatePrefix('live:classes');
+  } else if (col === 'subjects') {
+    managedSubjectsList = managedSubjectsList.filter((s) => s.id !== id);
+    savePersistedSubjects();
+  } else if (col === 'subjectFolders' || col === 'chapterFolders' || col === 'materials' || col === 'quizzes') {
+    libraryStore[col] = (libraryStore[col] as any[]).filter((x) => x?.id !== id);
+    if (!libraryStore.deletedIds.includes(id)) libraryStore.deletedIds.push(id);
+    savePersistedLibrary();
+  } else if (col === 'studentAccessCodes') {
+    const studentFile = path.join(DATA_DIR, 'student_access_codes.json');
+    const studentStore = readJsonWithRollback<{ students: any[]; updatedAt?: string }>(studentFile, { students: [] });
+    studentStore.students = (studentStore.students || []).filter((s) => s?.id !== id);
+    studentStore.updatedAt = new Date().toISOString();
+    writeJsonAtomic(studentFile, studentStore, 0o600);
+  } else if (col === 'teachers' || col === 'teacherAssignments' || col === 'doubts' || col === 'solutions') {
+    const teacherFile = path.join(DATA_DIR, 'teacher_assignments_store.json');
+    const teacherStore = readJsonWithRollback<any>(teacherFile, { teachers: [], assignments: [], doubts: [], solutions: [] });
+    const key = col === 'teacherAssignments' ? 'assignments' : col;
+    if (Array.isArray(teacherStore[key])) {
+      teacherStore[key] = teacherStore[key].filter((x: any) => x?.id !== id);
+      teacherStore.updatedAt = new Date().toISOString();
+      writeJsonAtomic(teacherFile, teacherStore, 0o600);
+    }
+  }
+
+  // Also clear any stale visibility override entry for permanently deleted items
+  if (visibilityRegistry.hiddenFromEveryone[col]) {
+    visibilityRegistry.hiddenFromEveryone[col] = visibilityRegistry.hiddenFromEveryone[col].filter((x) => x !== id);
+  }
+  if (visibilityRegistry.hiddenFromStudents[col]) {
+    visibilityRegistry.hiddenFromStudents[col] = visibilityRegistry.hiddenFromStudents[col].filter((x) => x !== id);
+  }
+  if (visibilityRegistry.hiddenByClass[col]?.[id]) {
+    delete visibilityRegistry.hiddenByClass[col][id];
+  }
+  saveVisibilityRegistry();
+  return res.json({ ok: true, deleted: { collection: col, entityId: id } });
 });
 
 // 2. Class Lifecycle APIs
@@ -5973,6 +6353,15 @@ app.use('/api', (err: any, _req: Request, res: Response, _next: any) => {
 // Serve empty 204 for legacy /favicon.ico requests (SVG favicon is declared in index.html)
 app.get('/favicon.ico', (_req: Request, res: Response) => {
   res.status(204).end();
+});
+
+// Cache hashed intro splash media immutably with Range support so new & repeat users load instantly
+app.use('/assets/aistudio', (req: Request, res: Response, next: NextFunction) => {
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Accept-Ranges', 'bytes');
+  }
+  next();
 });
 
 // Full-stack Vite mounting

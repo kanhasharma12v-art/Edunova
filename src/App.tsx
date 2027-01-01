@@ -14,6 +14,7 @@ import {
 import { db } from './lib/firebase';
 import { matchesStudentClass, mergeLiveClassLists, normalizeClassLevel, SUBJECTS } from './lib/constants';
 import { startAutomaticBackupLoop } from './lib/autoBackup';
+import { isItemVisibleForRole, useVisibilityRegistry } from './lib/visibilityVault';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider, useTheme } from './context/ThemeContext';
 import { Navbar } from './components/Navbar';
@@ -203,6 +204,7 @@ function MainApp() {
     sessionToken,
     selectAssignment,
   } = useAuth();
+  const visibilityRegistry = useVisibilityRegistry();
 
   // Navigation & Cinematic Intro Splash (plays once per session)
   const [currentTab, setCurrentTab] = useState<TabType>('home');
@@ -768,12 +770,44 @@ function MainApp() {
       }
     );
 
+    const onLiveClassMutated = (evt: Event) => {
+      const detail = (evt as CustomEvent<{
+        action?: 'ended' | 'deleted';
+        classId?: string;
+        status?: LiveClass['status'];
+        actualEndedAt?: string;
+      }>).detail;
+      const cid = String(detail?.classId || '').trim();
+      if (!cid) return;
+      if (detail?.action === 'deleted') {
+        deletedLiveClassIdsRef.current.add(cid);
+        persistDeletedLiveIds();
+        latestFsLive = latestFsLive.filter((c) => c.id !== cid);
+        latestSrvLive = latestSrvLive.filter((c) => c.id !== cid);
+        setLiveClasses(mergeLiveLists(latestFsLive, latestSrvLive));
+      } else if (detail?.action === 'ended') {
+        const nextStatus: LiveClass['status'] = detail.status || 'ENDED';
+        const endedAt = detail.actualEndedAt || new Date().toISOString();
+        const patchList = (list: LiveClass[]) =>
+          list.map((c) =>
+            c.id === cid
+              ? { ...c, status: c.recordingUrl ? 'AVAILABLE' : nextStatus, actualEndedAt: c.actualEndedAt || endedAt }
+              : c
+          );
+        latestFsLive = patchList(latestFsLive);
+        latestSrvLive = patchList(latestSrvLive);
+        setLiveClasses(mergeLiveLists(latestFsLive, latestSrvLive));
+      }
+    };
+    window.addEventListener('edunova:live_class_mutated', onLiveClassMutated);
+
     return () => {
       cancelledSync = true;
       stopAutoBackup();
       clearInterval(syncTimer);
       clearInterval(libSyncTimer);
       clearInterval(liveSyncTimer);
+      window.removeEventListener('edunova:live_class_mutated', onLiveClassMutated);
       liveUnsub();
     };
   }, [currentUser?.uid, role, sessionToken, userProfile?.grade, reconnectTick]);
@@ -2259,7 +2293,9 @@ function MainApp() {
 
   const subjectFolderById = new Map(subjectFolders.map((f) => [f.id, f]));
 
-  const scopedDoubtsForRole =
+  const effectiveClassLevel = role === 'teacher' ? activeAssignment?.classLevel || '' : studentGrade;
+
+  const scopedDoubtsForRole = (
     role === 'teacher' && activeAssignment
       ? doubts.filter((d) => {
           if (d.teacherDeleted || d.adminDeleted || d.fullyDeletedAt) return false;
@@ -2282,9 +2318,10 @@ function MainApp() {
             requireTargetClass: true,
           });
         })
-      : doubts.filter((d) => !d.adminDeleted && !d.fullyDeletedAt);
+      : doubts.filter((d) => !d.adminDeleted && !d.fullyDeletedAt)
+  ).filter((d) => isItemVisibleForRole(visibilityRegistry, 'doubts', d.id, role, effectiveClassLevel));
 
-  const scopedLiveClassesForRole =
+  const scopedLiveClassesForRole = (
     role === 'teacher' && activeAssignment
       ? liveClasses.filter(
           (c) =>
@@ -2298,7 +2335,8 @@ function MainApp() {
             requireTargetClass: true,
           })
         )
-      : liveClasses;
+      : liveClasses
+  ).filter((c) => isItemVisibleForRole(visibilityRegistry, 'liveClasses', c.id, role, effectiveClassLevel));
 
   const matchesTeacherSubjectFolder = (folder: { name?: string; subjectId?: string }, assignmentSubjectName: string, assignmentSubjectId: string) => {
     const clean = (val: string) =>
@@ -2331,7 +2369,7 @@ function MainApp() {
     return false;
   };
 
-  const scopedSubjectFoldersForRole =
+  const scopedSubjectFoldersForRole = (
     role === 'student'
       ? subjectFolders.filter((f) => matchesStudentClass(f.classLevels, studentGrade, { allowUnscoped: false }))
       : role === 'teacher' && activeAssignment
@@ -2347,16 +2385,18 @@ function MainApp() {
             activeAssignment.subjectId || ''
           );
         })
-      : subjectFolders;
+      : subjectFolders
+  ).filter((f) => isItemVisibleForRole(visibilityRegistry, 'subjectFolders', f.id, role, effectiveClassLevel));
 
   const scopedSubjectFolderIds = new Set(scopedSubjectFoldersForRole.map((f) => f.id));
-  const scopedChapterFoldersForRole =
+  const scopedChapterFoldersForRole = (
     role === 'student' || (role === 'teacher' && activeAssignment)
       ? chapterFolders.filter((c) => scopedSubjectFolderIds.has(c.subjectFolderId))
-      : chapterFolders;
+      : chapterFolders
+  ).filter((c) => isItemVisibleForRole(visibilityRegistry, 'chapterFolders', c.id, role, effectiveClassLevel));
 
   // All assigned classes' folders for multi-class teachers (used in full-screen Schedule & Upload pages)
-  const teacherMultiSubjectFolders =
+  const teacherMultiSubjectFolders = (
     role === 'teacher' && teacherAssignments.length > 0
       ? subjectFolders.filter((f) =>
           teacherAssignments.some((a) => {
@@ -2372,14 +2412,16 @@ function MainApp() {
             );
           })
         )
-      : scopedSubjectFoldersForRole;
+      : scopedSubjectFoldersForRole
+  ).filter((f) => isItemVisibleForRole(visibilityRegistry, 'subjectFolders', f.id, role, effectiveClassLevel));
   const teacherMultiSubjectFolderIds = new Set(teacherMultiSubjectFolders.map((f) => f.id));
-  const teacherMultiChapterFolders =
+  const teacherMultiChapterFolders = (
     role === 'teacher' && teacherAssignments.length > 0
       ? chapterFolders.filter((c) => teacherMultiSubjectFolderIds.has(c.subjectFolderId))
-      : scopedChapterFoldersForRole;
+      : scopedChapterFoldersForRole
+  ).filter((c) => isItemVisibleForRole(visibilityRegistry, 'chapterFolders', c.id, role, effectiveClassLevel));
 
-  const scopedMaterialsForRole =
+  const scopedMaterialsForRole = (
     role === 'teacher' && activeAssignment
       ? materials.filter((m) => {
           const folder = m.subjectFolderId ? subjectFolderById.get(m.subjectFolderId) : undefined;
@@ -2416,9 +2458,10 @@ function MainApp() {
           if (m.subjectFolderId && scopedSubjectFolderIds.has(m.subjectFolderId)) return true;
           return matchesStudentClass(m.classLevels, studentGrade, { allowUnscoped: false });
         })
-      : materials;
+      : materials
+  ).filter((m) => isItemVisibleForRole(visibilityRegistry, 'materials', m.id, role, effectiveClassLevel));
 
-  const scopedQuizzesForRole =
+  const scopedQuizzesForRole = (
     role === 'student'
       ? quizzes.filter((q) => {
           if (q.subjectFolderId && scopedSubjectFolderIds.has(q.subjectFolderId)) return true;
@@ -2432,7 +2475,8 @@ function MainApp() {
             requireTargetClass: true,
           });
         })
-      : quizzes;
+      : quizzes
+  ).filter((q) => isItemVisibleForRole(visibilityRegistry, 'quizzes', q.id, role, effectiveClassLevel));
 
   const scopedNotificationsForRole =
     role === 'teacher' && activeAssignment
@@ -2739,6 +2783,9 @@ function MainApp() {
               onDeleteFlashcard={handleDeleteFlashcard}
               onDeleteQuiz={handleDeleteQuiz}
               onPurgeAllData={handlePurgeAllData}
+              liveClasses={liveClasses}
+              subjectFolders={subjectFolders}
+              chapterFolders={chapterFolders}
             />
           ) : role === 'teacher' && activeAssignment ? (
             <TeacherDashboard

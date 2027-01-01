@@ -444,6 +444,63 @@ service cloud.firestore {
       allow write: if isValidId(settingId) && isAdmin();
     }
 
+    function isValidBackupSnapshot(data) {
+      return data.keys().hasAll(['id', 'label', 'totalItems', 'createdAt', 'createdBy']) &&
+        data.keys().hasOnly(['id', 'label', 'reason', 'totalItems', 'counts', 'visibilitySummary', 'createdAt', 'createdBy']) &&
+        isValidShortString(data.id, 128) &&
+        isValidShortString(data.label, 160) &&
+        (!('reason' in data) || isValidShortString(data.reason, 64)) &&
+        data.totalItems is number &&
+        data.totalItems >= 0 &&
+        (!('counts' in data) || data.counts is map) &&
+        (!('visibilitySummary' in data) || data.visibilitySummary is map) &&
+        isValidShortString(data.createdAt, 64) &&
+        isValidShortString(data.createdBy, 128);
+    }
+
+    function isValidBackupVaultItem(data) {
+      return data.keys().hasAll(['id', 'collection', 'entityId', 'title', 'visibility', 'backedUpAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'collection', 'entityId', 'title', 'subtitle', 'visibility', 'hiddenClassLevels', 'source', 'deletedAt', 'snapshotPayload', 'backedUpAt', 'updatedAt', 'updatedBy']) &&
+        isValidShortString(data.id, 128) &&
+        isValidShortString(data.collection, 48) &&
+        isValidShortString(data.entityId, 128) &&
+        isValidShortString(data.title, 240) &&
+        (!('subtitle' in data) || isValidShortString(data.subtitle, 240)) &&
+        data.visibility in ['everyone', 'teachers_admin', 'admin_only', 'trash'] &&
+        (!('hiddenClassLevels' in data) || (data.hiddenClassLevels is list && data.hiddenClassLevels.size() <= 20)) &&
+        (!('source' in data) || data.source in ['cloud', 'server', 'local', 'snapshot', 'import']) &&
+        (!('deletedAt' in data) || data.deletedAt == null || isValidShortString(data.deletedAt, 64)) &&
+        (!('snapshotPayload' in data) || data.snapshotPayload is map) &&
+        isValidShortString(data.backedUpAt, 64) &&
+        isValidShortString(data.updatedAt, 64) &&
+        (!('updatedBy' in data) || isValidShortString(data.updatedBy, 128));
+    }
+
+    // Admin-only cloud backup snapshot metadata
+    match /backupSnapshots/{snapshotId} {
+      allow get: if isValidId(snapshotId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(snapshotId) && isAdmin() && isValidBackupSnapshot(request.resource.data);
+      allow update: if isValidId(snapshotId) && isAdmin() && isValidBackupSnapshot(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['label', 'reason', 'totalItems', 'counts', 'visibilitySummary']);
+      allow delete: if isValidId(snapshotId) && isAdmin();
+    }
+
+    // Admin-only permanent item-level backup vault & visibility customization registry
+    match /backupVault/{itemId} {
+      allow get: if isValidId(itemId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(itemId) && isAdmin() && isValidBackupVaultItem(request.resource.data);
+      allow update: if isValidId(itemId) && isAdmin() && isValidBackupVaultItem(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.collection == resource.data.collection &&
+        request.resource.data.entityId == resource.data.entityId &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'title', 'subtitle', 'visibility', 'hiddenClassLevels', 'source', 'deletedAt', 'snapshotPayload', 'backedUpAt', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if isValidId(itemId) && isAdmin();
+    }
+
     // Class-isolated community groups & subcollections (permanent cloud storage until admin deletes)
     match /communityGroups/{groupId} {
       allow get: if isValidId(groupId) && isSignedIn();
