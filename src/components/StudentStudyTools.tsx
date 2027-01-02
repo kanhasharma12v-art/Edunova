@@ -29,6 +29,7 @@ import {
   type StudyGoalItem,
 } from '../lib/studentStudyStore';
 import { RichStudyRenderer } from './RichStudyRenderer';
+import { emitStreakCelebration } from '../lib/streakCelebration';
 
 interface StudentStudyToolsProps {
   onOpenAITutor: (initialQuery?: string, initialTab?: 'doubt' | 'flashcards' | 'quiz' | 'mistakes') => void;
@@ -112,9 +113,18 @@ export const StudentStudyTools: React.FC<StudentStudyToolsProps> = ({ onOpenAITu
           setIsRunning(false);
           const preset = FOCUS_PRESETS[presetIdx];
           if (!preset.isBreak) {
+            const before = getStudyFocusStats(userId);
             const updated = recordFocusSessionCompletion(userId, preset.minutes);
             setFocusStats(updated);
             setSessionDoneMsg(`${preset.minutes}m focus session completed!`);
+            if (before.lastActiveDate !== updated.lastActiveDate) {
+              emitStreakCelebration({
+                streakDays: updated.streakDays,
+                todayMinutes: updated.totalFocusMinutes,
+                dailyGoalMinutes: Math.max(preset.minutes, updated.totalFocusMinutes),
+                source: 'focus_session',
+              });
+            }
           } else {
             setSessionDoneMsg('Break finished — ready for the next study sprint.');
           }

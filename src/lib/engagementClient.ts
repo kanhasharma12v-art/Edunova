@@ -1,3 +1,5 @@
+import { emitStreakCelebration, markAndCheckDailyStreakCelebrated } from './streakCelebration';
+
 export interface EngagementEventRecord {
   id: string;
   type: 'class_join' | 'class_duration' | 'test_complete' | 'lecture_complete';
@@ -129,8 +131,26 @@ export async function recordEngagementEvent(payload: {
     if (!res.ok) return null;
     const data = await res.json();
     if (data?.engagement) {
-      window.dispatchEvent(new CustomEvent('edunova-engagement-updated', { detail: data.engagement }));
-      return data.engagement;
+      const snap = data.engagement as EngagementSnapshot;
+      window.dispatchEvent(new CustomEvent('edunova-engagement-updated', { detail: snap }));
+      if (
+        markAndCheckDailyStreakCelebrated(
+          snap.userId || payload.userId,
+          snap.todayDate,
+          snap.todayMinutes,
+          snap.dailyGoalMinutes,
+          snap.streakDays
+        )
+      ) {
+        emitStreakCelebration({
+          streakDays: snap.streakDays,
+          todayMinutes: snap.todayMinutes,
+          dailyGoalMinutes: snap.dailyGoalMinutes,
+          xpEarned: payload.xpDelta,
+          source: 'daily_goal',
+        });
+      }
+      return snap;
     }
     return null;
   } catch {
@@ -149,8 +169,25 @@ export async function updateDailyGoal(userId: string, dailyGoalMinutes: number):
     if (!res.ok) return null;
     const data = await res.json();
     if (data?.engagement) {
-      window.dispatchEvent(new CustomEvent('edunova-engagement-updated', { detail: data.engagement }));
-      return data.engagement;
+      const snap = data.engagement as EngagementSnapshot;
+      window.dispatchEvent(new CustomEvent('edunova-engagement-updated', { detail: snap }));
+      if (
+        markAndCheckDailyStreakCelebrated(
+          snap.userId || userId,
+          snap.todayDate,
+          snap.todayMinutes,
+          snap.dailyGoalMinutes,
+          snap.streakDays
+        )
+      ) {
+        emitStreakCelebration({
+          streakDays: snap.streakDays,
+          todayMinutes: snap.todayMinutes,
+          dailyGoalMinutes: snap.dailyGoalMinutes,
+          source: 'daily_goal',
+        });
+      }
+      return snap;
     }
     return null;
   } catch {

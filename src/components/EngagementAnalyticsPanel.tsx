@@ -35,6 +35,7 @@ import {
   type ParentProgressReport,
   type StudentReportDirectoryItem,
 } from '../lib/engagementClient';
+import { emitStreakCelebration } from '../lib/streakCelebration';
 import {
   clearAllOfflineItems,
   formatBytes,
@@ -402,10 +403,28 @@ export const EngagementAnalyticsPanel: React.FC<EngagementAnalyticsPanelProps> =
         {section === 'progress' && (
           <div className="space-y-4">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              <div className="p-3.5 rounded-2xl bg-gradient-to-br from-amber-50 to-orange-50 dark:from-amber-950/35 dark:to-orange-950/25 border border-amber-200/70 dark:border-amber-800/40">
-                <div className="flex items-center gap-1.5 text-amber-600 dark:text-amber-400 text-[11px] font-bold">
-                  <Flame className="w-3.5 h-3.5" />
-                  <span>Study Streak</span>
+              <div className="p-3.5 rounded-2xl bg-gradient-to-br from-amber-50 to-orange-50 dark:from-amber-950/35 dark:to-orange-950/25 border border-amber-200/70 dark:border-amber-800/40 relative">
+                <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-1.5 text-amber-600 dark:text-amber-400 text-[11px] font-bold">
+                    <Flame className="w-3.5 h-3.5" />
+                    <span>Study Streak</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      emitStreakCelebration({
+                        streakDays: Math.max(1, engagement?.streakDays ?? 1),
+                        todayMinutes: engagement?.todayMinutes ?? 0,
+                        dailyGoalMinutes: engagement?.dailyGoalMinutes ?? 45,
+                        source: 'replay',
+                      })
+                    }
+                    title="Play streak celebration particles and sound"
+                    className="h-6 px-1.5 rounded-lg bg-amber-200/70 hover:bg-amber-300/80 dark:bg-amber-900/50 dark:hover:bg-amber-800/60 text-amber-800 dark:text-amber-200 text-[10px] font-extrabold inline-flex items-center gap-1 transition cursor-pointer"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>Celebrate</span>
+                  </button>
                 </div>
                 <p className="text-xl font-black text-slate-900 dark:text-white mt-1 tabular-nums">
                   {engagement?.streakDays ?? 0} <span className="text-xs font-bold text-slate-500">days</span>
@@ -442,7 +461,11 @@ export const EngagementAnalyticsPanel: React.FC<EngagementAnalyticsPanelProps> =
                 </p>
                 <div className="mt-1.5 h-1.5 rounded-full bg-sky-200/70 dark:bg-sky-900/60 overflow-hidden">
                   <div
-                    className="h-full bg-sky-600 rounded-full transition-all"
+                    className={`h-full rounded-full transition-all duration-500 ${
+                      goalPct >= 100
+                        ? 'bg-gradient-to-r from-amber-400 via-orange-500 to-emerald-500'
+                        : 'bg-sky-600'
+                    }`}
                     style={{ width: `${goalPct}%` }}
                   />
                 </div>

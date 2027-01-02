@@ -28,6 +28,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { AnimatedSplashScreen } from './components/AnimatedSplashScreen';
 import { FloatingAITutorOrb } from './components/FloatingAITutorOrb';
 import { LiveClassPopup } from './components/LiveClassPopup';
+import { StreakCelebrationOverlay } from './components/StreakCelebrationOverlay';
 import {
   Doubt,
   Solution,
@@ -3199,6 +3200,7 @@ function MainApp() {
           </div>
         </div>
       )}
+      <StreakCelebrationOverlay />
     </div>
   );
 }

@@ -21,6 +21,7 @@ import { Doubt, MistakeItem, LiveClass, Quiz, QuizAttempt } from '../types';
 import HeroReadingMascots from './HeroReadingMascots';
 import { resolveLiveClassPoster } from '../lib/subjectPosters';
 import { fetchEngagement, type EngagementSnapshot } from '../lib/engagementClient';
+import { emitStreakCelebration } from '../lib/streakCelebration';
 import { StudyOpsHub } from './StudyOpsHub';
 import { InstituteAndPlannerHub } from './InstituteAndPlannerHub';
 
@@ -553,9 +554,40 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       >
         <div className="flex flex-wrap items-center gap-3 sm:gap-5">
           <div className="flex items-center gap-2">
-            <div className="w-9 h-9 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
-              <Flame className="w-4 h-4" />
-            </div>
+            {(() => {
+              const streakGoalDone =
+                (engagement?.todayMinutes ?? 0) >= (engagement?.dailyGoalMinutes ?? 45) &&
+                (engagement?.streakDays ?? 0) > 0;
+              return (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    if (!streakGoalDone && (engagement?.streakDays ?? 0) <= 0) return;
+                    e.stopPropagation();
+                    emitStreakCelebration({
+                      streakDays: Math.max(1, engagement?.streakDays ?? 1),
+                      todayMinutes: engagement?.todayMinutes ?? 0,
+                      dailyGoalMinutes: engagement?.dailyGoalMinutes ?? 45,
+                      source: 'replay',
+                    });
+                  }}
+                  title={
+                    streakGoalDone
+                      ? 'Daily streak complete! Tap to celebrate'
+                      : (engagement?.streakDays ?? 0) > 0
+                      ? 'Tap to preview streak celebration'
+                      : 'Complete today’s goal to light your streak'
+                  }
+                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 transition-transform hover:scale-105 active:scale-95 ${
+                    streakGoalDone
+                      ? 'bg-gradient-to-br from-amber-400 to-orange-500 text-white shadow-md shadow-orange-500/35 cursor-pointer'
+                      : 'bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 cursor-pointer'
+                  }`}
+                >
+                  <Flame className={`w-4 h-4 ${streakGoalDone ? 'fill-amber-100/40' : ''}`} />
+                </button>
+              );
+            })()}
             <div>
               <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">Streak</p>
               <p className="text-sm font-black text-slate-900 dark:text-white tabular-nums">
