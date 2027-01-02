@@ -10,11 +10,19 @@ import {
   MessageSquareText,
   Sparkles,
   Calendar,
+  Flame,
+  Trophy,
+  Target,
+  BarChart3,
+  AlertTriangle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { Doubt, MistakeItem, LiveClass } from '../types';
+import { Doubt, MistakeItem, LiveClass, Quiz, QuizAttempt } from '../types';
 import HeroReadingMascots from './HeroReadingMascots';
 import { resolveLiveClassPoster } from '../lib/subjectPosters';
+import { fetchEngagement, type EngagementSnapshot } from '../lib/engagementClient';
+import { StudyOpsHub } from './StudyOpsHub';
+import { InstituteAndPlannerHub } from './InstituteAndPlannerHub';
 
 interface StudentDashboardProps {
   onOpenAskDoubt: (mode?: 'type' | 'upload') => void;
@@ -26,6 +34,9 @@ interface StudentDashboardProps {
   doubts: Doubt[];
   liveClasses?: LiveClass[];
   mistakes?: MistakeItem[];
+  quizzes?: Quiz[];
+  quizAttempts?: QuizAttempt[];
+  onResolveMistake?: (mistakeId: string) => void;
   subjectFoldersCount?: number;
   materialsCount?: number;
   stats: {
@@ -59,10 +70,32 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   onOpenLiveClass,
   liveClasses = [],
   mistakes = [],
+  quizzes = [],
+  quizAttempts = [],
+  onResolveMistake,
   stats,
 }) => {
-  const { userProfile } = useAuth();
+  const { userProfile, currentUser } = useAuth();
   const [heroSlide, setHeroSlide] = useState(0);
+  const [engagement, setEngagement] = useState<EngagementSnapshot | null>(null);
+
+  useEffect(() => {
+    const uid = currentUser?.uid || userProfile?.id || '';
+    if (!uid) return;
+    let active = true;
+    fetchEngagement(uid, userProfile?.displayName || currentUser?.displayName || undefined).then((snap) => {
+      if (active && snap) setEngagement(snap);
+    });
+    const onEng = (e: Event) => {
+      const custom = e as CustomEvent<EngagementSnapshot>;
+      if (custom.detail) setEngagement(custom.detail);
+    };
+    window.addEventListener('edunova-engagement-updated', onEng);
+    return () => {
+      active = false;
+      window.removeEventListener('edunova-engagement-updated', onEng);
+    };
+  }, [currentUser?.uid, currentUser?.displayName, userProfile?.id, userProfile?.displayName]);
 
   const displayName = userProfile?.displayName?.trim() || 'Student';
   const firstName = displayName.split(/\s+/)[0];
@@ -77,6 +110,90 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const upcomingLiveClasses = useMemo(() => liveClasses.filter(isClassScheduled), [liveClasses]);
   const featuredClass = activeLiveClass || upcomingLiveClasses[0] || null;
   const unresolvedMistakes = useMemo(() => mistakes.filter((m) => !m.resolved), [mistakes]);
+
+  // Real chapter accuracy heatmap & weak-topic alerts computed from quiz attempts + mistakes
+  const chapterHeatmap = useMemo(() => {
+    const quizById = new Map<string, Quiz>();
+    for (const q of quizzes) quizById.set(q.id, q);
+
+    const map = new Map<
+      string,
+      {
+        subject: string;
+        chapter: string;
+        correct: number;
+        totalQuestions: number;
+        attempts: number;
+        totalMistakes: number;
+        resolvedMistakes: number;
+      }
+    >();
+
+    const ensure = (subjectRaw: string, chapterRaw: string) => {
+      const subject = (subjectRaw || 'General').trim();
+      const chapter = (chapterRaw || 'Practice').trim();
+      const key = `${subject.toLowerCase()}::${chapter.toLowerCase()}`;
+      let cur = map.get(key);
+      if (!cur) {
+        cur = {
+          subject,
+          chapter,
+          correct: 0,
+          totalQuestions: 0,
+          attempts: 0,
+          totalMistakes: 0,
+          resolvedMistakes: 0,
+        };
+        map.set(key, cur);
+      }
+      return cur;
+    };
+
+    for (const att of quizAttempts) {
+      if (!att || !(att.total > 0)) continue;
+      const matched = quizById.get(att.quizId);
+      const bucket = ensure(
+        matched?.subject || 'Tests',
+        matched?.chapter || att.quizTitle || 'Practice'
+      );
+      bucket.correct += Math.max(0, Number(att.score) || 0);
+      bucket.totalQuestions += Math.max(0, Number(att.total) || 0);
+      bucket.attempts += 1;
+    }
+
+    for (const m of mistakes) {
+      const bucket = ensure(m.subject || 'General', m.chapter || 'Practice');
+      bucket.totalMistakes += 1;
+      if (m.resolved) bucket.resolvedMistakes += 1;
+    }
+
+    return Array.from(map.values())
+      .map((item) => {
+        const unresolved = Math.max(0, item.totalMistakes - item.resolvedMistakes);
+        const accuracyPct =
+          item.totalQuestions > 0
+            ? Math.round((item.correct / item.totalQuestions) * 100)
+            : item.totalMistakes > 0
+            ? Math.round((item.resolvedMistakes / item.totalMistakes) * 100)
+            : 0;
+        const level: 'weak' | 'review' | 'strong' =
+          accuracyPct < 60 || unresolved >= 2
+            ? 'weak'
+            : accuracyPct < 80 || unresolved === 1
+            ? 'review'
+            : 'strong';
+        return { ...item, unresolved, accuracyPct, level };
+      })
+      .sort((a, b) => {
+        const rank = (lvl: 'weak' | 'review' | 'strong') => (lvl === 'weak' ? 0 : lvl === 'review' ? 1 : 2);
+        return rank(a.level) - rank(b.level) || a.accuracyPct - b.accuracyPct || b.unresolved - a.unresolved;
+      });
+  }, [quizzes, quizAttempts, mistakes]);
+
+  const weakTopicCount = useMemo(
+    () => chapterHeatmap.filter((item) => item.level === 'weak').length,
+    [chapterHeatmap]
+  );
 
   // Interactive Hero Slides grounded in real student data
   const heroSlides = useMemo(
@@ -421,6 +538,208 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </section>
       )}
 
+      {/* 3.5. COMPACT REAL STUDY STREAK, XP & DAILY GOAL STRIP */}
+      <section
+        role="button"
+        tabIndex={0}
+        onClick={() => onNavigateTab('profile')}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onNavigateTab('profile');
+          }
+        }}
+        className="glass-panel rounded-[22px] sm:rounded-[26px] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer hover:border-violet-400/70 transition-colors"
+      >
+        <div className="flex flex-wrap items-center gap-3 sm:gap-5">
+          <div className="flex items-center gap-2">
+            <div className="w-9 h-9 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+              <Flame className="w-4 h-4" />
+            </div>
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">Streak</p>
+              <p className="text-sm font-black text-slate-900 dark:text-white tabular-nums">
+                {engagement?.streakDays ?? 0} days
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="w-9 h-9 rounded-xl bg-violet-100 dark:bg-violet-950/60 text-violet-600 dark:text-violet-400 flex items-center justify-center shrink-0">
+              <Trophy className="w-4 h-4" />
+            </div>
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                Lvl {engagement?.level ?? 1}
+              </p>
+              <p className="text-sm font-black text-slate-900 dark:text-white tabular-nums">
+                {engagement?.xp ?? 0} XP
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="w-9 h-9 rounded-xl bg-sky-100 dark:bg-sky-950/60 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+              <Target className="w-4 h-4" />
+            </div>
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">Daily Goal</p>
+              <p className="text-sm font-black text-slate-900 dark:text-white tabular-nums">
+                {engagement?.todayMinutes ?? 0}/{engagement?.dailyGoalMinutes ?? 45}m
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <span className="text-xs font-extrabold text-[#5b18e8] dark:text-violet-300 inline-flex items-center gap-1 shrink-0">
+          <span>Progress & Offline</span>
+          <ChevronRight className="w-4 h-4" />
+        </span>
+      </section>
+
+      {/* 3.6. CHAPTER ACCURACY HEATMAP & WEAK-TOPIC ALERT BADGES */}
+      <section className="glass-panel rounded-[22px] sm:rounded-[26px] p-4 sm:p-5 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-indigo-100 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 flex items-center justify-center shrink-0">
+              <BarChart3 className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white tracking-tight">
+                  Chapter Accuracy Heatmap
+                </h3>
+                {weakTopicCount > 0 && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-800/70 text-[10px] font-extrabold text-rose-700 dark:text-rose-300 tabular-nums">
+                    <AlertTriangle className="w-3 h-3" />
+                    {weakTopicCount} Weak Topic{weakTopicCount > 1 ? 's' : ''}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Live accuracy from your test attempts and mistake notebook
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 text-[10px] font-bold text-slate-500 dark:text-slate-400">
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-xs bg-rose-500" />
+              Weak
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-xs bg-amber-500" />
+              Review
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-xs bg-emerald-500" />
+              Strong
+            </span>
+          </div>
+        </div>
+
+        {chapterHeatmap.length === 0 ? (
+          <div className="rounded-2xl bg-slate-50/90 dark:bg-slate-900/50 border border-dashed border-slate-200 dark:border-slate-700/80 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100">
+                No chapter accuracy data yet
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Attempt a test or practice quiz to unlock your mastery heatmap and weak-topic alerts.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenAITutor(undefined, 'quiz')}
+              className="h-9 px-3.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <ClipboardCheck className="w-3.5 h-3.5" />
+              <span>Start Practice Quiz</span>
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {chapterHeatmap.slice(0, 9).map((item) => {
+              const isWeak = item.level === 'weak';
+              const isStrong = item.level === 'strong';
+              return (
+                <div
+                  key={`${item.subject}-${item.chapter}`}
+                  className={`p-3.5 rounded-2xl border space-y-2 transition-colors ${
+                    isWeak
+                      ? 'bg-rose-50/85 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900/70'
+                      : isStrong
+                      ? 'bg-emerald-50/70 dark:bg-emerald-950/25 border-emerald-200 dark:border-emerald-900/60'
+                      : 'bg-amber-50/75 dark:bg-amber-950/25 border-amber-200 dark:border-amber-900/60'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">
+                        {item.subject}
+                      </p>
+                      <p className="text-xs sm:text-[13px] font-extrabold text-slate-900 dark:text-white truncate">
+                        {item.chapter}
+                      </p>
+                    </div>
+                    <div className="flex flex-col items-end shrink-0">
+                      <span
+                        className={`text-sm font-black tabular-nums leading-none ${
+                          isWeak
+                            ? 'text-rose-700 dark:text-rose-300'
+                            : isStrong
+                            ? 'text-emerald-700 dark:text-emerald-300'
+                            : 'text-amber-700 dark:text-amber-300'
+                        }`}
+                      >
+                        {item.accuracyPct}%
+                      </span>
+                      {isWeak && (
+                        <span className="mt-1 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-rose-600 text-white text-[9px] font-extrabold uppercase tracking-wide">
+                          <AlertTriangle className="w-2.5 h-2.5" />
+                          Weak
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="h-2 w-full rounded-full bg-white/85 dark:bg-slate-800/80 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        isWeak ? 'bg-rose-500' : isStrong ? 'bg-emerald-500' : 'bg-amber-500'
+                      }`}
+                      style={{ width: `${Math.max(8, item.accuracyPct)}%` }}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                    <span className="font-semibold text-slate-600 dark:text-slate-300 tabular-nums truncate">
+                      {item.totalQuestions > 0
+                        ? `${item.correct}/${item.totalQuestions} right`
+                        : `${item.unresolved} open mistake${item.unresolved === 1 ? '' : 's'}`}
+                      {item.totalQuestions > 0 && item.unresolved > 0
+                        ? ` · ${item.unresolved} open`
+                        : ''}
+                    </span>
+                    {!isStrong && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenAITutor(`Help me practice ${item.subject} ${item.chapter}`, 'quiz')}
+                        className={`font-extrabold hover:underline cursor-pointer shrink-0 ${
+                          isWeak ? 'text-rose-700 dark:text-rose-300' : 'text-amber-700 dark:text-amber-300'
+                        }`}
+                      >
+                        Practice →
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       {/* 4. FULL-WIDTH RESPONSIVE UPCOMING / LIVE CLASS CARD */}
       <section className="glass-panel rounded-[22px] sm:rounded-[26px] p-4 sm:p-5 lg:p-6 flex flex-col gap-3.5 sm:gap-4 w-full min-w-0">
         <div className="flex items-center justify-between gap-3 min-w-0">
@@ -520,6 +839,22 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           </div>
         )}
       </section>
+
+      <StudyOpsHub
+        userId={currentUser?.uid || userProfile?.id || ''}
+        role="student"
+        classLevel={userProfile?.grade || undefined}
+        mistakes={mistakes}
+        onResolveMistake={onResolveMistake}
+        onPracticeMistakes={() => onOpenAITutor(undefined, 'mistakes')}
+      />
+
+      <InstituteAndPlannerHub
+        userId={currentUser?.uid || userProfile?.id || ''}
+        role="student"
+        mistakes={mistakes}
+        onPracticeWeakTopic={(topic) => onOpenAITutor(`Help me master ${topic}`, 'quiz')}
+      />
     </div>
   );
 };

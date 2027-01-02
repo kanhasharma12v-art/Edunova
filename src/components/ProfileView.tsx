@@ -16,6 +16,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { BookmarkItem } from '../types';
 import { convertImageFileToWebP } from '../lib/imageOptimizer';
+import { EngagementAnalyticsPanel } from './EngagementAnalyticsPanel';
 
 const OWNER_ADMIN_EMAILS = ['priyankasharma1986d@gmail.com', 'kanhasharma12v@gmail.com'];
 const CLASS_OPTIONS = ['Class 9', 'Class 10', 'Class 11', 'Class 12'];
@@ -63,7 +64,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     signOut,
   } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<'profile' | 'bookmarks'>('profile');
+  const [activeTab, setActiveTab] = useState<'profile' | 'progress' | 'bookmarks'>('profile');
   const [bookmarkTypeFilter, setBookmarkTypeFilter] = useState<'all' | 'material' | 'doubt' | 'flashcard'>('all');
   const [badgeToastMessage, setBadgeToastMessage] = useState<string | null>(null);
   const [switchingClassId, setSwitchingClassId] = useState<string | null>(null);
@@ -350,6 +351,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         <div className="flex items-center gap-5 mt-5 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs font-semibold overflow-x-auto scrollbar-none">
           {[
             { id: 'profile' as const, label: 'Overview' },
+            { id: 'progress' as const, label: role === 'student' ? 'Progress & Offline' : 'Reports & Offline' },
             { id: 'bookmarks' as const, label: `Saved (${bookmarks.length})` },
           ].map((tab) => {
             const active = activeTab === tab.id;
@@ -565,6 +567,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </button>
           </section>
         </div>
+      )}
+
+      {/* PROGRESS, PARENT REPORT, ATTENDANCE & OFFLINE VAULT TAB */}
+      {activeTab === 'progress' && (
+        <EngagementAnalyticsPanel
+          userId={currentUser?.uid || userProfile?.id || 'anonymous'}
+          userName={userProfile?.displayName || currentUser?.displayName || 'Student'}
+          classLevel={userProfile?.grade}
+          role={role || 'student'}
+        />
       )}
 
       {/* BOOKMARKS TAB */}

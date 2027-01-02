@@ -83,6 +83,7 @@ import {
 } from 'lucide-react';
 import { doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { auth, db } from '../lib/firebase';
+import { createInkDeltaBroadcaster } from '../lib/hybridMediaEngine';
 import {
   InteractiveRuler,
   InteractiveProtractor,
@@ -282,7 +283,7 @@ export interface LiveWhiteboardProps {
   onTeacherPresenceChange?: (presence: TeacherPresencePayload) => void;
   onBroadcastPresence?: (presence: TeacherPresencePayload, unreliable?: boolean) => void;
   incomingPresence?: TeacherPresencePayload | null;
-  onBroadcastBoardSync?: (payload: WhiteboardSyncPayload) => void;
+  onBroadcastBoardSync?: (payload: WhiteboardSyncPayload, opts?: { unreliable?: boolean }) => void;
   incomingBoardSync?: WhiteboardSyncPayload | null;
   externalActivePanel?: string | null;
   teacherPipSize?: 'sm' | 'md' | 'lg';
@@ -292,6 +293,12 @@ export interface LiveWhiteboardProps {
 }
 
 export type WhiteboardSyncPayload =
+  | {
+      kind: 'live_stroke';
+      pageIndex: number;
+      element: WhiteboardElement;
+      ts: number;
+    }
   | {
       kind: 'stroke';
       pageIndex: number;
@@ -1647,6 +1654,8 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   const dragPreviewMultiRef = useRef<WhiteboardElement[] | null>(null);
   const activeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const activeRafRef = useRef<number | null>(null);
+  const renderActiveOverlayRef = useRef<(() => void) | null>(null);
+  const remoteLiveStrokeRef = useRef<{ pageIndex: number; element: WhiteboardElement; receivedAt: number } | null>(null);
   const selectionBoxRef = useRef<HTMLDivElement | null>(null);
   const importedResourceIdsRef = useRef<Set<string>>(new Set());
   const importingResourceRef = useRef<boolean>(false);
@@ -1918,6 +1927,21 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   onBroadcastPresenceRef.current = onBroadcastPresence;
   const onBroadcastBoardSyncRef = useRef(onBroadcastBoardSync);
   onBroadcastBoardSyncRef.current = onBroadcastBoardSync;
+  const inkBroadcasterRef = useRef<ReturnType<typeof createInkDeltaBroadcaster<WhiteboardSyncPayload>> | null>(null);
+  useEffect(() => {
+    inkBroadcasterRef.current = createInkDeltaBroadcaster<WhiteboardSyncPayload>(
+      (payload, options) => {
+        try {
+          onBroadcastBoardSyncRef.current?.(payload, { unreliable: options.unreliable });
+        } catch {}
+      },
+      28
+    );
+    return () => {
+      inkBroadcasterRef.current?.cancel();
+      inkBroadcasterRef.current = null;
+    };
+  }, []);
   const pagesLengthRef = useRef(pages.length);
   pagesLengthRef.current = pages.length;
   const pendingRemotePageIndexRef = useRef<number | null>(null);
@@ -2114,7 +2138,25 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
   // Apply instant LiveKit DataChannel stroke & board state updates on student screens
   useEffect(() => {
     if (isTeacher || !incomingBoardSync) return;
+    if (incomingBoardSync.kind === 'live_stroke' && incomingBoardSync.element) {
+      remoteLiveStrokeRef.current = {
+        pageIndex: Math.max(0, Math.round(incomingBoardSync.pageIndex || 0)),
+        element: incomingBoardSync.element,
+        receivedAt: Date.now(),
+      };
+      if (activeRafRef.current === null) {
+        activeRafRef.current = requestAnimationFrame(() => renderActiveOverlayRef.current?.());
+      }
+      return;
+    }
     if (incomingBoardSync.kind === 'stroke' && Array.isArray(incomingBoardSync.elements)) {
+      const incomingIds = new Set(incomingBoardSync.elements.map((el) => el?.id).filter(Boolean));
+      if (remoteLiveStrokeRef.current && incomingIds.has(remoteLiveStrokeRef.current.element.id)) {
+        remoteLiveStrokeRef.current = null;
+        if (activeRafRef.current === null) {
+          activeRafRef.current = requestAnimationFrame(() => renderActiveOverlayRef.current?.());
+        }
+      }
       const targetIdx = Math.max(0, Math.round(incomingBoardSync.pageIndex || 0));
       setPages((prev) => {
         if (!prev[targetIdx]) return prev;
@@ -2132,6 +2174,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       Array.isArray(incomingBoardSync.pages) &&
       incomingBoardSync.pages.length > 0
     ) {
+      remoteLiveStrokeRef.current = null;
       const clampedIdx = Math.min(
         incomingBoardSync.pages.length - 1,
         Math.max(0, Math.round(incomingBoardSync.activePageIndex || 0))
@@ -2155,22 +2198,32 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       () => {}
     );
 
+    let presenceInFlight = false;
     const fetchServerPresence = async () => {
-      if (Date.now() - lastRealtimePresenceAtRef.current < 5500) return;
+      if (
+        cancelled ||
+        presenceInFlight ||
+        (typeof document !== 'undefined' && document.hidden) ||
+        Date.now() - lastRealtimePresenceAtRef.current < 5500
+      )
+        return;
+      presenceInFlight = true;
       try {
         const res = await fetch(`/api/live/classes/${encodeURIComponent(classId)}/whiteboard-presence`, {
           cache: 'no-store',
         });
-        if (!res.ok) return;
+        if (!res.ok || cancelled) return;
         const json = await res.json();
-        if (json?.presence && Date.now() - lastRealtimePresenceAtRef.current >= 5500) {
+        if (!cancelled && json?.presence && Date.now() - lastRealtimePresenceAtRef.current >= 5500) {
           applyStudentPresence(json.presence as TeacherPresencePayload);
         }
-      } catch {}
+      } catch {} finally {
+        presenceInFlight = false;
+      }
     };
 
     void fetchServerPresence();
-    const poll = window.setInterval(fetchServerPresence, 4500);
+    const poll = window.setInterval(fetchServerPresence, 5500);
     return () => {
       cancelled = true;
       window.clearInterval(poll);
@@ -2270,22 +2323,32 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       () => {}
     );
 
+    let boardInFlight = false;
     const fetchServerBoard = async () => {
-      if (Date.now() - lastFsBoardAt < 8000) return;
+      if (
+        cancelled ||
+        boardInFlight ||
+        (typeof document !== 'undefined' && document.hidden) ||
+        Date.now() - lastFsBoardAt < 8000
+      )
+        return;
+      boardInFlight = true;
       try {
         const res = await fetch(`/api/live/classes/${encodeURIComponent(classId)}/whiteboard`, {
           cache: 'no-store',
         });
-        if (!res.ok) return;
+        if (!res.ok || cancelled) return;
         const json = await res.json();
-        if (json?.exists && json?.state && Date.now() - lastFsBoardAt >= 8000) {
+        if (!cancelled && json?.exists && json?.state && Date.now() - lastFsBoardAt >= 8000) {
           applyBoardData(json.state);
         }
-      } catch {}
+      } catch {} finally {
+        boardInFlight = false;
+      }
     };
 
     void fetchServerBoard();
-    const pollTimer = !isTeacher ? window.setInterval(fetchServerBoard, 6500) : null;
+    const pollTimer = !isTeacher ? window.setInterval(fetchServerBoard, 8000) : null;
 
     return () => {
       cancelled = true;
@@ -2479,9 +2542,12 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     const eraserCursor = eraserCursorRef.current;
 
     const fading = fadingStrokesRef.current;
+    const remoteLive = remoteLiveStrokeRef.current;
+    const hasRemoteLive = Boolean(remoteLive && Date.now() - remoteLive.receivedAt < 4500);
+    if (!hasRemoteLive && remoteLive) remoteLiveStrokeRef.current = null;
     const nowMs = performance.now();
     const hasActiveFading = fading.length > 0;
-    if (!draft && !dragPreview && (!dragPreviewMulti || dragPreviewMulti.length === 0) && lassoPts.length === 0 && !laserPos && laserTrail.length === 0 && !eraserCursor && !hasActiveFading && vs.symmetryMode === 'off') return;
+    if (!draft && !hasRemoteLive && !dragPreview && (!dragPreviewMulti || dragPreviewMulti.length === 0) && lassoPts.length === 0 && !laserPos && laserTrail.length === 0 && !eraserCursor && !hasActiveFading && vs.symmetryMode === 'off') return;
 
     ctx.save();
     // Subtle mirror axis guides when symmetry mode is active
@@ -2547,6 +2613,10 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
       if (alive.length > 0 && activeRafRef.current === null) {
         activeRafRef.current = requestAnimationFrame(renderActiveOverlay);
       }
+    }
+
+    if (hasRemoteLive && remoteLive && remoteLive.element.tool !== 'eraser') {
+      drawElement(ctx, remoteLive.element);
     }
 
     if (draft) {
@@ -2688,6 +2758,7 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
 
     ctx.restore();
   }, []);
+  renderActiveOverlayRef.current = renderActiveOverlay;
 
   const scheduleActiveOverlay = useCallback(() => {
     if (activeRafRef.current !== null) return;
@@ -2923,14 +2994,18 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     );
     setPages(nextPages);
     setRedoStack((prev) => ({ ...prev, [activePage.id]: [] }));
-    // Immediately broadcast finished stroke over LiveKit DataChannel (on pointerup only!)
+    // Cancel any queued live-stroke packet and reliably commit final stroke immediately
+    inkBroadcasterRef.current?.cancel();
     try {
-      onBroadcastBoardSyncRef.current?.({
-        kind: 'stroke',
-        pageIndex: safePageIndex,
-        elements: elsToAdd.map((item) => stripUndefinedDeep(item)),
-        ts: Date.now(),
-      });
+      onBroadcastBoardSyncRef.current?.(
+        {
+          kind: 'stroke',
+          pageIndex: safePageIndex,
+          elements: elsToAdd.map((item) => stripUndefinedDeep(item)),
+          ts: Date.now(),
+        },
+        { unreliable: false }
+      );
     } catch {}
     persistBoard(nextPages, safePageIndex);
   };
@@ -3552,6 +3627,19 @@ export const LiveWhiteboard: React.FC<LiveWhiteboardProps> = React.memo(({
     } else {
       draft.x2 = pt.x;
       draft.y2 = pt.y;
+    }
+    // Zero-lag live ink streaming: emit ~35fps unreliable stroke snapshot over LiveKit DataChannel
+    if (draft.tool !== 'eraser' && inkBroadcasterRef.current) {
+      const compactPts =
+        draft.points && draft.points.length > 260
+          ? draft.points.filter((_, idx) => idx === 0 || idx === draft.points!.length - 1 || idx % 2 === 0)
+          : draft.points;
+      inkBroadcasterRef.current.push({
+        kind: 'live_stroke',
+        pageIndex: safePageIndex,
+        element: compactPts ? { ...draft, points: compactPts } : { ...draft },
+        ts: Date.now(),
+      });
     }
     scheduleActiveOverlay();
   };

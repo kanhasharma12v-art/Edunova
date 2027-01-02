@@ -68,7 +68,8 @@ export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
   availableSubjects = [],
   autoOpenEditSubject = false,
 }) => {
-  const { role, userProfile } = useAuth();
+  const { role, userProfile, currentUser } = useAuth();
+  const activeStudentId = currentUser?.uid || userProfile?.id || '';
   const [feedbackGiven, setFeedbackGiven] = useState<boolean | null>(doubt?.helpful ?? null);
   const [feedbackLoading, setFeedbackLoading] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -243,7 +244,11 @@ export const DoubtDetailModal: React.FC<DoubtDetailModalProps> = ({
             {onDeleteDoubt && (
               role === 'admin' ||
               role === 'teacher' ||
-              (role === 'student' && (doubt.studentId === userProfile?.id || doubt.studentId === 'student-demo-101' || doubt.studentId === 'student-user'))
+              (role === 'student' && (
+                activeStudentId
+                  ? (doubt.studentId === activeStudentId || (Boolean(userProfile?.id) && doubt.studentId === userProfile?.id))
+                  : (doubt.studentId === 'student-demo-101' || doubt.studentId === 'student-user')
+              ))
             ) && (
               <button
                 type="button"

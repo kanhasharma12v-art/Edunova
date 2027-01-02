@@ -142,6 +142,7 @@ export const QuizView: React.FC<QuizViewProps> = ({
           subject: genSubject,
           chapter: genTopic,
           questions,
+          source: 'ai',
         });
 
         setShowGeneratorModal(false);

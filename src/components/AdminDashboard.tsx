@@ -1,4 +1,7 @@
 import React, { useState, useEffect } from 'react';
+import { EngagementAnalyticsPanel } from './EngagementAnalyticsPanel';
+import { StudyOpsHub } from './StudyOpsHub';
+import { InstituteAndPlannerHub } from './InstituteAndPlannerHub';
 import {
   ShieldCheck,
   Users,
@@ -155,7 +158,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onDeleteQuiz,
   onPurgeAllData,
 }) => {
-  const { setupAdminPassword } = useAuth();
+  const { setupAdminPassword, sessionToken } = useAuth();
   const [activeTab, setActiveTab] = useState<'platform' | 'students' | 'codes' | 'teachers' | 'backups' | 'overview' | 'doubts' | 'solutions' | 'subjects' | 'security'>('teachers');
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'accepted' | 'solved'>('all');
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -460,6 +463,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* 4. Tab: Overview & Quick Review */}
       {activeTab === 'overview' && (
         <div className="space-y-5">
+          <EngagementAnalyticsPanel
+            userId="admin"
+            userName="Admin"
+            role="admin"
+            defaultSection="reports"
+          />
+          <StudyOpsHub
+            userId="admin"
+            role="admin"
+            sessionToken={sessionToken}
+          />
+          <InstituteAndPlannerHub
+            userId="admin"
+            role="admin"
+            sessionToken={sessionToken}
+          />
           {/* Realtime Doubt Queue Alert */}
           {pendingCount > 0 && (
             <div className="glass-panel rounded-2xl p-4 border-amber-300/60 dark:border-amber-700/50">

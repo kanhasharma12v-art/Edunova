@@ -28,6 +28,9 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { EmptyState } from '../design-system';
 import { normalizeClassLevel } from '../lib/constants';
+import { EngagementAnalyticsPanel } from './EngagementAnalyticsPanel';
+import { StudyOpsHub } from './StudyOpsHub';
+import { InstituteAndPlannerHub } from './InstituteAndPlannerHub';
 
 type TeacherSection =
   | 'overview'
@@ -66,7 +69,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   onNavigateTab,
   onOpenNotifications,
 }) => {
-  const { userProfile, teacherAssignments, selectAssignment, openClassPicker, signOut } = useAuth();
+  const { currentUser, userProfile, teacherAssignments, selectAssignment, openClassPicker, signOut, sessionToken } = useAuth();
   const [section, setSection] = useState<TeacherSection>('overview');
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'solving' | 'solved'>('all');
   const [switching, setSwitching] = useState(false);
@@ -679,6 +682,28 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           </div>
         </div>
       )}
+
+      {/* Teacher Attendance Reports, Test Analytics & Offline Vault */}
+      <EngagementAnalyticsPanel
+        userId={currentUser?.uid || userProfile?.id || activeAssignment.teacherName || 'teacher'}
+        userName={activeAssignment.teacherName || userProfile?.displayName || 'Faculty'}
+        classLevel={classLevel}
+        role="teacher"
+        defaultSection="reports"
+      />
+
+      <StudyOpsHub
+        userId={currentUser?.uid || userProfile?.id || 'teacher'}
+        role="teacher"
+        classLevel={classLevel}
+        sessionToken={sessionToken}
+      />
+
+      <InstituteAndPlannerHub
+        userId={currentUser?.uid || userProfile?.id || 'teacher'}
+        role="teacher"
+        sessionToken={sessionToken}
+      />
     </div>
   );
 };

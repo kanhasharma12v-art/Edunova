@@ -16,19 +16,26 @@ export interface BackupSnapshotInfo {
 export function writeJsonAtomic(filePath: string, data: unknown, mode?: number) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
   const bakPath = `${filePath}.bak`;
-  const serialized = JSON.stringify(data, null, 2);
+  const serialized = JSON.stringify(data);
 
-  fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', ...(mode ? { mode } : {}) });
-  if (fs.existsSync(filePath)) {
-    try {
-      fs.copyFileSync(filePath, bakPath);
-    } catch {
-      // non-fatal backup copy error
+  try {
+    fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', ...(mode ? { mode } : {}) });
+    if (fs.existsSync(filePath)) {
+      try {
+        fs.copyFileSync(filePath, bakPath);
+      } catch {
+        // non-fatal backup copy error
+      }
     }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
   }
-  fs.renameSync(tmpPath, filePath);
 }
 
 /**

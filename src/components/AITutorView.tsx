@@ -63,8 +63,13 @@ import {
 import { SUBJECTS } from '../lib/constants';
 import { Flashcard, Quiz, QuizAttempt, QuizQuestion, MistakeItem } from '../types';
 import { useAuth } from '../context/AuthContext';
-import { TestRunnerPage, TestCompletionResult } from './TestRunnerPage';
-import { CreateCustomTestModal } from './CreateCustomTestModal';
+import type { TestCompletionResult } from './TestRunnerPage';
+const TestRunnerPage = React.lazy(() =>
+  import('./TestRunnerPage').then((m) => ({ default: m.TestRunnerPage }))
+);
+const CreateCustomTestModal = React.lazy(() =>
+  import('./CreateCustomTestModal').then((m) => ({ default: m.CreateCustomTestModal }))
+);
 import { FlashcardsFullScreen } from './FlashcardsFullScreen';
 import tutorBot3d from '../assets/images/edunova_tutor_bot_3d_1797853635708.jpg';
 
@@ -2202,75 +2207,81 @@ Please diagnose the student misconception clearly. Explain why this is a common 
       )}
       {/* Dedicated Full-Page Test Runner for AI & Teacher-uploaded Tests */}
       {activeQuizSession && (
-        <TestRunnerPage
-          quiz={activeQuizSession}
-          onClose={() => setActiveQuizSession(null)}
-          onOpenMistakesTab={() => setActiveTab('mistakes')}
-          onComplete={async (result: TestCompletionResult) => {
-            if (onRecordMistake) {
-              for (const m of result.mistakes) {
-                await onRecordMistake({
-                  userId: currentUserId,
-                  quizId: activeQuizSession.id,
-                  subject: activeQuizSession.subject || selectedSubject,
-                  chapter: activeQuizSession.chapter,
-                  topic: activeQuizSession.title,
-                  question: m.question,
-                  selectedAnswer: m.selectedAnswer,
-                  correctAnswer: m.correctAnswer,
-                  explanation: m.explanation,
-                  resolved: false,
-                });
+        <React.Suspense fallback={<div className="fixed inset-0 bg-white dark:bg-slate-950 flex items-center justify-center text-xs font-semibold text-slate-500">Loading test...</div>}>
+          <TestRunnerPage
+            quiz={activeQuizSession}
+            onClose={() => setActiveQuizSession(null)}
+            onOpenMistakesTab={() => setActiveTab('mistakes')}
+            onComplete={async (result: TestCompletionResult) => {
+              if (onRecordMistake) {
+                for (const m of result.mistakes) {
+                  await onRecordMistake({
+                    userId: currentUserId,
+                    quizId: activeQuizSession.id,
+                    subject: activeQuizSession.subject || selectedSubject,
+                    chapter: activeQuizSession.chapter,
+                    topic: activeQuizSession.title,
+                    question: m.question,
+                    selectedAnswer: m.selectedAnswer,
+                    correctAnswer: m.correctAnswer,
+                    explanation: m.explanation,
+                    resolved: false,
+                  });
+                }
               }
-            }
-            await onSaveAttempt({
-              quizId: activeQuizSession.id,
-              quizTitle: activeQuizSession.title,
-              userId: currentUserId,
-              score: result.score,
-              total: result.total,
-              answers: result.answers,
-            });
-          }}
-          onDiagnoseMistake={async (_idx, q: QuizQuestion, selectedOptionIdx) => {
-            const pickedText =
-              selectedOptionIdx !== undefined && selectedOptionIdx >= 0
-                ? q.options[selectedOptionIdx]
-                : 'No answer selected';
-            const prompt = `Student Question: ${q.question}
+              await onSaveAttempt({
+                quizId: activeQuizSession.id,
+                quizTitle: activeQuizSession.title,
+                userId: currentUserId,
+                score: result.score,
+                total: result.total,
+                answers: result.answers,
+              });
+            }}
+            onDiagnoseMistake={async (_idx, q: QuizQuestion, selectedOptionIdx) => {
+              const pickedText =
+                selectedOptionIdx !== undefined && selectedOptionIdx >= 0
+                  ? q.options[selectedOptionIdx]
+                  : 'No answer selected';
+              const prompt = `Student Question: ${q.question}
 Student's Chosen Wrong Option: ${pickedText}
 Correct Option: ${q.options[q.correctOption]}
 Explanation: ${q.explanation}
 
 Please diagnose the student misconception. Explain why picking "${pickedText}" is a common conceptual trap, state the direct truth, and give a 1-step rule to never miss this again.`;
-            const res = await askAITutor({
-              prompt,
-              mode: 'diagnosis',
-              subject: activeQuizSession.subject,
-              chapter: activeQuizSession.chapter,
-            });
-            const matchingMistake = mistakes.find(
-              (m) => m.question.trim().toLowerCase() === String(q.question || '').trim().toLowerCase()
-            );
-            if (matchingMistake && onUpdateMistakeDiagnosis) {
-              await onUpdateMistakeDiagnosis(matchingMistake.id, res);
-            }
-            return res;
-          }}
-          onConvertToFlashcard={async (idx, q: QuizQuestion) => {
-            await handleConvertMistakeToFlashcard(idx, q);
-          }}
-        />
+              const res = await askAITutor({
+                prompt,
+                mode: 'diagnosis',
+                subject: activeQuizSession.subject,
+                chapter: activeQuizSession.chapter,
+              });
+              const matchingMistake = mistakes.find(
+                (m) => m.question.trim().toLowerCase() === String(q.question || '').trim().toLowerCase()
+              );
+              if (matchingMistake && onUpdateMistakeDiagnosis) {
+                await onUpdateMistakeDiagnosis(matchingMistake.id, res);
+              }
+              return res;
+            }}
+            onConvertToFlashcard={async (idx, q: QuizQuestion) => {
+              await handleConvertMistakeToFlashcard(idx, q);
+            }}
+          />
+        </React.Suspense>
       )}
 
       {/* Custom Test Upload Modal for Teachers / Admins */}
-      <CreateCustomTestModal
-        isOpen={showCustomTestModal}
-        onClose={() => setShowCustomTestModal(false)}
-        onSaveQuiz={onSaveQuiz}
-        defaultSubject={qzSubject}
-        createdBy={userProfile?.displayName}
-      />
+      {showCustomTestModal && (
+        <React.Suspense fallback={null}>
+          <CreateCustomTestModal
+            isOpen={showCustomTestModal}
+            onClose={() => setShowCustomTestModal(false)}
+            onSaveQuiz={onSaveQuiz}
+            defaultSubject={qzSubject}
+            createdBy={userProfile?.displayName}
+          />
+        </React.Suspense>
+      )}
       </div>
     </div>
   );

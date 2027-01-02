@@ -35,6 +35,8 @@ import { matchesStudentClass, mergeLiveClassLists, normalizeClassLevel } from '.
 import { PaginationControls } from './ui/ProductionUI';
 import type { PreClassAttachmentDraft } from './CreateLiveClassModal';
 import type { TestCompletionResult } from './TestRunnerPage';
+import { getTestAccessStatus } from '../lib/testAvailability';
+import { recordEngagementEvent } from '../lib/engagementClient';
 
 const CreateLiveClassModal = lazy(() =>
   import('./CreateLiveClassModal').then((m) => ({ default: m.CreateLiveClassModal }))
@@ -281,6 +283,18 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
           explanation: wrong.explanation,
         });
       }
+    }
+    if (currentUid) {
+      const pct = result.total > 0 ? Math.round((result.score / result.total) * 100) : 0;
+      void recordEngagementEvent({
+        userId: currentUid,
+        userName: userProfile?.displayName || currentUser?.displayName || 'Student',
+        type: 'test_complete',
+        label: `Completed ${runningQuiz.title} (${pct}%)`,
+        xpDelta: 50 + Math.round(pct / 5),
+        minutesDelta: Math.max(2, runningQuiz.durationMinutes || 10),
+        refId: `${runningQuiz.id}:${Date.now()}`,
+      });
     }
   };
 
@@ -1252,7 +1266,11 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
                 quizDraft={matchedDraft}
                 onWatch={(target) => openReplayWithUrl(target)}
                 onOpenMaterial={(mat) => setViewingMaterial(mat)}
-                onStartQuiz={(quiz) => setRunningQuiz(quiz)}
+                onStartQuiz={(quiz) => {
+                  const access = getTestAccessStatus(quiz, quizAttempts, currentUid, Date.now(), isTeacher);
+                  if (!access.allowed) return;
+                  setRunningQuiz(quiz);
+                }}
                 onViewQuizResult={(quiz) => setResultQuiz(quiz)}
                 isTeacher={isTeacher}
                 canManage={isTeacher}
@@ -1520,7 +1538,11 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
               const q = matchAssignedQuiz(selectedClassForReplay, quizzes);
               return q ? quizDrafts[q.id] || null : null;
             })()}
-            onStartQuiz={(quiz) => setRunningQuiz(quiz)}
+            onStartQuiz={(quiz) => {
+              const access = getTestAccessStatus(quiz, quizAttempts, currentUid, Date.now(), isTeacher);
+              if (!access.allowed) return;
+              setRunningQuiz(quiz);
+            }}
             onViewQuizResult={(quiz) => setResultQuiz(quiz)}
             onOpenMaterial={(mat) => setViewingMaterial(mat)}
             onWatchProgressUpdated={handleWatchProgressUpdated}
@@ -1553,6 +1575,8 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
             }
             onClose={() => setRunningQuiz(null)}
             onComplete={handleQuizComplete}
+            userId={currentUid || undefined}
+            userName={userProfile?.displayName || currentUser?.displayName || 'Student'}
           />
         </Suspense>
       )}

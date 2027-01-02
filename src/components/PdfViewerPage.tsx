@@ -13,7 +13,17 @@ import {
   AlertCircle,
   Columns2,
   BookOpen,
+  HardDriveDownload,
+  Check,
+  Trash2,
 } from 'lucide-react';
+import {
+  getOfflineBlobUrl,
+  isCacheApiSupported,
+  isSavedOffline,
+  removeOfflineItem,
+  saveItemOffline,
+} from '../lib/offlineVault';
 import * as pdfjsLib from 'pdfjs-dist';
 // @ts-ignore - Vite resolves worker asset URL cleanly at build time
 import pdfWorkerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
@@ -50,6 +60,53 @@ export const PdfViewerPage: React.FC<PdfViewerPageProps> = ({
   const [useFallbackIframe, setUseFallbackIframe] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'single' | 'scroll'>('single');
+  const [savedOffline, setSavedOffline] = useState<boolean>(() => isSavedOffline('pdf', url));
+  const [savingOffline, setSavingOffline] = useState<boolean>(false);
+  const [offlineProgress, setOfflineProgress] = useState<number>(0);
+  const [effectiveUrl, setEffectiveUrl] = useState<string>(url);
+  const offlineBlobUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setSavedOffline(isSavedOffline('pdf', url));
+    setEffectiveUrl(url);
+  }, [url]);
+
+  useEffect(() => {
+    return () => {
+      if (offlineBlobUrlRef.current) {
+        URL.revokeObjectURL(offlineBlobUrlRef.current);
+        offlineBlobUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleToggleOffline = async () => {
+    if (!url || savingOffline) return;
+    if (savedOffline) {
+      await removeOfflineItem('pdf', url);
+      setSavedOffline(false);
+      return;
+    }
+    setSavingOffline(true);
+    setOfflineProgress(0);
+    try {
+      await saveItemOffline(
+        {
+          kind: 'pdf',
+          url,
+          title,
+          subtitle,
+          fileName,
+        },
+        (pct) => setOfflineProgress(pct)
+      );
+      setSavedOffline(true);
+    } catch (err) {
+      console.warn('Offline PDF save failed:', err);
+    } finally {
+      setSavingOffline(false);
+    }
+  };
 
   // Lock body scroll while full-page PDF viewer is open
   useEffect(() => {
@@ -60,41 +117,56 @@ export const PdfViewerPage: React.FC<PdfViewerPageProps> = ({
     };
   }, []);
 
-  // Load PDF document
+  // Load PDF document (prefers cached offline copy when available)
   useEffect(() => {
     let cancelled = false;
+    let activeTask: any = null;
     setLoading(true);
     setErrorMsg(null);
     setUseFallbackIframe(false);
     setCurrentPage(1);
     setPageInput('1');
 
-    const loadTask = pdfjsLib.getDocument({
-      url,
-      withCredentials: false,
-    });
-
-    loadTask.promise
-      .then((doc) => {
-        if (cancelled) {
-          void (doc as { destroy?: () => Promise<void> }).destroy?.().catch(() => {});
-          return;
+    (async () => {
+      let targetUrl = url;
+      if (isSavedOffline('pdf', url)) {
+        const cached = await getOfflineBlobUrl(url);
+        if (cached && !cancelled) {
+          if (offlineBlobUrlRef.current) URL.revokeObjectURL(offlineBlobUrlRef.current);
+          offlineBlobUrlRef.current = cached;
+          targetUrl = cached;
+          setEffectiveUrl(cached);
         }
-        setPdfDoc(doc);
-        setNumPages(doc.numPages);
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        console.warn('pdf.js canvas viewer failed, switching to embedded viewer:', err);
-        setErrorMsg(null);
-        setUseFallbackIframe(true);
-        setLoading(false);
+      }
+      if (cancelled) return;
+
+      activeTask = pdfjsLib.getDocument({
+        url: targetUrl,
+        withCredentials: false,
       });
+
+      activeTask.promise
+        .then((doc: any) => {
+          if (cancelled) {
+            void doc?.destroy?.().catch(() => {});
+            return;
+          }
+          setPdfDoc(doc);
+          setNumPages(doc.numPages);
+          setLoading(false);
+        })
+        .catch((err: any) => {
+          if (cancelled) return;
+          console.warn('pdf.js canvas viewer failed, switching to embedded viewer:', err);
+          setErrorMsg(null);
+          setUseFallbackIframe(true);
+          setLoading(false);
+        });
+    })();
 
     return () => {
       cancelled = true;
-      loadTask.destroy().catch(() => {});
+      activeTask?.destroy?.().catch(() => {});
     };
   }, [url]);
 
@@ -328,6 +400,38 @@ export const PdfViewerPage: React.FC<PdfViewerPageProps> = ({
             </>
           )}
 
+          {isCacheApiSupported() && (
+            <button
+              type="button"
+              onClick={handleToggleOffline}
+              disabled={savingOffline}
+              title={savedOffline ? 'Saved for offline reading (click to remove)' : 'Save PDF for offline reading'}
+              className={`h-9 px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition shrink-0 cursor-pointer ${
+                savedOffline
+                  ? 'bg-emerald-600/90 hover:bg-rose-600 text-white'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700'
+              }`}
+            >
+              {savingOffline ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span className="tabular-nums">{offlineProgress}%</span>
+                </>
+              ) : savedOffline ? (
+                <>
+                  <Check className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Saved</span>
+                  <Trash2 className="w-3 h-3 opacity-80 hidden md:inline" />
+                </>
+              ) : (
+                <>
+                  <HardDriveDownload className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Save Offline</span>
+                </>
+              )}
+            </button>
+          )}
+
           <a
             href={getSafeHref(url)}
             download={downloadName}
@@ -364,7 +468,7 @@ export const PdfViewerPage: React.FC<PdfViewerPageProps> = ({
         ) : useFallbackIframe ? (
           <div className="w-full h-full flex-1 flex flex-col rounded-2xl overflow-hidden bg-white shadow-2xl border border-slate-800">
             <iframe
-              src={url}
+              src={effectiveUrl}
               title={title}
               className="w-full h-full flex-1 min-h-[75vh] bg-white"
             />

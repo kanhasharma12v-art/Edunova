@@ -8,7 +8,6 @@ import {
   ClipboardCheck,
   Download,
   FileText,
-  Hand,
   Heart,
   Layers,
   MessageSquareText,
@@ -451,7 +450,7 @@ export const SceneLiveClasses: React.FC<SceneProps> = ({ p }) => {
             <Play className="w-3.5 h-3.5 fill-white" /> Join Live
           </button>
           <div className="h-9 px-3 rounded-xl bg-amber-100 text-amber-800 text-xs font-extrabold inline-flex items-center gap-1">
-            <Hand className="w-3.5 h-3.5" /> Raise Hand
+            <MessageSquareText className="w-3.5 h-3.5" /> Live Q&amp;A
           </div>
         </div>
       </div>

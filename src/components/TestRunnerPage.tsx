@@ -19,6 +19,10 @@ import {
   Sparkles,
   Volume2,
   VolumeX,
+  Trophy,
+  Printer,
+  FileDown,
+  AlertTriangle,
 } from 'lucide-react';
 import { Quiz, QuizQuestion } from '../types';
 import { humanizeAIText } from '../lib/humanizeText';
@@ -30,7 +34,10 @@ import {
   setQuizSoundEnabled,
 } from '../lib/quizCelebration';
 import { RichStudyRenderer } from './RichStudyRenderer';
-import { PdfViewerPage } from './PdfViewerPage';
+import { exportTestAnswerKeyPdf } from '../lib/pdfReportExporter';
+const PdfViewerPage = React.lazy(() =>
+  import('./PdfViewerPage').then((m) => ({ default: m.PdfViewerPage }))
+);
 
 export interface TestMistakePayload {
   questionIndex: number;
@@ -46,6 +53,14 @@ export interface TestCompletionResult {
   answers: number[];
   timeTakenSeconds: number;
   mistakes: TestMistakePayload[];
+  earnedMarks?: number;
+  maxMarks?: number;
+  correctCount?: number;
+  wrongCount?: number;
+  skippedCount?: number;
+  weightedPct?: number;
+  tabSwitches?: number;
+  timePerQuestionSec?: number[];
 }
 
 interface TestRunnerPageProps {
@@ -62,6 +77,25 @@ interface TestRunnerPageProps {
   initialAnswers?: number[];
   initialIndex?: number;
   onDraftChange?: (answers: number[], currentIndex: number) => void;
+  userId?: string;
+  userName?: string;
+}
+
+interface TestRankEntry {
+  rank: number;
+  userId: string;
+  userName: string;
+  score: number;
+  total: number;
+  percentage: number;
+  timeTakenSeconds: number;
+}
+
+interface TestLeaderboardPayload {
+  totalParticipants: number;
+  myRank: number | null;
+  percentile: number | null;
+  entries: TestRankEntry[];
 }
 
 function formatClock(totalSeconds: number): string {
@@ -75,6 +109,26 @@ function formatClock(totalSeconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function seededShuffleIndices(length: number, seedStr: string): number[] {
+  const arr = Array.from({ length }, (_, i) => i);
+  let hash = 2166136261;
+  for (let i = 0; i < seedStr.length; i++) {
+    hash ^= seedStr.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const nextRand = () => {
+    hash ^= hash << 13;
+    hash ^= hash >>> 17;
+    hash ^= hash << 5;
+    return ((hash >>> 0) % 100000) / 100000;
+  };
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(nextRand() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
 export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
   quiz,
   onClose,
@@ -85,9 +139,20 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
   initialAnswers,
   initialIndex = 0,
   onDraftChange,
+  userId,
+  userName,
 }) => {
   const totalQuestions = quiz.questions.length;
   const totalDurationSec = Math.max(60, (quiz.durationMinutes || Math.max(5, totalQuestions * 2)) * 60);
+  const posMark = typeof quiz.positiveMarks === 'number' && quiz.positiveMarks > 0 ? quiz.positiveMarks : 1;
+  const negMark = typeof quiz.negativeMarks === 'number' && quiz.negativeMarks > 0 ? quiz.negativeMarks : 0;
+  const passThresholdPct =
+    typeof quiz.passingPercentage === 'number' && quiz.passingPercentage >= 10 && quiz.passingPercentage <= 100
+      ? Math.round(quiz.passingPercentage)
+      : 60;
+  const sections = Array.from(
+    new Set(quiz.questions.map((q) => (q.section || '').trim()).filter(Boolean))
+  );
 
   const [currentIndex, setCurrentIndex] = useState(() =>
     Math.max(0, Math.min(Math.max(0, totalQuestions - 1), initialIndex || 0))
@@ -117,10 +182,61 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
   const [diagnosingIdx, setDiagnosingIdx] = useState<number | null>(null);
   const [convertedMap, setConvertedMap] = useState<Record<number, boolean>>({});
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => getQuizSoundEnabled());
+  const [leaderboard, setLeaderboard] = useState<TestLeaderboardPayload | null>(null);
+  const [leaderboardLoading, setLeaderboardLoading] = useState(false);
+  const [tabSwitchCount, setTabSwitchCount] = useState(0);
+  const [showTabWarning, setShowTabWarning] = useState(false);
+  const [questionTimes, setQuestionTimes] = useState<number[]>(() =>
+    Array.from({ length: totalQuestions }, () => 0)
+  );
 
   const autoSubmittedRef = useRef(false);
   const startedAtRef = useRef<number>(Date.now());
+  const qEnteredAtRef = useRef<number>(Date.now());
+  const prevQIdxRef = useRef<number>(initialIndex || 0);
+  const qTimesRef = useRef<number[]>(Array.from({ length: totalQuestions }, () => 0));
   const celebrationCleanupRef = useRef<(() => void) | null>(null);
+
+  const shouldShuffleOptions = Boolean(quiz.shuffleOptions);
+  const examSeed = `${quiz.id || quiz.title}:${userId || userName || 'student'}`;
+  const optionOrdersRef = useRef<number[][]>(
+    quiz.questions.map((q, qi) =>
+      shouldShuffleOptions
+        ? seededShuffleIndices(q.options.length, `${examSeed}:opt:${qi}`)
+        : q.options.map((_, oi) => oi)
+    )
+  );
+
+  // Track active seconds spent on each question
+  useEffect(() => {
+    if (submitted) return;
+    const now = Date.now();
+    const prevIdx = prevQIdxRef.current;
+    if (prevIdx !== currentIndex && prevIdx >= 0 && prevIdx < totalQuestions) {
+      const elapsed = Math.max(0, Math.round((now - qEnteredAtRef.current) / 1000));
+      qTimesRef.current[prevIdx] = (qTimesRef.current[prevIdx] || 0) + elapsed;
+      setQuestionTimes([...qTimesRef.current]);
+    }
+    prevQIdxRef.current = currentIndex;
+    qEnteredAtRef.current = now;
+  }, [currentIndex, submitted, totalQuestions]);
+
+  // Tab-switch integrity warnings during active exams (teacher/admin tests or explicitly enabled)
+  const monitorTabs = quiz.antiCheatTabWarnings !== false && quiz.source !== 'ai';
+  useEffect(() => {
+    if (submitted || !monitorTabs) return;
+    const triggerSwitch = () => {
+      setTabSwitchCount((c) => c + 1);
+      setShowTabWarning(true);
+    };
+    const onVis = () => {
+      if (document.hidden) triggerSwitch();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [submitted, monitorTabs]);
 
   // Lock body scroll for immersive full-page exam mode
   useEffect(() => {
@@ -157,24 +273,49 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
     setConfirmSubmit(false);
     try {
       let score = 0;
+      let wrongCount = 0;
+      let skippedCount = 0;
       const answersArr: number[] = [];
       const mistakes: TestMistakePayload[] = [];
 
       quiz.questions.forEach((q, idx) => {
         const picked = answers[idx];
         answersArr.push(picked ?? -1);
-        if (picked === q.correctOption) {
-          score++;
-        } else {
+        if (picked === undefined || picked < 0) {
+          skippedCount++;
           mistakes.push({
             questionIndex: idx,
             question: q.question,
-            selectedAnswer: picked !== undefined && picked >= 0 ? q.options[picked] : 'Not answered',
+            selectedAnswer: 'Not answered',
+            correctAnswer: q.options[q.correctOption],
+            explanation: q.explanation,
+          });
+        } else if (picked === q.correctOption) {
+          score++;
+        } else {
+          wrongCount++;
+          mistakes.push({
+            questionIndex: idx,
+            question: q.question,
+            selectedAnswer: q.options[picked],
             correctAnswer: q.options[q.correctOption],
             explanation: q.explanation,
           });
         }
       });
+
+      const maxMarks = Number((totalQuestions * posMark).toFixed(2));
+      const earnedMarks = Number((score * posMark - wrongCount * negMark).toFixed(2));
+      const weightedPct =
+        maxMarks > 0 ? Math.max(0, Math.min(100, Math.round((Math.max(0, earnedMarks) / maxMarks) * 100))) : 0;
+
+      // Flush active time spent on the current question
+      const lastElapsed = Math.max(0, Math.round((Date.now() - qEnteredAtRef.current) / 1000));
+      if (currentIndex >= 0 && currentIndex < totalQuestions) {
+        qTimesRef.current[currentIndex] = (qTimesRef.current[currentIndex] || 0) + lastElapsed;
+      }
+      const finalizedTimes = [...qTimesRef.current];
+      setQuestionTimes(finalizedTimes);
 
       const timeTakenSeconds = Math.max(1, Math.round((Date.now() - startedAtRef.current) / 1000));
       const summary: TestCompletionResult = {
@@ -183,10 +324,52 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
         answers: answersArr,
         timeTakenSeconds,
         mistakes,
+        earnedMarks,
+        maxMarks,
+        correctCount: score,
+        wrongCount,
+        skippedCount,
+        weightedPct,
+        tabSwitches: tabSwitchCount,
+        timePerQuestionSec: finalizedTimes,
       };
       setResultSummary(summary);
       setSubmitted(true);
       await onComplete(summary);
+
+      // Submit & load live ranking leaderboard for Admin/Teacher tests (skip ephemeral AI quizzes)
+      if (quiz.source !== 'ai' && quiz.id) {
+        const effectiveUid = userId || 'student-' + (userName || 'anon').toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 16);
+        setLeaderboardLoading(true);
+        try {
+          const resp = await fetch(`/api/tests/${encodeURIComponent(quiz.id)}/score`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              userId: effectiveUid,
+              userName: userName || 'Student',
+              score,
+              total: totalQuestions,
+              timeTakenSeconds,
+            }),
+          });
+          if (resp.ok) {
+            const data = await resp.json();
+            if (data && Array.isArray(data.entries)) {
+              setLeaderboard({
+                totalParticipants: Number(data.totalParticipants) || data.entries.length,
+                myRank: typeof data.myRank === 'number' ? data.myRank : null,
+                percentile: typeof data.percentile === 'number' ? data.percentile : null,
+                entries: data.entries,
+              });
+            }
+          }
+        } catch {
+          // ignore transient leaderboard error
+        } finally {
+          setLeaderboardLoading(false);
+        }
+      }
 
       celebrationCleanupRef.current?.();
       celebrationCleanupRef.current = celebrateQuizPass(score, totalQuestions).cleanup;
@@ -285,6 +468,11 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
                   Teacher Test
                 </span>
               )}
+              {(posMark !== 1 || negMark > 0) && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 shrink-0 tabular-nums">
+                  +{posMark}{negMark > 0 ? ` / −${negMark}` : ''}
+                </span>
+              )}
             </div>
             <h1 className="text-sm sm:text-base font-extrabold truncate">{quiz.title}</h1>
           </div>
@@ -347,11 +535,22 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
           <div className="max-w-4xl mx-auto space-y-6 pb-12">
             {/* Scorecard Hero */}
             {(() => {
+              const hasWeighted = posMark !== 1 || negMark > 0;
               const scorePct =
-                resultSummary.total > 0
+                typeof resultSummary.weightedPct === 'number'
+                  ? resultSummary.weightedPct
+                  : resultSummary.total > 0
                   ? Math.round((resultSummary.score / resultSummary.total) * 100)
                   : 0;
-              const passed = isPassingQuizScore(resultSummary.score, resultSummary.total);
+              const passed = scorePct >= passThresholdPct;
+              const classAvgPct =
+                leaderboard && leaderboard.entries.length > 0
+                  ? Math.round(
+                      leaderboard.entries.reduce((sum, e) => sum + (Number(e.percentage) || 0), 0) /
+                        leaderboard.entries.length
+                    )
+                  : null;
+              const avgDelta = classAvgPct !== null ? Math.round(scorePct - classAvgPct) : null;
 
               return (
                 <section className="bg-white dark:bg-slate-900 rounded-3xl p-6 sm:p-8 border border-slate-200 dark:border-slate-800 shadow-sm text-center space-y-4">
@@ -383,20 +582,26 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
                       )}
                       <span>
                         {passed
-                          ? `Passed with ${scorePct}% (60% required)`
-                          : `Scored ${scorePct}% — 60% needed to pass`}
+                          ? `Passed with ${scorePct}% (${passThresholdPct}% required)`
+                          : `Scored ${scorePct}% — ${passThresholdPct}% needed to pass`}
                       </span>
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {quiz.title} · Completed in {formatClock(resultSummary.timeTakenSeconds)}
+                      {quiz.title}
+                      {quiz.gradingLabel ? ` · ${quiz.gradingLabel}` : ''} · Completed in{' '}
+                      {formatClock(resultSummary.timeTakenSeconds)}
                     </p>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 max-w-2xl mx-auto">
                     <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70">
-                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Score</p>
+                      <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                        {hasWeighted ? 'Marks' : 'Score'}
+                      </p>
                       <p className="text-2xl font-black text-slate-900 dark:text-white tabular-nums">
-                        {resultSummary.score}/{resultSummary.total}
+                        {hasWeighted && typeof resultSummary.earnedMarks === 'number'
+                          ? `${resultSummary.earnedMarks}/${resultSummary.maxMarks}`
+                          : `${resultSummary.score}/${resultSummary.total}`}
                       </p>
                     </div>
                     <div
@@ -426,20 +631,41 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
                       </p>
                     </div>
                     <div className="p-3.5 rounded-2xl bg-sky-50 dark:bg-sky-950/40">
-                      <p className="text-[11px] font-semibold text-sky-700 dark:text-sky-400">Attempted</p>
+                      <p className="text-[11px] font-semibold text-sky-700 dark:text-sky-400">
+                        Correct / Skipped
+                      </p>
                       <p className="text-2xl font-black text-sky-700 dark:text-sky-400 tabular-nums">
-                        {answeredCount}/{resultSummary.total}
+                        {resultSummary.correctCount ?? resultSummary.score}/{resultSummary.skippedCount ?? 0}
                       </p>
                     </div>
                     <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40">
                       <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-400">
-                        Incorrect / Missed
+                        Wrong{negMark > 0 ? ` (−${negMark} ea)` : ''}
                       </p>
                       <p className="text-2xl font-black text-rose-700 dark:text-rose-400 tabular-nums">
-                        {resultSummary.mistakes.length}
+                        {resultSummary.wrongCount ?? resultSummary.mistakes.length}
                       </p>
                     </div>
                   </div>
+                  {classAvgPct !== null && avgDelta !== null && (
+                    <div
+                      className={`max-w-md mx-auto px-4 py-2 rounded-2xl border text-xs font-bold tabular-nums flex items-center justify-center gap-2 ${
+                        avgDelta >= 0
+                          ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-amber-50 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800/60 text-amber-800 dark:text-amber-300'
+                      }`}
+                    >
+                      <span>Class Avg: {classAvgPct}%</span>
+                      <span>·</span>
+                      <span>
+                        {avgDelta === 0
+                          ? 'Right at class average'
+                          : avgDelta > 0
+                          ? `+${avgDelta}% above class avg`
+                          : `${avgDelta}% vs class avg`}
+                      </span>
+                    </div>
+                  )}
 
                   <div className="flex items-center justify-center gap-2.5 flex-wrap pt-2">
                     <button
@@ -491,15 +717,154 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
                     )}
                     <button
                       type="button"
+                      onClick={() =>
+                        exportTestAnswerKeyPdf({
+                          quiz,
+                          userName,
+                          score: resultSummary.score,
+                          total: resultSummary.total,
+                          earnedMarks: resultSummary.earnedMarks,
+                          maxMarks: resultSummary.maxMarks,
+                          weightedPct: resultSummary.weightedPct,
+                          passThresholdPct,
+                          positiveMarks: posMark,
+                          negativeMarks: negMark,
+                          correctCount: resultSummary.correctCount,
+                          wrongCount: resultSummary.wrongCount,
+                          skippedCount: resultSummary.skippedCount,
+                          timeTakenSeconds: resultSummary.timeTakenSeconds,
+                          tabSwitches: resultSummary.tabSwitches,
+                          answers: quiz.questions.map((_, idx) =>
+                            answers[idx] !== undefined ? answers[idx] : -1
+                          ),
+                          timePerQuestionSec: quiz.questions.map(
+                            (_, idx) => resultSummary.timePerQuestionSec?.[idx] ?? questionTimes[idx] ?? 0
+                          ),
+                          classAvgPct,
+                          myRank: leaderboard?.myRank ?? null,
+                          totalParticipants: leaderboard?.totalParticipants ?? null,
+                          percentile: leaderboard?.percentile ?? null,
+                          leaderboardEntries: leaderboard?.entries ?? [],
+                        })
+                      }
+                      className="print:hidden h-10 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <FileDown className="w-3.5 h-3.5" />
+                      <span>Export PDF Key</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => window.print()}
+                      className="print:hidden h-10 px-4 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Print</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={onClose}
-                      className="h-10 px-5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+                      className="print:hidden h-10 px-5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
                     >
                       Done
                     </button>
                   </div>
+                  {(resultSummary.tabSwitches || 0) > 0 && (
+                    <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                      Integrity log: {resultSummary.tabSwitches} tab switch{resultSummary.tabSwitches === 1 ? '' : 'es'} detected during exam.
+                    </p>
+                  )}
                 </section>
               );
             })()}
+
+            {/* Student Rank & Leaderboard (Teacher / Admin Tests only) */}
+            {quiz.source !== 'ai' && (leaderboardLoading || leaderboard) && (
+              <section className="bg-white dark:bg-slate-900 rounded-3xl p-5 sm:p-6 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-10 h-10 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                      <Trophy className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                        Your Rank &amp; Leaderboard
+                      </h3>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {leaderboard
+                          ? `${leaderboard.totalParticipants} ${leaderboard.totalParticipants === 1 ? 'student' : 'students'} attempted`
+                          : 'Calculating live ranking...'}
+                      </p>
+                    </div>
+                  </div>
+                  {leaderboard?.myRank !== null && leaderboard?.myRank !== undefined && (
+                    <div className="flex items-center gap-2">
+                      <div className="px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-center">
+                        <p className="text-[9px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-300">Rank</p>
+                        <p className="text-base font-black text-indigo-700 dark:text-indigo-200 tabular-nums leading-tight">
+                          #{leaderboard.myRank} <span className="text-[11px] font-semibold opacity-75">/ {leaderboard.totalParticipants}</span>
+                        </p>
+                      </div>
+                      {leaderboard.percentile !== null && (
+                        <div className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-center">
+                          <p className="text-[9px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-300">Percentile</p>
+                          <p className="text-base font-black text-emerald-700 dark:text-emerald-200 tabular-nums leading-tight">
+                            {leaderboard.percentile}%
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {leaderboardLoading ? (
+                  <div className="flex items-center justify-center py-6 text-slate-500 text-xs gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin" /> Loading rankings...
+                  </div>
+                ) : leaderboard && leaderboard.entries.length > 0 ? (
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-2xl border border-slate-100 dark:border-slate-800 overflow-hidden">
+                    {leaderboard.entries.slice(0, 10).map((entry) => {
+                      const isMe = Boolean(userId && entry.userId === userId);
+                      const rankStyle =
+                        entry.rank === 1
+                          ? 'bg-amber-400 text-slate-950'
+                          : entry.rank === 2
+                          ? 'bg-slate-300 text-slate-900'
+                          : entry.rank === 3
+                          ? 'bg-orange-400 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200';
+                      return (
+                        <div
+                          key={`${entry.userId}-${entry.rank}`}
+                          className={`flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs ${
+                            isMe ? 'bg-indigo-50/80 dark:bg-indigo-950/40 font-bold' : 'bg-white dark:bg-slate-900'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span className={`w-6 h-6 rounded-full text-[11px] font-black flex items-center justify-center shrink-0 tabular-nums ${rankStyle}`}>
+                              {entry.rank}
+                            </span>
+                            <span className="truncate text-slate-800 dark:text-slate-100">
+                              {entry.userName} {isMe ? '(You)' : ''}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-3 shrink-0 tabular-nums">
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400 hidden sm:inline">
+                              {formatClock(entry.timeTakenSeconds)}
+                            </span>
+                            <span className="font-extrabold text-slate-900 dark:text-white">
+                              {entry.score}/{entry.total}
+                            </span>
+                            <span className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 w-10 text-right">
+                              {entry.percentage}%
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </section>
+            )}
 
             {/* Detailed Question Review */}
             <section className="space-y-3">
@@ -522,13 +887,18 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
                       <p className="text-sm font-bold leading-relaxed">
                         {idx + 1}. {q.question}
                       </p>
-                      <span
-                        className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full shrink-0 ${
-                          isCorrect ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'
-                        }`}
-                      >
-                        {isCorrect ? 'Correct' : userPick === undefined ? 'Skipped' : 'Incorrect'}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 tabular-nums">
+                          {(resultSummary.timePerQuestionSec?.[idx] ?? questionTimes[idx] ?? 0)}s
+                        </span>
+                        <span
+                          className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full ${
+                            isCorrect ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'
+                          }`}
+                        >
+                          {isCorrect ? 'Correct' : userPick === undefined ? 'Skipped' : 'Incorrect'}
+                        </span>
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
@@ -614,13 +984,59 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
         <main className="flex-1 overflow-hidden flex flex-col">
           {/* Full-width Question Workspace */}
           <div className="flex-1 overflow-y-auto p-4 sm:p-8">
-            <div className="max-w-3xl w-full mx-auto pb-6">
+            <div className="max-w-3xl w-full mx-auto pb-6 space-y-3">
+              {showTabWarning && (
+                <div className="rounded-2xl bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
+                  <span className="inline-flex items-center gap-1.5 font-bold">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                    Tab switch detected ({tabSwitchCount}x). Please remain on this exam tab.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowTabWarning(false)}
+                    className="text-[11px] font-bold underline cursor-pointer shrink-0"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+              {sections.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 px-1">
+                  {sections.map((sec) => {
+                    const firstIdx = quiz.questions.findIndex((q) => (q.section || '').trim() === sec);
+                    const isActive = (currentQ?.section || '').trim() === sec;
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => {
+                          if (firstIdx >= 0) setCurrentIndex(firstIdx);
+                        }}
+                        className={`h-7 px-3 rounded-full text-[11px] font-bold border transition cursor-pointer ${
+                          isActive
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                        }`}
+                      >
+                        {sec}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               {currentQ ? (
                 <div className="bg-white dark:bg-slate-900 rounded-3xl p-5 sm:p-8 border border-slate-200 dark:border-slate-800 shadow-xs space-y-6">
                   <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
-                    <span className="text-xs font-extrabold uppercase tracking-wider text-blue-600 dark:text-sky-400 tabular-nums">
-                      Question {currentIndex + 1} of {totalQuestions}
-                    </span>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-extrabold uppercase tracking-wider text-blue-600 dark:text-sky-400 tabular-nums">
+                        Question {currentIndex + 1} of {totalQuestions}
+                      </span>
+                      {currentQ.section && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+                          {currentQ.section}
+                        </span>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={() =>
@@ -650,13 +1066,14 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
                   </h2>
 
                   <div className="space-y-2.5">
-                    {currentQ.options.map((opt, optIdx) => {
-                      const isSelected = answers[currentIndex] === optIdx;
+                    {(optionOrdersRef.current[currentIndex] || currentQ.options.map((_, i) => i)).map((canonicalOptIdx, displayIdx) => {
+                      const opt = currentQ.options[canonicalOptIdx];
+                      const isSelected = answers[currentIndex] === canonicalOptIdx;
                       return (
                         <button
-                          key={optIdx}
+                          key={canonicalOptIdx}
                           type="button"
-                          onClick={() => setAnswers((prev) => ({ ...prev, [currentIndex]: optIdx }))}
+                          onClick={() => setAnswers((prev) => ({ ...prev, [currentIndex]: canonicalOptIdx }))}
                           className={`w-full p-4 rounded-2xl text-left text-sm font-medium border-2 transition flex items-center gap-3.5 cursor-pointer ${
                             isSelected
                               ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-600 dark:border-sky-500 text-blue-950 dark:text-sky-100'
@@ -670,7 +1087,7 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
                                 : 'bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200'
                             }`}
                           >
-                            {String.fromCharCode(65 + optIdx)}
+                            {String.fromCharCode(65 + displayIdx)}
                           </span>
                           <span className="leading-snug">{opt}</span>
                         </button>
@@ -931,13 +1348,15 @@ export const TestRunnerPage: React.FC<TestRunnerPageProps> = ({
 
       {/* Optional attached Question Paper PDF viewer */}
       {showPdfPaper && quiz.attachmentUrl && (
-        <PdfViewerPage
-          url={quiz.attachmentUrl}
-          title={`${quiz.title} — Question Paper`}
-          subtitle={`${quiz.subject} · ${quiz.chapter}`}
-          fileName={quiz.attachmentName}
-          onClose={() => setShowPdfPaper(false)}
-        />
+        <React.Suspense fallback={null}>
+          <PdfViewerPage
+            url={quiz.attachmentUrl}
+            title={`${quiz.title} — Question Paper`}
+            subtitle={`${quiz.subject} · ${quiz.chapter}`}
+            fileName={quiz.attachmentName}
+            onClose={() => setShowPdfPaper(false)}
+          />
+        </React.Suspense>
       )}
     </div>
   );

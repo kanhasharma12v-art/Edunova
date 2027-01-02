@@ -323,10 +323,10 @@ export function registerCommunityChatRoutes(deps: {
   };
 
   const saveStore = () => {
+    const tmpFile = `${storeFile}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
     try {
       if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-      const serialized = JSON.stringify(store, null, 2);
-      const tmpFile = `${storeFile}.tmp`;
+      const serialized = JSON.stringify(store);
       fs.writeFileSync(tmpFile, serialized, 'utf8');
       if (fs.existsSync(storeFile)) {
         try {
@@ -335,6 +335,9 @@ export function registerCommunityChatRoutes(deps: {
       }
       fs.renameSync(tmpFile, storeFile);
     } catch (err) {
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {}
       console.warn('Community store save warning:', err);
     }
   };

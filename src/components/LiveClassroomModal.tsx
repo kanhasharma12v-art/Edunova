@@ -11,13 +11,28 @@ import {
   getOrientationCapabilities,
 } from '../lib/liveFullscreen';
 import {
+  computeAdaptiveDvrQuality,
+  readPeerConnectionTelemetry,
+  type DvrChunkQuality,
+  type HybridTelemetrySnapshot,
+} from '../lib/hybridMediaEngine';
+import { logClassAttendance } from '../lib/engagementClient';
+import { useLiveFocusTracker } from '../hooks/useLiveFocusTracker';
+import {
+  fetchLectureSummary,
+  fetchLiveFocusReport,
+  formatShortTimestamp,
+  updateLectureSummary,
+  type LectureSummaryPayload,
+  type LiveFocusReport,
+} from '../lib/studyOpsClient';
+import {
   ChevronLeft,
   Mic,
   MicOff,
   Video,
   VideoOff,
   Monitor,
-  Hand,
   MessageSquare,
   HelpCircle,
   BarChart2,
@@ -66,6 +81,9 @@ import {
   Pencil,
   History,
   RotateCw,
+  PictureInPicture2,
+  BookmarkPlus,
+  Eye,
 } from 'lucide-react';
 import {
   collection,
@@ -141,7 +159,7 @@ type DrawerTab = 'chat' | 'participants' | 'qa' | 'polls' | 'resources';
 const REACTION_OPTIONS = [
   { emoji: '👍', label: 'Like' },
   { emoji: '😊', label: 'Happy' },
-  { emoji: '✋', label: 'Raise Hand' },
+  { emoji: '🔥', label: 'Fire' },
   { emoji: '❓', label: 'Not Understood' },
   { emoji: '✅', label: 'Understood' },
 ];
@@ -521,6 +539,23 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const dvrLastWbTsRef = useRef<number>(-1);
   const dvrSeekDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dvrLastSeekSaveRef = useRef<number>(0);
+  const dvrFrameCacheRef = useRef<
+    Map<number, { ts: number; url: string; mode: 'camera' | 'screen' | 'whiteboard'; quality: DvrChunkQuality }>
+  >(new Map());
+  const dvrFrameInflightRef = useRef<
+    Map<number, Promise<{ ts: number; url: string; mode: 'camera' | 'screen' | 'whiteboard'; quality: DvrChunkQuality } | null>>
+  >(new Map());
+  const dvrAudioPrefetchRef = useRef<{ url: string; startTs: number; endTs: number } | null>(null);
+  const dvrAudioPrefetchingForRef = useRef<number>(0);
+  const dvrChunkMbpsRef = useRef<number | null>(null);
+  const dvrLastAnchorTsRef = useRef<number>(0);
+  const hybridTelemetryRef = useRef<HybridTelemetrySnapshot | null>(null);
+  const [dvrAbrQuality, setDvrAbrQuality] = useState<DvrChunkQuality>('720p');
+  const [dvrBuffering, setDvrBuffering] = useState<boolean>(false);
+  const [isPiPActive, setIsPiPActive] = useState<boolean>(false);
+  const pipVideoRef = useRef<HTMLVideoElement | null>(null);
+  const pipCanvasTimerRef = useRef<number | null>(null);
+  const pipStreamRef = useRef<MediaStream | null>(null);
   const mainStageRef = useRef<HTMLDivElement | null>(null);
 
   // Exit notices (replaces window.alert)
@@ -569,10 +604,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   }));
   const hasActiveTimedPollRef = useRef<boolean>(false);
   const chromeVisibleRef = useRef<boolean>(true);
-
-  // Hand raise state
-  const [isHandRaised, setIsHandRaised] = useState(false);
-  const handLockRef = useRef(false);
 
   // Chat state (isolated input lives inside FastChatComposer so typing never re-renders the whole modal!)
   const [chatError, setChatError] = useState<string | null>(null);
@@ -744,6 +775,64 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     liveClass.actualStartedAt ? new Date(liveClass.actualStartedAt).getTime() : Date.now()
   );
 
+  // Real student tab-switch & focus tracking during live class
+  useLiveFocusTracker({
+    classId: liveClass.id,
+    userId: currentUid,
+    userName: currentDisplayName,
+    enabled: !isTeacher && Boolean(liveClass.id && currentUid),
+  });
+
+  // Teacher live chapter timestamps / auto-summary + focus report state
+  const [showChapterPopover, setShowChapterPopover] = useState(false);
+  const [chapterTitleInput, setChapterTitleInput] = useState('');
+  const [savingChapter, setSavingChapter] = useState(false);
+  const [lectureSummary, setLectureSummary] = useState<LectureSummaryPayload | null>(null);
+  const [showFocusPopover, setShowFocusPopover] = useState(false);
+  const [focusReport, setFocusReport] = useState<LiveFocusReport | null>(null);
+  const [loadingFocus, setLoadingFocus] = useState(false);
+
+  useEffect(() => {
+    if (!isTeacher || !showChapterPopover) return;
+    void fetchLectureSummary(liveClass.id).then((res) => {
+      if (res) setLectureSummary(res);
+    });
+  }, [isTeacher, showChapterPopover, liveClass.id]);
+
+  useEffect(() => {
+    if (!isTeacher || !showFocusPopover) return;
+    setLoadingFocus(true);
+    void fetchLiveFocusReport(liveClass.id, sessionToken)
+      .then((res) => setFocusReport(res))
+      .finally(() => setLoadingFocus(false));
+  }, [isTeacher, showFocusPopover, liveClass.id, sessionToken]);
+
+  const handleAddChapterMarker = async () => {
+    const clean = chapterTitleInput.trim();
+    if (!clean || savingChapter) return;
+    setSavingChapter(true);
+    try {
+      const updated = await updateLectureSummary(
+        liveClass.id,
+        {
+          action: 'add_chapter',
+          tsSec: elapsedSeconds,
+          title: clean,
+          lectureTitle: classroomData.title,
+          subject: classroomData.subjectName,
+        },
+        sessionToken
+      );
+      if (updated) {
+        setLectureSummary(updated);
+        setChapterTitleInput('');
+        showToast(`Chapter saved at ${formatShortTimestamp(elapsedSeconds)}`, 'success', 2000);
+      }
+    } finally {
+      setSavingChapter(false);
+    }
+  };
+
   // Swipe-up gesture tracking on bottom control bar
 
 
@@ -784,7 +873,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     }, 3200);
   }, []);
 
-  // Forward signaling events (reactions, chat_message, question_presented, remove_participant, hand_response)
+  // Forward signaling events (reactions, chat_message, question_presented, remove_participant)
   const handleSignalEvent = useCallback(
     (signal: IncomingSignal) => {
       if (signal.type === 'reaction') {
@@ -919,18 +1008,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         if (!isTeacher) {
           setIncomingBoardSync(signal.payload as WhiteboardSyncPayload);
         }
-      } else if (signal.type === 'hand_response' && signal.targetUserId === currentUid) {
-        const status = signal.payload?.status;
-        if (status === 'ACCEPTED') {
-          setIsHandRaised(false);
-          showToast('Instructor acknowledged your raised hand!', 'success', 4500);
-        } else if (status === 'DISMISSED') {
-          setIsHandRaised(false);
-          showToast('Your raised hand request was dismissed.', 'info', 4000);
-        } else if (status === 'ANSWERED') {
-          setIsHandRaised(false);
-          showToast('Your question was marked as answered.', 'success', 4000);
-        }
       }
     },
     [currentUid, isTeacher, pushReaction, showToast]
@@ -1028,6 +1105,36 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     media.screenShareEnabled,
     media.microphoneEnabled,
   ]);
+  const [hybridTelemetry, setHybridTelemetry] = useState<HybridTelemetrySnapshot | null>(null);
+  useEffect(() => {
+    if (!isOpen || exitNotice) return;
+    let cancelled = false;
+    const sample = async () => {
+      const roomAny = media.livekitRoom as any;
+      const pc: RTCPeerConnection | undefined = isTeacher
+        ? roomAny?.engine?.pcManager?.publisher?.pc || roomAny?.engine?.pcManager?.subscriber?.pc
+        : roomAny?.engine?.pcManager?.subscriber?.pc || roomAny?.engine?.pcManager?.publisher?.pc;
+      const mode =
+        media.transportMode === 'livekit'
+          ? 'livekit-hybrid'
+          : pc
+          ? 'webrtc-direct'
+          : media.connectionState === 'RECONNECTING' || media.connectionState === 'DISCONNECTED'
+          ? 'connecting'
+          : 'relay-fallback';
+      const snap = await readPeerConnectionTelemetry(pc, mode);
+      hybridTelemetryRef.current = snap;
+      if (!cancelled) setHybridTelemetry(snap);
+    };
+    void sample();
+    const id = window.setInterval(() => {
+      void sample();
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [isOpen, exitNotice, isTeacher, media.livekitRoom, media.transportMode, media.connectionState]);
   useEffect(() => {
     teacherAudioMutedRef.current = teacherAudioMuted;
     teacherAudioVolumeRef.current = teacherAudioVolume;
@@ -1088,8 +1195,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         totalConnectedSeconds: 0,
         rejoinCount: 0,
         attendanceStatus: 'present',
-        isHandRaised: false,
-        handRaisedAt: null,
         isMuted: media.localStream ? !media.microphoneEnabled : !initialAudioEnabled,
         hasVideo: media.localStream ? media.cameraEnabled : initialVideoEnabled,
         isScreenSharing: false,
@@ -1101,7 +1206,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       { merge: true }
     ).catch(() => {});
 
-    // Record student attendance
+    // Record student attendance (Firestore + real server attendance/XP store)
     if (!isTeacher) {
       const attRef = doc(db, 'liveClasses', liveClass.id, 'attendance', currentUid);
       setDoc(
@@ -1121,6 +1226,16 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         },
         { merge: true }
       ).catch(() => {});
+      void logClassAttendance(liveClass.id, {
+        userId: currentUid,
+        userName: currentDisplayName,
+        classTitle: liveClass.title,
+        subjectName: liveClass.subjectName,
+        teacherName: liveClass.teacherName,
+        classLevel: userProfile?.grade || liveClass.classLevel,
+        durationSeconds: 0,
+        event: 'join',
+      });
     }
 
     // Periodic presence heartbeat so active users never get stuck offline due to transient cleanup/tab switches
@@ -1136,6 +1251,19 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         },
         { merge: true }
       ).catch(() => {});
+      if (!isTeacher) {
+        const connectedSec = Math.max(0, Math.round((Date.now() - joinedAtRef.current) / 1000));
+        void logClassAttendance(liveClass.id, {
+          userId: currentUid,
+          userName: currentDisplayName,
+          classTitle: liveClass.title,
+          subjectName: liveClass.subjectName,
+          teacherName: liveClass.teacherName,
+          classLevel: userProfile?.grade || liveClass.classLevel,
+          durationSeconds: connectedSec,
+          event: 'heartbeat',
+        });
+      }
     }, 25000);
 
     const markOffline = () => {
@@ -1154,6 +1282,16 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           totalConnectedSeconds: connectedSec,
           updatedAt: leaveIso,
         }).catch(() => {});
+        void logClassAttendance(liveClass.id, {
+          userId: currentUid,
+          userName: currentDisplayName,
+          classTitle: liveClass.title,
+          subjectName: liveClass.subjectName,
+          teacherName: liveClass.teacherName,
+          classLevel: userProfile?.grade || liveClass.classLevel,
+          durationSeconds: connectedSec,
+          event: 'leave',
+        });
       }
     };
 
@@ -1415,10 +1553,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               }
             }
 
-            const me = list.find((p) => p.userId === currentUid);
-            if (me) {
-              setIsHandRaised(Boolean(me.isHandRaised));
-            }
           },
           () => {}
         )
@@ -1435,7 +1569,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 body: 'The instructor removed you from this live session.',
               });
             }
-            setIsHandRaised(Boolean(me.isHandRaised));
           },
           () => {}
         );
@@ -1753,16 +1886,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     () => questions.filter((q) => q.status === 'PENDING'),
     [questions]
   );
-  const raisedHandParticipants = useMemo(
-    () =>
-      onlineParticipants
-        .filter((p) => p.isHandRaised)
-        .sort(
-          (a, b) =>
-            new Date(a.handRaisedAt || 0).getTime() - new Date(b.handRaisedAt || 0).getTime()
-        ),
-    [onlineParticipants]
-  );
   const pinnedMessages = useMemo(
     () => messages.filter((m) => m.isPinned),
     [messages]
@@ -1837,11 +1960,19 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d');
-    const token = localStorage.getItem('edunova_session_token') || '';
+    const token = sessionToken || localStorage.getItem('edunova_session_token') || '';
     setRelayPublishing(true);
 
     const publishFrame = () => {
-      if (cancelled || inFlight || !ctx || video.readyState < 2 || video.videoWidth === 0) return;
+      if (
+        cancelled ||
+        inFlight ||
+        (typeof document !== 'undefined' && document.hidden) ||
+        !ctx ||
+        video.readyState < 2 ||
+        video.videoWidth === 0
+      )
+        return;
       const targetW = mode === 'screen' ? 640 : 480;
       const scale = Math.min(1, targetW / video.videoWidth);
       const w = Math.max(160, Math.round(video.videoWidth * scale));
@@ -2028,13 +2159,18 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
     let cancelled = false;
     let inFlight = false;
+    let activeAbort: AbortController | null = null;
+    const pendingRevokes = new Set<ReturnType<typeof setTimeout>>();
 
     const pollRelayFrame = async () => {
-      if (cancelled || inFlight) return;
+      if (cancelled || inFlight || (typeof document !== 'undefined' && document.hidden)) return;
       const waitedMs = Date.now() - relayMissingP2PSinceRef.current;
       if (!relayForced && waitedMs < 3200) return;
 
       inFlight = true;
+      const ctrl = new AbortController();
+      activeAbort = ctrl;
+      const abortTimer = setTimeout(() => ctrl.abort(), 8000);
       try {
         const qualityParam =
           media.videoQuality === '240p' ||
@@ -2045,7 +2181,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             : '';
         const res = await fetch(
           `/api/live/relay/frame?roomId=${encodeURIComponent(relayRoomId)}&since=${relayLastTsRef.current}${qualityParam}`,
-          { cache: 'no-store' }
+          { cache: 'no-store', signal: ctrl.signal }
         );
         if (cancelled) return;
         if (res.status === 200) {
@@ -2062,7 +2198,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           setRelayFrameMode(modeHeader);
           setRelayActive(true);
           if (prevUrl) {
-            setTimeout(() => URL.revokeObjectURL(prevUrl), 250);
+            const rt = setTimeout(() => {
+              pendingRevokes.delete(rt);
+              URL.revokeObjectURL(prevUrl);
+            }, 250);
+            pendingRevokes.add(rt);
           }
         } else if (
           res.status === 204 &&
@@ -2072,8 +2212,10 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           setRelayActive(false);
         }
       } catch {
-        // ignore transient errors
+        // ignore transient errors / abort timeouts
       } finally {
+        clearTimeout(abortTimer);
+        if (activeAbort === ctrl) activeAbort = null;
         inFlight = false;
       }
     };
@@ -2084,6 +2226,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     return () => {
       cancelled = true;
       clearInterval(interval);
+      activeAbort?.abort();
+      pendingRevokes.forEach((rt) => clearTimeout(rt));
+      pendingRevokes.clear();
     };
   }, [isOpen, exitNotice, isTeacher, hasDirectTeacherVideo, relayForced, relayRoomId, media.transportMode, media.videoQuality]);
 
@@ -2303,96 +2448,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     showToast(`Video quality set to ${VIDEO_QUALITY_PRESETS[next].label}`, 'info', 2200);
   };
 
-  // Raise / Lower Hand (instant optimistic UI + parallel Firestore & signal delivery)
-  const handleToggleHand = () => {
-    if (handLockRef.current) return;
-    handLockRef.current = true;
-    const nextState = !isHandRaised;
-    setIsHandRaised(nextState);
-    if (nextState) {
-      showToast('Hand raised — instructor notified.', 'success', 2000);
-    } else {
-      showToast('Hand lowered.', 'info', 1400);
-    }
-    const partRef = doc(db, 'liveClasses', liveClass.id, 'participants', currentUid);
-    void Promise.allSettled([
-      setDoc(
-        partRef,
-        {
-          isHandRaised: nextState,
-          handRaisedAt: nextState ? new Date().toISOString() : null,
-        },
-        { merge: true }
-      ),
-      media.sendSignal('hand_raise', { raised: nextState }),
-    ])
-      .then(([dbRes]) => {
-        if (dbRes.status === 'rejected') {
-          setIsHandRaised(!nextState);
-          showToast('Could not update hand status.', 'error', 2000);
-        }
-      })
-      .finally(() => {
-        handLockRef.current = false;
-      });
-  };
-
-  // Teacher responds to raised hand / Q&A item
-  const handleRespondToQuestion = async (
-    q: LiveQuestion,
-    status: 'ACCEPTED' | 'ANSWERED' | 'DISMISSED'
-  ) => {
-    if (!isTeacher) return;
-    try {
-      if (auth.currentUser) {
-        await updateDoc(doc(db, 'liveClasses', liveClass.id, 'questions', q.id), {
-          status,
-          answeredAt: new Date().toISOString(),
-        }).catch(() => {});
-        await updateDoc(doc(db, 'liveClasses', liveClass.id, 'participants', q.studentId), {
-          isHandRaised: false,
-          handRaisedAt: null,
-          handAcceptedAt: status === 'ACCEPTED' ? new Date().toISOString() : null,
-        }).catch(() => {});
-      }
-      await media.sendSignal('hand_response', { status }, q.studentId);
-      showToast(
-        status === 'ACCEPTED'
-          ? `Accepted ${q.studentName}'s raised hand.`
-          : status === 'ANSWERED'
-          ? 'Marked as answered.'
-          : 'Dismissed request.',
-        'success',
-        2500
-      );
-    } catch {
-      showToast('Could not update request.', 'error');
-    }
-  };
-
-  // Teacher quick accept from participant list
-  const handleAcceptParticipantHand = async (p: LiveParticipant) => {
-    if (!isTeacher) return;
-    const matchingQ = pendingQuestions.find((q) => q.studentId === p.userId);
-    if (matchingQ) {
-      await handleRespondToQuestion(matchingQ, 'ACCEPTED');
-      return;
-    }
-    try {
-      if (auth.currentUser) {
-        await updateDoc(doc(db, 'liveClasses', liveClass.id, 'participants', p.userId), {
-          isHandRaised: false,
-          handRaisedAt: null,
-          handAcceptedAt: new Date().toISOString(),
-        }).catch(() => {});
-      }
-      await media.sendSignal('hand_response', { status: 'ACCEPTED' }, p.userId);
-      showToast(`Accepted ${p.displayName}'s raised hand.`, 'success', 2500);
-    } catch {
-      showToast('Could not accept hand.', 'error');
-    }
-  };
-
   // Update shared classroom setting (Teacher only — instant optimistic UI + parallel sync)
   const updateClassSetting = (patch: Partial<LiveClass>, toastMsg?: string) => {
     if (!isTeacher) return;
@@ -2517,11 +2572,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       timestamp: now,
     };
     pushReaction(ev);
-
-    // If student sends the ✋ Raise Hand reaction, also toggle live hand raise state cleanly
-    if (emoji === '✋' && !isTeacher && !isHandRaised) {
-      handleToggleHand();
-    }
 
     void media.sendSignal('reaction', { reactionId, emoji, label }).catch(() => {});
     void setDoc(
@@ -2877,21 +2927,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     showToast(next ? 'Student DVR rewind enabled.' : 'Student DVR rewind disabled.', 'info', 2500);
   };
 
-  const handleLowerAllHands = async () => {
-    if (!isTeacher) return;
-    const raised = participants.filter((p) => p.isHandRaised);
-    await Promise.all(
-      raised.map((p) =>
-        setDoc(
-          doc(db, 'liveClasses', liveClass.id, 'participants', p.userId),
-          { isHandRaised: false, handRaisedAt: null },
-          { merge: true }
-        ).catch(() => {})
-      )
-    );
-    showToast(`Lowered ${raised.length} raised hand${raised.length === 1 ? '' : 's'}.`, 'info', 2200);
-  };
-
   // Helper to build auth headers for DVR endpoints
   const buildDvrAuthHeaders = useCallback(async (extra: Record<string, string> = {}) => {
     const headers: Record<string, string> = {
@@ -2975,51 +3010,263 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     }
   }, []);
 
-  // Fetch exact historical frame + whiteboard snapshot + audio segment in parallel (aborting stale scrubs)
+  // Instantly discard old/distant cached DVR chunks outside active window during scrub or rewind
+  const discardDistantDvrChunks = useCallback((anchorTs: number) => {
+    const minBucket = Math.floor((anchorTs - 6000) / 1000);
+    const maxBucket = Math.ceil((anchorTs + 14000) / 1000);
+    for (const [bucket, entry] of dvrFrameCacheRef.current.entries()) {
+      if (bucket < minBucket || bucket > maxBucket) {
+        dvrFrameCacheRef.current.delete(bucket);
+        if (entry.url && entry.url !== dvrFrameBlobUrlRef.current) {
+          try {
+            URL.revokeObjectURL(entry.url);
+          } catch {}
+        }
+      }
+    }
+    const pref = dvrAudioPrefetchRef.current;
+    if (pref && (pref.endTs < anchorTs - 6000 || pref.startTs > anchorTs + 18000)) {
+      if (pref.url && pref.url !== dvrAudioUrlRef.current) {
+        try {
+          URL.revokeObjectURL(pref.url);
+        } catch {}
+      }
+      dvrAudioPrefetchRef.current = null;
+      dvrAudioPrefetchingForRef.current = 0;
+    }
+  }, []);
+
+  // Fetch & pre-decode a DVR frame with dynamic ABR chunk resolution & LRU caching
+  const fetchDvrFrameCached = useCallback(
+    async (
+      targetTs: number,
+      signal?: AbortSignal,
+      opts?: { isScrub?: boolean; forcedQuality?: DvrChunkQuality }
+    ): Promise<{ ts: number; url: string; mode: 'camera' | 'screen' | 'whiteboard'; quality: DvrChunkQuality } | null> => {
+      const bucket = Math.round(targetTs / 1000);
+      const isScrub = Boolean(opts?.isScrub);
+      const tel = hybridTelemetryRef.current;
+      const desiredQuality =
+        opts?.forcedQuality ||
+        computeAdaptiveDvrQuality({
+          isScrubbing: isScrub,
+          rttMs: tel?.rttMs ?? null,
+          packetLossPct: tel?.packetLossPct ?? null,
+          chunkMbps: dvrChunkMbpsRef.current,
+        });
+      const qualityRank = (q: DvrChunkQuality) => (q === '720p' ? 4 : q === '480p' ? 3 : q === '360p' ? 2 : 1);
+
+      const cached = dvrFrameCacheRef.current.get(bucket);
+      if (cached) {
+        // Touch LRU order; reuse immediately if scrubbing or cached quality already meets ABR target
+        dvrFrameCacheRef.current.delete(bucket);
+        dvrFrameCacheRef.current.set(bucket, cached);
+        if (isScrub || qualityRank(cached.quality) >= qualityRank(desiredQuality)) {
+          return cached;
+        }
+      }
+      const existing = dvrFrameInflightRef.current.get(bucket);
+      if (existing) return existing;
+
+      const classIdEnc = encodeURIComponent(liveClass.id);
+      const roundedTs = Math.round(targetTs);
+      const promise = (async () => {
+        const startedAt = performance.now();
+        try {
+          const frameRes = await fetch(
+            `/api/live/dvr/${classIdEnc}/frame?ts=${roundedTs}&quality=${desiredQuality}`,
+            signal ? { signal } : undefined
+          );
+          if (frameRes.status !== 200) return cached || null;
+          const blob = await frameRes.blob();
+          if (!blob || blob.size === 0) return cached || null;
+          // Measure real chunk throughput (EWMA) for smooth ABR adaptation
+          const elapsedSec = Math.max(0.04, (performance.now() - startedAt) / 1000);
+          const measuredMbps = Math.min(80, Math.max(0.2, (blob.size * 8) / (elapsedSec * 1_000_000)));
+          dvrChunkMbpsRef.current =
+            dvrChunkMbpsRef.current === null
+              ? measuredMbps
+              : dvrChunkMbpsRef.current * 0.65 + measuredMbps * 0.35;
+
+          const url = URL.createObjectURL(blob);
+          // Pre-decode image off-thread before React swaps <img> src so frames never flash blank
+          try {
+            const img = new Image();
+            img.src = url;
+            if (typeof img.decode === 'function') {
+              await img.decode();
+            }
+          } catch {}
+          const headerMode = frameRes.headers.get('X-Dvr-Mode');
+          const mode: 'camera' | 'screen' | 'whiteboard' =
+            headerMode === 'whiteboard' ? 'whiteboard' : headerMode === 'screen' ? 'screen' : 'camera';
+          const tsVal = Number(frameRes.headers.get('X-Dvr-Ts') || targetTs);
+          const entry = { ts: tsVal, url, mode, quality: desiredQuality };
+          const prevEntry = dvrFrameCacheRef.current.get(bucket);
+          dvrFrameCacheRef.current.set(bucket, entry);
+          if (prevEntry?.url && prevEntry.url !== dvrFrameBlobUrlRef.current && prevEntry.url !== url) {
+            try {
+              URL.revokeObjectURL(prevEntry.url);
+            } catch {}
+          }
+          // Evict oldest cached frame blobs above 36 entries (keep RAM lean)
+          while (dvrFrameCacheRef.current.size > 36) {
+            const oldestKey = dvrFrameCacheRef.current.keys().next().value;
+            if (oldestKey === undefined || oldestKey === bucket) break;
+            const victim = dvrFrameCacheRef.current.get(oldestKey);
+            dvrFrameCacheRef.current.delete(oldestKey);
+            if (victim?.url && victim.url !== dvrFrameBlobUrlRef.current) {
+              try {
+                URL.revokeObjectURL(victim.url);
+              } catch {}
+            }
+          }
+          return entry;
+        } catch {
+          return cached || null;
+        } finally {
+          dvrFrameInflightRef.current.delete(bucket);
+        }
+      })();
+      dvrFrameInflightRef.current.set(bucket, promise);
+      return promise;
+    },
+    [liveClass.id]
+  );
+
+  // Quietly look ahead (+4 frames forward, -1 behind) & warm next audio segment, pruning old segments
+  const prefetchDvrAhead = useCallback(
+    (baseTs: number, speed: number) => {
+      const newest = dvrBounds.newest;
+      const oldest = dvrBounds.oldest;
+      if (newest <= 0) return;
+      discardDistantDvrChunks(baseTs);
+      const tel = hybridTelemetryRef.current;
+      const targetQ = computeAdaptiveDvrQuality({
+        isScrubbing: false,
+        rttMs: tel?.rttMs ?? null,
+        packetLossPct: tel?.packetLossPct ?? null,
+        chunkMbps: dvrChunkMbpsRef.current,
+      });
+      setDvrAbrQuality((prev) => (prev === targetQ ? prev : targetQ));
+      const stepMs = Math.max(1000, Math.round(1000 * Math.max(0.75, speed)));
+      for (let i = 1; i <= 4; i += 1) {
+        const aheadTs = baseTs + i * stepMs;
+        if (aheadTs <= newest) {
+          void fetchDvrFrameCached(aheadTs, undefined, { forcedQuality: targetQ });
+        }
+      }
+      // Keep 1 frame behind warm for instant micro-rewind
+      const prevTs = baseTs - stepMs;
+      if (prevTs >= oldest && prevTs > 0) {
+        void fetchDvrFrameCached(prevTs, undefined, { forcedQuality: targetQ });
+      }
+      if (dvrHasAudio && dvrAudioEndTsRef.current > 0) {
+        const nextAudioTs = dvrAudioEndTsRef.current + 120;
+        const alreadyPrefetched =
+          dvrAudioPrefetchRef.current &&
+          nextAudioTs >= dvrAudioPrefetchRef.current.startTs &&
+          nextAudioTs < dvrAudioPrefetchRef.current.endTs - 150;
+        if (
+          !alreadyPrefetched &&
+          nextAudioTs <= newest &&
+          dvrAudioPrefetchingForRef.current !== Math.round(nextAudioTs / 1000)
+        ) {
+          const marker = Math.round(nextAudioTs / 1000);
+          dvrAudioPrefetchingForRef.current = marker;
+          const classIdEnc = encodeURIComponent(liveClass.id);
+          void fetch(`/api/live/dvr/${classIdEnc}/audio?ts=${Math.round(nextAudioTs)}`)
+            .then(async (res) => {
+              if (res.status !== 200) return;
+              const startTs = Number(res.headers.get('X-Dvr-Start-Ts') || nextAudioTs);
+              const endTs = Number(res.headers.get('X-Dvr-End-Ts') || startTs + 3000);
+              const blob = await res.blob();
+              if (!blob || blob.size === 0) return;
+              const url = URL.createObjectURL(blob);
+              const prev = dvrAudioPrefetchRef.current;
+              dvrAudioPrefetchRef.current = { url, startTs, endTs };
+              if (prev?.url && prev.url !== dvrAudioUrlRef.current) {
+                try {
+                  URL.revokeObjectURL(prev.url);
+                } catch {}
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (dvrAudioPrefetchingForRef.current === marker) {
+                dvrAudioPrefetchingForRef.current = 0;
+              }
+            });
+        }
+      }
+    },
+    [dvrBounds.newest, dvrBounds.oldest, dvrHasAudio, fetchDvrFrameCached, discardDistantDvrChunks, liveClass.id]
+  );
+
+  // Fetch exact historical frame + whiteboard snapshot + audio segment in parallel (instant cache hit + look-ahead!)
   const loadServerDvrAtTs = useCallback(
-    async (targetTs: number, autoPlayAudio: boolean, speed: number) => {
+    async (targetTs: number, autoPlayAudio: boolean, speed: number, isScrub = false) => {
       const seq = ++dvrFetchSeqRef.current;
-      try {
-        dvrAbortRef.current?.abort();
-      } catch {}
-      const ac = new AbortController();
-      dvrAbortRef.current = ac;
+      // On large jump or manual scrub, immediately discard distant cached chunks & abort stale scrubs
+      if (isScrub || Math.abs(targetTs - dvrLastAnchorTsRef.current) > 8000) {
+        discardDistantDvrChunks(targetTs);
+      }
+      dvrLastAnchorTsRef.current = targetTs;
+      let ac: AbortController | undefined;
+      if (isScrub) {
+        try {
+          dvrAbortRef.current?.abort();
+        } catch {}
+        ac = new AbortController();
+        dvrAbortRef.current = ac;
+      }
+      const tel = hybridTelemetryRef.current;
+      const reqQuality = computeAdaptiveDvrQuality({
+        isScrubbing: isScrub,
+        rttMs: tel?.rttMs ?? null,
+        packetLossPct: tel?.packetLossPct ?? null,
+        chunkMbps: dvrChunkMbpsRef.current,
+      });
+      setDvrAbrQuality((prev) => (prev === reqQuality ? prev : reqQuality));
       dvrLastFetchTsRef.current = targetTs;
       const classIdEnc = encodeURIComponent(liveClass.id);
       const roundedTs = Math.round(targetTs);
 
-      const frameTask = (async () => {
-        try {
-          const frameRes = await fetch(`/api/live/dvr/${classIdEnc}/frame?ts=${roundedTs}`, { signal: ac.signal });
-          if (seq !== dvrFetchSeqRef.current) return;
-          if (frameRes.status === 200) {
-            const blob = await frameRes.blob();
-            if (seq !== dvrFetchSeqRef.current) return;
-            const url = URL.createObjectURL(blob);
-            const prevUrl = dvrFrameBlobUrlRef.current;
-            dvrFrameBlobUrlRef.current = url;
-            const headerMode = frameRes.headers.get('X-Dvr-Mode');
-            const mode: 'camera' | 'screen' | 'whiteboard' =
-              headerMode === 'whiteboard' ? 'whiteboard' : headerMode === 'screen' ? 'screen' : 'camera';
-            const tsVal = Number(frameRes.headers.get('X-Dvr-Ts') || targetTs);
-            setDvrActiveFrame({ ts: tsVal, url, mode, isObjectUrl: true });
-            if (prevUrl && prevUrl !== url) {
-              setTimeout(() => {
-                try {
-                  URL.revokeObjectURL(prevUrl);
-                } catch {}
-              }, 300);
-            }
-          }
-        } catch {}
-      })();
+      const bucket = Math.round(targetTs / 1000);
+      const cachedHit = dvrFrameCacheRef.current.get(bucket);
+      let bufferTimer: number | null = null;
+      if (cachedHit) {
+        dvrFrameBlobUrlRef.current = cachedHit.url;
+        setDvrActiveFrame({ ts: cachedHit.ts, url: cachedHit.url, mode: cachedHit.mode, isObjectUrl: true });
+        setDvrBuffering(false);
+      } else {
+        bufferTimer = window.setTimeout(() => {
+          if (seq === dvrFetchSeqRef.current) setDvrBuffering(true);
+        }, 220);
+      }
 
-      // Skip heavy whiteboard JSON re-fetch if we already have one within 1.5s of targetTs
-      const shouldFetchWb = dvrLastWbTsRef.current < 0 || Math.abs(targetTs - dvrLastWbTsRef.current) >= 1500;
+      const frameTask = cachedHit && (isScrub || cachedHit.quality === reqQuality)
+        ? Promise.resolve()
+        : (async () => {
+            const entry = await fetchDvrFrameCached(targetTs, ac?.signal, { isScrub, forcedQuality: reqQuality });
+            if (bufferTimer !== null) window.clearTimeout(bufferTimer);
+            if (seq !== dvrFetchSeqRef.current) return;
+            setDvrBuffering(false);
+            if (entry) {
+              dvrFrameBlobUrlRef.current = entry.url;
+              setDvrActiveFrame({ ts: entry.ts, url: entry.url, mode: entry.mode, isObjectUrl: true });
+            }
+          })();
+
+      // Skip heavy whiteboard JSON re-fetch if we already have one within 1.4s of targetTs
+      const shouldFetchWb = dvrLastWbTsRef.current < 0 || Math.abs(targetTs - dvrLastWbTsRef.current) >= 1400;
       const wbTask = shouldFetchWb
         ? (async () => {
             try {
-              const wbRes = await fetch(`/api/live/dvr/${classIdEnc}/whiteboard?ts=${roundedTs}`, { signal: ac.signal });
+              const wbRes = await fetch(
+                `/api/live/dvr/${classIdEnc}/whiteboard?ts=${roundedTs}`,
+                ac ? { signal: ac.signal } : undefined
+              );
               if (seq !== dvrFetchSeqRef.current) return;
               if (wbRes.ok) {
                 const data = await wbRes.json();
@@ -3045,16 +3292,32 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             targetTs < dvrAudioStartTsRef.current || targetTs >= dvrAudioEndTsRef.current - 150;
           if (outsideCurrent || !dvrAudioUrlRef.current) {
             try {
-              const audioRes = await fetch(`/api/live/dvr/${classIdEnc}/audio?ts=${roundedTs}`, { signal: ac.signal });
-              if (seq !== dvrFetchSeqRef.current) return;
-              if (audioRes.status === 200) {
-                const startTs = Number(audioRes.headers.get('X-Dvr-Start-Ts') || targetTs);
-                const endTs = Number(audioRes.headers.get('X-Dvr-End-Ts') || startTs + 3000);
-                const blob = await audioRes.blob();
+              const pref = dvrAudioPrefetchRef.current;
+              let nextUrl = '';
+              let startTs = targetTs;
+              let endTs = targetTs + 3000;
+              if (pref && targetTs >= pref.startTs - 80 && targetTs < pref.endTs - 150) {
+                nextUrl = pref.url;
+                startTs = pref.startTs;
+                endTs = pref.endTs;
+                dvrAudioPrefetchRef.current = null;
+              } else {
+                const audioRes = await fetch(
+                  `/api/live/dvr/${classIdEnc}/audio?ts=${roundedTs}`,
+                  ac ? { signal: ac.signal } : undefined
+                );
                 if (seq !== dvrFetchSeqRef.current) return;
-                const url = URL.createObjectURL(blob);
+                if (audioRes.status === 200) {
+                  startTs = Number(audioRes.headers.get('X-Dvr-Start-Ts') || targetTs);
+                  endTs = Number(audioRes.headers.get('X-Dvr-End-Ts') || startTs + 3000);
+                  const blob = await audioRes.blob();
+                  if (seq !== dvrFetchSeqRef.current) return;
+                  nextUrl = URL.createObjectURL(blob);
+                }
+              }
+              if (nextUrl) {
                 const prevAudioUrl = dvrAudioUrlRef.current;
-                dvrAudioUrlRef.current = url;
+                dvrAudioUrlRef.current = nextUrl;
                 dvrAudioStartTsRef.current = startTs;
                 dvrAudioEndTsRef.current = endTs;
 
@@ -3065,11 +3328,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 }
                 el.muted = teacherAudioMutedRef.current;
                 el.volume = teacherAudioVolumeRef.current;
-                el.src = url;
+                el.src = nextUrl;
                 el.playbackRate = speed;
                 el.currentTime = Math.max(0, (targetTs - startTs) / 1000);
                 el.play().catch(() => {});
-                if (prevAudioUrl && prevAudioUrl !== url) {
+                if (prevAudioUrl && prevAudioUrl !== nextUrl) {
                   setTimeout(() => {
                     try {
                       URL.revokeObjectURL(prevAudioUrl);
@@ -3092,8 +3355,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       })();
 
       await Promise.allSettled([frameTask, wbTask, audioTask]);
+      if (bufferTimer !== null) window.clearTimeout(bufferTimer);
+      if (seq === dvrFetchSeqRef.current) {
+        setDvrBuffering(false);
+        prefetchDvrAhead(targetTs, speed);
+      }
     },
-    [liveClass.id, dvrHasAudio, stopDvrAudio]
+    [liveClass.id, dvrHasAudio, stopDvrAudio, fetchDvrFrameCached, prefetchDvrAhead, discardDistantDvrChunks]
   );
 
   // Rolling local fallback buffer (used only if server manifest hasn't recorded yet)
@@ -3214,7 +3482,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           const comp = whiteboardCompositeRef.current;
           const wb = comp?.inkCanvas || whiteboardCanvasRef.current;
           if (wb.width > 0 && wb.height > 0) {
-            const w = Math.min(640, wb.width);
+            const w = Math.min(960, wb.width);
             const h = Math.max(120, Math.round((wb.height / wb.width) * w));
             canvas.width = w;
             canvas.height = h;
@@ -3277,7 +3545,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         if (!captured && mainStageRef.current) {
           const videoEl = mainStageRef.current.querySelector('video');
           if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
-            const w = Math.min(540, videoEl.videoWidth);
+            const w = Math.min(854, videoEl.videoWidth);
             const h = Math.max(120, Math.round((videoEl.videoHeight / videoEl.videoWidth) * w));
             canvas.width = w;
             canvas.height = h;
@@ -3290,7 +3558,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         if (!captured && relayActive && mainStageRef.current) {
           const imgEl = mainStageRef.current.querySelector('img[alt="Instructor live relay stream"]') as HTMLImageElement | null;
           if (imgEl && imgEl.complete && imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) {
-            const w = Math.min(540, imgEl.naturalWidth);
+            const w = Math.min(854, imgEl.naturalWidth);
             const h = Math.max(120, Math.round((imgEl.naturalHeight / imgEl.naturalWidth) * w));
             canvas.width = w;
             canvas.height = h;
@@ -3301,7 +3569,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         }
 
         if (captured) {
-          if (isTeacher && now - lastServerUploadAt >= 2000) {
+          if (isTeacher && now - lastServerUploadAt >= 1000) {
             lastServerUploadAt = now;
             canvas.toBlob(
               async (blob) => {
@@ -3319,11 +3587,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 } catch {}
               },
               'image/jpeg',
-              0.6
+              frameMode === 'whiteboard' ? 0.8 : 0.76
             );
           }
           if (!dvrServerMode) {
-            const dataUrl = canvas.toDataURL('image/jpeg', 0.56);
+            const dataUrl = canvas.toDataURL('image/jpeg', frameMode === 'whiteboard' ? 0.72 : 0.68);
             pushDvrFrame({ ts: now, url: dataUrl, mode: frameMode });
           }
         }
@@ -3332,7 +3600,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       }
     };
 
-    const interval = window.setInterval(capture, isTeacher ? 2000 : 3000);
+    const interval = window.setInterval(capture, isTeacher ? 1000 : 2000);
     const first = window.setTimeout(capture, 1000);
     return () => {
       window.clearInterval(interval);
@@ -3367,6 +3635,21 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         }
       }
       dvrFramesRef.current = [];
+      dvrFrameCacheRef.current.forEach((entry) => {
+        try {
+          URL.revokeObjectURL(entry.url);
+        } catch {}
+      });
+      dvrFrameCacheRef.current.clear();
+      dvrFrameInflightRef.current.clear();
+      if (dvrAudioPrefetchRef.current?.url) {
+        try {
+          URL.revokeObjectURL(dvrAudioPrefetchRef.current.url);
+        } catch {}
+        dvrAudioPrefetchRef.current = null;
+      }
+      dvrAudioPrefetchingForRef.current = 0;
+      setDvrBuffering(false);
       dvrResumeLoadedRef.current = false;
       dvrAudioStartTsRef.current = 0;
       dvrAudioEndTsRef.current = 0;
@@ -3433,8 +3716,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       if (dvrServerMode) {
         if (dvrSeekDebounceRef.current) clearTimeout(dvrSeekDebounceRef.current);
         dvrSeekDebounceRef.current = setTimeout(() => {
-          void loadServerDvrAtTs(clamped, !dvrPaused, dvrSpeed);
-        }, 90);
+          void loadServerDvrAtTs(clamped, !dvrPaused, dvrSpeed, true);
+        }, 70);
         const nowMs = Date.now();
         if (nowMs - dvrLastSeekSaveRef.current >= 5000) {
           dvrLastSeekSaveRef.current = nowMs;
@@ -3519,6 +3802,197 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     triggerPlayerFlash(`${next}x`, 'center');
   }, [dvrSpeed, triggerPlayerFlash]);
 
+  // Picture-in-Picture (PiP) cleanup helper
+  const stopPiPCapture = useCallback(() => {
+    if (pipCanvasTimerRef.current !== null) {
+      window.clearInterval(pipCanvasTimerRef.current);
+      pipCanvasTimerRef.current = null;
+    }
+    if (pipStreamRef.current) {
+      pipStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+      pipStreamRef.current = null;
+    }
+    if (pipVideoRef.current) {
+      try {
+        pipVideoRef.current.pause();
+        pipVideoRef.current.srcObject = null;
+      } catch {}
+    }
+  }, []);
+
+  // Enter/exit native Picture-in-Picture (works for Camera, Screen Share, AND Whiteboard/Relay via live canvas stream!)
+  const handleTogglePiP = useCallback(async () => {
+    const docAny = document as any;
+    if (typeof document === 'undefined') return;
+    const pipSupported = Boolean(
+      docAny.pictureInPictureEnabled ||
+        (HTMLVideoElement.prototype as any).webkitSupportsPresentationMode
+    );
+    if (!pipSupported) {
+      showToast('Picture-in-Picture is not supported on this browser.', 'warn', 2400);
+      return;
+    }
+
+    try {
+      // Exit PiP if already active
+      if (docAny.pictureInPictureElement) {
+        await docAny.exitPictureInPicture();
+        stopPiPCapture();
+        setIsPiPActive(false);
+        return;
+      }
+
+      // Try native live <video> element first when in Camera or Screen Share mode
+      const stageVideos = Array.from(
+        mainStageRef.current?.querySelectorAll('video') || []
+      ) as HTMLVideoElement[];
+      const liveVideo = stageVideos.find(
+        (v) => v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && !v.disablePictureInPicture
+      );
+      if (liveVideo && teachingMode !== 'whiteboard') {
+        if (typeof (liveVideo as any).requestPictureInPicture === 'function') {
+          await (liveVideo as any).requestPictureInPicture();
+          setIsPiPActive(true);
+          showToast('Picture-in-Picture active — keep learning across tabs!', 'info', 2200);
+          return;
+        }
+        if (typeof (liveVideo as any).webkitSetPresentationMode === 'function') {
+          (liveVideo as any).webkitSetPresentationMode('picture-in-picture');
+          setIsPiPActive(true);
+          return;
+        }
+      }
+
+      // Fallback / Whiteboard mode: stream live whiteboard + teacher stage via canvas.captureStream -> PiP
+      const canvas = document.createElement('canvas');
+      canvas.width = 960;
+      canvas.height = 540;
+      const ctx = canvas.getContext('2d');
+      if (!ctx || typeof (canvas as any).captureStream !== 'function') {
+        showToast('Start camera or whiteboard video to use Picture-in-Picture.', 'warn', 2400);
+        return;
+      }
+
+      const drawFrame = () => {
+        ctx.fillStyle = '#091224';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        // Draw whiteboard if active
+        const comp = whiteboardCompositeRef.current;
+        const wb = comp?.inkCanvas || whiteboardCanvasRef.current;
+        let drewMain = false;
+        if (teachingMode === 'whiteboard' && wb && wb.width > 0 && wb.height > 0) {
+          const bg = (comp?.background || whiteboardBgRef.current || 'grid') as WhiteboardBackground;
+          drawBackgroundOnContext(ctx, canvas.width, canvas.height, bg, comp?.customBgColor ?? whiteboardCustomBgRef.current);
+          ctx.drawImage(wb, 0, 0, canvas.width, canvas.height);
+          if (comp?.activeCanvas && comp.activeCanvas.width > 0 && comp.activeCanvas.height > 0) {
+            ctx.drawImage(comp.activeCanvas, 0, 0, canvas.width, canvas.height);
+          }
+          drewMain = true;
+        }
+
+        // Otherwise draw active video or relay image
+        if (!drewMain && liveVideo && liveVideo.readyState >= 2) {
+          ctx.drawImage(liveVideo, 0, 0, canvas.width, canvas.height);
+          drewMain = true;
+        }
+        if (!drewMain && mainStageRef.current) {
+          const relayImg = mainStageRef.current.querySelector('img[alt="Instructor live relay stream"]') as HTMLImageElement | null;
+          if (relayImg && relayImg.complete && relayImg.naturalWidth > 0) {
+            ctx.drawImage(relayImg, 0, 0, canvas.width, canvas.height);
+            drewMain = true;
+          }
+        }
+        if (!drewMain) {
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = 'bold 28px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(classroomData.title || 'Live Class', canvas.width / 2, canvas.height / 2);
+        }
+
+        // Overlay small teacher camera PiP corner during whiteboard teaching
+        if (teachingMode === 'whiteboard' && liveVideo && liveVideo.readyState >= 2) {
+          const pw = 216;
+          const ph = 122;
+          const px = canvas.width - pw - 16;
+          const py = canvas.height - ph - 16;
+          ctx.save();
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(px - 2, py - 2, pw + 4, ph + 4);
+          ctx.drawImage(liveVideo, px, py, pw, ph);
+          ctx.restore();
+        }
+      };
+
+      drawFrame();
+      stopPiPCapture();
+      const stream: MediaStream = (canvas as any).captureStream(20);
+      pipStreamRef.current = stream;
+
+      let pipVideo = pipVideoRef.current;
+      if (!pipVideo) {
+        pipVideo = document.createElement('video');
+        pipVideo.muted = true;
+        pipVideo.playsInline = true;
+        pipVideo.autoplay = true;
+        pipVideo.style.position = 'fixed';
+        pipVideo.style.left = '-9999px';
+        pipVideo.style.width = '1px';
+        pipVideo.style.height = '1px';
+        document.body.appendChild(pipVideo);
+        pipVideoRef.current = pipVideo;
+      }
+      pipVideo.srcObject = stream;
+      await pipVideo.play().catch(() => {});
+
+      pipCanvasTimerRef.current = window.setInterval(drawFrame, 60);
+      if (typeof (pipVideo as any).requestPictureInPicture === 'function') {
+        await (pipVideo as any).requestPictureInPicture();
+        setIsPiPActive(true);
+        showToast('Live board Picture-in-Picture active!', 'info', 2200);
+      }
+    } catch {
+      stopPiPCapture();
+      showToast('Could not start Picture-in-Picture right now.', 'warn', 2200);
+    }
+  }, [classroomData.title, teachingMode, showToast, stopPiPCapture]);
+
+  // Keep PiP state synced with browser window close & clean up on modal unmount/close
+  useEffect(() => {
+    const onEnter = () => setIsPiPActive(true);
+    const onLeave = () => {
+      setIsPiPActive(false);
+      stopPiPCapture();
+    };
+    document.addEventListener('enterpictureinpicture', onEnter, true);
+    document.addEventListener('leavepictureinpicture', onLeave, true);
+    return () => {
+      document.removeEventListener('enterpictureinpicture', onEnter, true);
+      document.removeEventListener('leavepictureinpicture', onLeave, true);
+    };
+  }, [stopPiPCapture]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      const docAny = document as any;
+      if (docAny.pictureInPictureElement) {
+        void docAny.exitPictureInPicture?.().catch(() => {});
+      }
+      stopPiPCapture();
+      if (pipVideoRef.current && pipVideoRef.current.parentNode) {
+        try {
+          pipVideoRef.current.parentNode.removeChild(pipVideoRef.current);
+        } catch {}
+        pipVideoRef.current = null;
+      }
+      setIsPiPActive(false);
+    }
+  }, [isOpen, stopPiPCapture]);
+
   // Fast desktop keyboard shortcuts for students (Space/K play-pause, J/← -10s, L/→ +10s, ↑/↓ volume, </> speed, M mute, F fullscreen, C chat)
   useEffect(() => {
     if (!isOpen) return;
@@ -3562,6 +4036,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           triggerPlayerFlash(nextVol === 0 ? 'Muted' : `Volume ${Math.round(nextVol * 100)}%`, 'center');
           return;
         }
+        if (key === 'p') {
+          e.preventDefault();
+          void handleTogglePiP();
+          return;
+        }
         if (classroomData.dvrEnabled !== false) {
           if (key === ' ' || key === 'k') {
             e.preventDefault();
@@ -3599,6 +4078,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     dvrSpeed,
     handleDvrTogglePause,
     handleDvrSeekOffsetSeconds,
+    handleTogglePiP,
     triggerPlayerFlash,
     unlockAllStudentAudio,
   ]);
@@ -3626,8 +4106,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           return newest;
         }
         if (dvrServerMode) {
-          if (Math.abs(next - dvrLastFetchTsRef.current) >= 1800) {
-            void loadServerDvrAtTs(next, true, dvrSpeed);
+          if (Math.abs(next - dvrLastFetchTsRef.current) >= 950) {
+            void loadServerDvrAtTs(next, true, dvrSpeed, false);
           }
           if (now - dvrLastProgressSaveRef.current >= 8000) {
             void persistDvrProgress(next);
@@ -5454,7 +5934,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
       activeCleanup?.();
       await processingPromise;
 
-      const token =
+      let token =
         sessionToken ||
         (() => {
           try {
@@ -5463,6 +5943,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             return '';
           }
         })();
+      if (!token && auth.currentUser) {
+        token = await auth.currentUser.getIdToken().catch(() => '');
+      }
 
       if (!blob || blob.size === 0) {
         setRecordingStatus('FAILED');
@@ -5555,6 +6038,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           await setDoc(
             doc(db, 'liveClasses', liveClass.id),
             {
+              status: 'AVAILABLE',
               recordingStatus: 'READY',
               recordingUrl: finalVideoUrl,
               videoUrl: finalVideoUrl,
@@ -5814,8 +6298,11 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   );
 
   const handleBroadcastWbSync = useCallback(
-    (payload: WhiteboardSyncPayload) => {
-      void media.sendSignal('wb_sync', payload, undefined, { unreliable: false, livekitOnly: true });
+    (payload: WhiteboardSyncPayload, opts?: { unreliable?: boolean }) => {
+      void media.sendSignal('wb_sync', payload, undefined, {
+        unreliable: Boolean(opts?.unreliable),
+        livekitOnly: true,
+      });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [media.sendSignal]
@@ -5966,7 +6453,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
     if (!isTeacher) return;
     setIsEndConfirmOpen(false);
 
-    const token =
+    let token =
       sessionToken ||
       (() => {
         try {
@@ -5975,6 +6462,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           return '';
         }
       })();
+    if (!token && auth.currentUser) {
+      token = await auth.currentUser.getIdToken().catch(() => '');
+    }
     const classId = liveClass.id;
     const roomId = relayRoomId;
     const durSec = recordingSecondsRef.current || recordingSeconds || elapsedSeconds;
@@ -6137,9 +6627,12 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               await setDoc(
                 doc(db, 'liveClasses', classId),
                 {
+                  status: 'AVAILABLE',
                   recordingStatus: 'READY',
                   recordingUrl: upData.url,
+                  videoUrl: upData.url,
                   recordingDurationSeconds: durSec,
+                  recordedDuration: durSec,
                   updatedAt: new Date().toISOString(),
                 },
                 { merge: true }
@@ -6613,7 +7106,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             onRetry={handleRetryChatMessage}
           />
 
-          {/* Quick Reaction Template + Raise Hand strip right inside Chat */}
+          {/* Quick Reaction strip right inside Chat */}
           <div className="px-2.5 pt-1.5 pb-1 border-t border-white/[0.08] flex items-center gap-1.5 overflow-x-auto scrollbar-none shrink-0">
             {classroomData.reactionsEnabled === false ? (
               <div className="flex items-center gap-1.5">
@@ -6644,21 +7137,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 </button>
               ))
             )}
-            {!isTeacher ? (
-              <button
-                type="button"
-                onClick={handleToggleHand}
-                aria-label={isHandRaised ? 'Lower hand' : 'Raise hand'}
-                className={`ml-auto shrink-0 h-8 px-2.5 rounded-full text-[11px] font-semibold flex items-center gap-1 border transition-colors cursor-pointer ${
-                  isHandRaised
-                    ? 'bg-amber-400 border-amber-300 text-slate-950'
-                    : 'bg-white/[0.08] border-white/10 text-slate-100 hover:bg-white/[0.16]'
-                }`}
-              >
-                <Hand className="w-3.5 h-3.5" />
-                {isHandRaised ? 'Lower' : 'Raise'}
-              </button>
-            ) : null}
           </div>
 
           <FastChatComposer
@@ -6695,15 +7173,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 >
                   <Download className="w-3.5 h-3.5" /> CSV
                 </button>
-                {raisedHandParticipants.length > 0 ? (
-                  <button
-                    type="button"
-                    onClick={handleLowerAllHands}
-                    className="h-9 px-2.5 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-200 text-xs font-semibold flex items-center gap-1 hover:bg-amber-500/30 cursor-pointer"
-                  >
-                    <Hand className="w-3.5 h-3.5" /> Lower All
-                  </button>
-                ) : null}
               </div>
             </div>
           ) : null}
@@ -6722,40 +7191,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           </div>
 
           <div className="flex-1 overflow-y-auto px-3.5 py-3 space-y-2 pb-safe">
-            {raisedHandParticipants.length > 0 ? (
-              <div className="mb-3">
-                <p className="text-[10px] font-bold uppercase tracking-[0.08em] text-amber-300 mb-1.5 px-1">
-                  Raised Hands ({raisedHandParticipants.length})
-                </p>
-                <div className="space-y-1.5">
-                  {raisedHandParticipants.map((p, idx) => (
-                    <div
-                      key={`hand-${p.userId || p.id || idx}`}
-                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-amber-500/15 border border-amber-400/30"
-                    >
-                      <div className="min-w-0 flex items-center gap-2">
-                        <span className="text-xs font-bold text-amber-300">#{idx + 1}</span>
-                        <span className="text-sm font-semibold text-white truncate">
-                          {p.displayName}
-                        </span>
-                      </div>
-                      {isTeacher ? (
-                        <button
-                          type="button"
-                          onClick={() => handleAcceptParticipantHand(p)}
-                          className="h-8 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shrink-0"
-                        >
-                          Accept
-                        </button>
-                      ) : (
-                        <Hand className="w-4 h-4 text-amber-300 shrink-0" />
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-
             {onlineParticipants
               .filter((p) =>
                 !participantSearch.trim()
@@ -6794,7 +7229,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {p.isHandRaised ? <Hand className="w-4 h-4 text-amber-300" /> : null}
                       {isRoleTeacher ? (
                         <>
                           {liveMuted ? (
@@ -6882,16 +7316,68 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 }}
               />
             ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingPoll(null);
-                  setIsCreatingPoll(true);
-                }}
-                className="w-full h-10 rounded-xl bg-blue-600/25 hover:bg-blue-600/35 border border-blue-400/40 text-blue-100 text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
-              >
-                <Plus className="w-4 h-4" /> Create Live Poll
-              </button>
+              <div className="space-y-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingPoll(null);
+                    setIsCreatingPoll(true);
+                  }}
+                  className="w-full h-10 rounded-xl bg-blue-600/25 hover:bg-blue-600/35 border border-blue-400/40 text-blue-100 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" /> Create Live Poll
+                </button>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleLaunchPollFromComposer({
+                        question: 'Choose the correct option',
+                        pollType: 'single',
+                        options: ['A', 'B', 'C', 'D'],
+                        correctIdx: null,
+                        correctIdxs: [],
+                        durationSec: 30,
+                      })
+                    }
+                    className="h-8 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-400/30 text-emerald-100 text-[10.5px] font-bold cursor-pointer transition-colors"
+                  >
+                    A–D • 30s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleLaunchPollFromComposer({
+                        question: 'Choose the correct option',
+                        pollType: 'single',
+                        options: ['A', 'B', 'C', 'D'],
+                        correctIdx: null,
+                        correctIdxs: [],
+                        durationSec: 60,
+                      })
+                    }
+                    className="h-8 rounded-lg bg-sky-600/20 hover:bg-sky-600/30 border border-sky-400/30 text-sky-100 text-[10.5px] font-bold cursor-pointer transition-colors"
+                  >
+                    A–D • 60s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleLaunchPollFromComposer({
+                        question: 'True or False?',
+                        pollType: 'single',
+                        options: ['True', 'False'],
+                        correctIdx: null,
+                        correctIdxs: [],
+                        durationSec: 30,
+                      })
+                    }
+                    className="h-8 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-400/30 text-violet-100 text-[10.5px] font-bold cursor-pointer transition-colors"
+                  >
+                    T / F • 30s
+                  </button>
+                </div>
+              </div>
             )
           ) : null}
 
@@ -7232,6 +7718,30 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                       </span>
                     </div>
                   </div>
+                  {(isTeacher || poll.status === 'ended' || Boolean(poll.showResultsToStudents)) ? (() => {
+                    const audienceCount = Math.max(
+                      totalVotes,
+                      onlineParticipants.filter((pt) => pt.role === 'student').length
+                    );
+                    const participationPct =
+                      audienceCount > 0 ? Math.min(100, Math.round((totalVotes / audienceCount) * 100)) : 0;
+                    return (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px] font-semibold text-slate-300 tabular-nums">
+                          <span>{totalVotes} {totalVotes === 1 ? 'response' : 'responses'}</span>
+                          {audienceCount > 0 ? (
+                            <span className="text-sky-300">{participationPct}% participation</span>
+                          ) : null}
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-300"
+                            style={{ width: `${participationPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })() : null}
                   <div className="space-y-1.5">
                     {poll.options.map((opt, optIdx) => {
                       const count = Object.values(responses).filter((v) =>
@@ -7826,6 +8336,33 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                     Live
                   </span>
                   <span className="tabular-nums text-slate-200 shrink-0">{formatDuration(elapsedSeconds)}</span>
+                  {hybridTelemetry ? (
+                    <span
+                      title={`Transport: ${hybridTelemetry.label}${hybridTelemetry.jitterMs !== null ? ` • Jitter ${hybridTelemetry.jitterMs}ms` : ''}${hybridTelemetry.packetLossPct !== null ? ` • Loss ${hybridTelemetry.packetLossPct}%` : ''}`}
+                      className={`hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold tabular-nums shrink-0 border ${
+                        hybridTelemetry.qualityTier === 'ultra'
+                          ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/30'
+                          : hybridTelemetry.qualityTier === 'good'
+                          ? 'bg-sky-500/20 text-sky-200 border-sky-400/30'
+                          : hybridTelemetry.qualityTier === 'fair'
+                          ? 'bg-amber-500/20 text-amber-200 border-amber-400/30'
+                          : 'bg-rose-500/20 text-rose-200 border-rose-400/30'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          hybridTelemetry.qualityTier === 'ultra'
+                            ? 'bg-emerald-400'
+                            : hybridTelemetry.qualityTier === 'good'
+                            ? 'bg-sky-400'
+                            : hybridTelemetry.qualityTier === 'fair'
+                            ? 'bg-amber-400'
+                            : 'bg-rose-400'
+                        }`}
+                      />
+                      {hybridTelemetry.label}
+                    </span>
+                  ) : null}
                   {!isTeacher && classroomData.teacherName ? (
                     <span className="hidden sm:inline truncate text-slate-300/90">
                       • {classroomData.teacherName}
@@ -7910,6 +8447,20 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
               <button
                 type="button"
+                onClick={() => void handleTogglePiP()}
+                aria-label={isPiPActive ? 'Exit Picture-in-Picture' : 'Picture-in-Picture'}
+                title={isPiPActive ? 'Exit Picture-in-Picture (P)' : 'Picture-in-Picture (P)'}
+                className={`h-7 sm:h-8 w-7 sm:w-8 rounded-full border flex items-center justify-center backdrop-blur-xl transition-colors cursor-pointer ${
+                  isPiPActive
+                    ? 'bg-sky-500/30 border-sky-400/60 text-sky-200'
+                    : 'bg-slate-950/60 border-white/15 text-slate-200 hover:bg-white/15'
+                }`}
+              >
+                <PictureInPicture2 className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setIsConnectionInfoOpen(true)}
                 aria-label="Connection quality details"
                 className={`h-7 sm:h-8 px-2 rounded-full border text-[10px] font-semibold flex items-center gap-1 backdrop-blur-xl transition-colors cursor-pointer ${connBadgeClass}`}
@@ -7922,15 +8473,49 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               </button>
 
               {isTeacher ? (
-                <button
-                  type="button"
-                  onClick={() => setActiveDrawer(activeDrawer === 'participants' ? null : 'participants')}
-                  aria-label="View participants"
-                  className="h-7 sm:h-8 px-2 rounded-full bg-slate-950/60 backdrop-blur-xl hover:bg-white/[0.18] border border-white/15 text-[11px] font-semibold flex items-center gap-1 tabular-nums cursor-pointer"
-                >
-                  <Users className="w-3.5 h-3.5" />
-                  {participantCount}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowFocusPopover(false);
+                      setShowChapterPopover((v) => !v);
+                    }}
+                    aria-label="Mark lecture chapter"
+                    title="Mark Chapter & Summary"
+                    className={`h-7 sm:h-8 w-7 sm:w-8 rounded-full border flex items-center justify-center backdrop-blur-xl transition-colors cursor-pointer ${
+                      showChapterPopover
+                        ? 'bg-violet-500/35 border-violet-400/60 text-violet-100'
+                        : 'bg-slate-950/60 border-white/15 text-slate-200 hover:bg-white/15'
+                    }`}
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChapterPopover(false);
+                      setShowFocusPopover((v) => !v);
+                    }}
+                    aria-label="Student focus report"
+                    title="Student Focus & Tab-Switch Report"
+                    className={`h-7 sm:h-8 w-7 sm:w-8 rounded-full border flex items-center justify-center backdrop-blur-xl transition-colors cursor-pointer ${
+                      showFocusPopover
+                        ? 'bg-emerald-500/35 border-emerald-400/60 text-emerald-100'
+                        : 'bg-slate-950/60 border-white/15 text-slate-200 hover:bg-white/15'
+                    }`}
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveDrawer(activeDrawer === 'participants' ? null : 'participants')}
+                    aria-label="View participants"
+                    className="h-7 sm:h-8 px-2 rounded-full bg-slate-950/60 backdrop-blur-xl hover:bg-white/[0.18] border border-white/15 text-[11px] font-semibold flex items-center gap-1 tabular-nums cursor-pointer"
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                    {participantCount}
+                  </button>
+                </>
               ) : null}
 
               <button
@@ -7955,6 +8540,161 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               ) : null}
             </div>
           </header>
+
+          {/* Teacher Live Chapter Timestamp & Auto-Summary Popover */}
+          {isTeacher && showChapterPopover ? (
+            <div
+              data-no-autohide
+              className="absolute top-14 right-2.5 sm:right-4 z-40 w-[min(92vw,340px)] rounded-2xl bg-slate-950/95 border border-violet-400/35 shadow-2xl p-3.5 text-white backdrop-blur-xl space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-extrabold text-white">Chapter Markers &amp; Summary</p>
+                  <p className="text-[10px] text-slate-400 tabular-nums">
+                    Current time: {formatShortTimestamp(elapsedSeconds)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowChapterPopover(false)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={chapterTitleInput}
+                  onChange={(e) => setChapterTitleInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleAddChapterMarker();
+                    }
+                  }}
+                  placeholder="e.g. Newton's 2nd Law derivation"
+                  className="flex-1 h-8 rounded-xl bg-white/10 border border-white/15 px-2.5 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:border-violet-400"
+                />
+                <button
+                  type="button"
+                  disabled={savingChapter || !chapterTitleInput.trim()}
+                  onClick={() => void handleAddChapterMarker()}
+                  className="h-8 px-2.5 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+                >
+                  {savingChapter ? 'Saving...' : 'Mark'}
+                </button>
+              </div>
+              {lectureSummary?.chapters && lectureSummary.chapters.length > 0 ? (
+                <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
+                  {lectureSummary.chapters.map((ch) => (
+                    <div
+                      key={ch.id}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-white/8 px-2 py-1.5 text-[11px]"
+                    >
+                      <div className="min-w-0 flex items-center gap-2">
+                        <span className="font-mono font-bold text-violet-300 shrink-0 tabular-nums">
+                          {formatShortTimestamp(ch.tsSec)}
+                        </span>
+                        <span className="truncate text-slate-100">{ch.title}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void updateLectureSummary(
+                            liveClass.id,
+                            { action: 'delete_chapter', chapterId: ch.id },
+                            sessionToken
+                          ).then((res) => {
+                            if (res) setLectureSummary(res);
+                          })
+                        }
+                        className="text-slate-400 hover:text-rose-400 shrink-0 cursor-pointer"
+                        aria-label="Remove chapter"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-400">
+                  Add markers while teaching — students get clickable jump chips &amp; an auto summary in Replay.
+                </p>
+              )}
+            </div>
+          ) : null}
+
+          {/* Teacher Student Focus & Tab-Switch Report Popover */}
+          {isTeacher && showFocusPopover ? (
+            <div
+              data-no-autohide
+              className="absolute top-14 right-2.5 sm:right-4 z-40 w-[min(92vw,340px)] rounded-2xl bg-slate-950/95 border border-emerald-400/35 shadow-2xl p-3.5 text-white backdrop-blur-xl space-y-2.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-extrabold text-white">Live Student Focus</p>
+                  <p className="text-[10px] text-slate-400 tabular-nums">
+                    Avg Focus: {focusReport?.avgFocusPct ?? 100}% · Tab switches: {focusReport?.totalSwitches ?? 0}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoadingFocus(true);
+                      void fetchLiveFocusReport(liveClass.id, sessionToken)
+                        .then((res) => setFocusReport(res))
+                        .finally(() => setLoadingFocus(false));
+                    }}
+                    className="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+                    title="Refresh focus report"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingFocus ? 'animate-spin' : ''}`} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowFocusPopover(false)}
+                    className="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              {loadingFocus && !focusReport ? (
+                <p className="text-[11px] text-slate-400 py-2">Loading focus metrics...</p>
+              ) : focusReport && focusReport.records.length > 0 ? (
+                <div className="space-y-1 max-h-48 overflow-y-auto pr-0.5">
+                  {focusReport.records.map((rec) => (
+                    <div
+                      key={rec.userId}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-white/8 px-2.5 py-1.5 text-[11px]"
+                    >
+                      <span className="truncate font-semibold text-slate-100">{rec.userName}</span>
+                      <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                        <span className="text-[10px] text-slate-400">{rec.tabSwitches} switch</span>
+                        <span
+                          className={`font-extrabold ${
+                            rec.focusPct >= 85
+                              ? 'text-emerald-300'
+                              : rec.focusPct >= 60
+                              ? 'text-amber-300'
+                              : 'text-rose-300'
+                          }`}
+                        >
+                          {rec.focusPct}%
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[11px] text-slate-400">
+                  No focus reports yet — updates appear automatically as students join and stay in class.
+                </p>
+              )}
+            </div>
+          ) : null}
 
           <div
             ref={mainStageRef}
@@ -8062,6 +8802,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                     <img
                       src={dvrActiveFrame.url}
                       alt="Live DVR playback frame"
+                      decoding="sync"
                       className={`w-full h-full ${
                         dvrActiveFrame.mode === 'whiteboard' || dvrActiveFrame.mode === 'screen'
                           ? 'object-contain'
@@ -8075,9 +8816,13 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                     </div>
                   )}
                   <div className="absolute top-14 left-3 px-2.5 py-1 rounded-full bg-amber-500/95 text-slate-950 text-[10.5px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-lg">
-                    <History className="w-3 h-3" />
+                    {dvrBuffering ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <History className="w-3 h-3" />
+                    )}
                     <span>
-                      {dvrPaused ? 'Paused' : `DVR ${dvrSpeed}x`} · {formatBehindLabel(behindMs)}
+                      {dvrPaused ? 'Paused' : dvrBuffering ? 'Buffering' : `DVR ${dvrSpeed}x`} · {formatBehindLabel(behindMs)} · {dvrAbrQuality}
                     </span>
                   </div>
                 </div>
@@ -8565,7 +9310,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 resumePromptMs={dvrResumePromptMs}
                 teacherAudioMuted={teacherAudioMuted}
                 teacherAudioVolume={teacherAudioVolume}
-                isHandRaised={isHandRaised}
                 activeDrawer={activeDrawer}
                 chatMinimized={chatMinimized}
                 unreadChatCount={unreadChatCount}
@@ -8601,7 +9345,6 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                 }}
                 isFullscreen={isFullscreen}
                 onToggleFullscreen={() => void handleToggleFullscreen()}
-                onToggleHand={handleToggleHand}
                 onToggleChat={() => {
                   if (activeDrawer === 'chat' && !chatMinimized) {
                     setActiveDrawer(null);

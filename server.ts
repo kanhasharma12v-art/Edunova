@@ -33,6 +33,7 @@ import {
   extractSessionToken,
   hashPasswordArgon2id,
   injectionGuardMiddleware,
+  isAuthorizedAdminEmail,
   securityHeadersMiddleware,
   setSecureSessionCookie,
   verifyAnyFirebaseIdToken,
@@ -148,9 +149,9 @@ app.use(['/api/auth', '/api/student-access', '/api/live/signal'], (req: Request,
   next();
 });
 
-// Middleware with large limits for media + NoSQL/prototype injection guard
-app.use(express.json({ limit: '75mb' }));
-app.use(express.urlencoded({ extended: true, limit: '75mb' }));
+// Safe default limits for general API traffic (large base64 media route gets its own limit below)
+app.use(express.json({ limit: '8mb' }));
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 app.use('/api', injectionGuardMiddleware);
 
 // Serve public/uploads statically with cross-origin headers so WebViews & iframes always load images
@@ -1392,9 +1393,9 @@ app.post('/api/auth/student-profile', (req: Request, res: Response) => {
 });
 
 // Persistent Media Upload Endpoint (Guarantees video/image persistence across refreshes)
-app.post('/api/upload/media', async (req: Request, res: Response) => {
+app.post('/api/upload/media', express.json({ limit: '70mb' }), async (req: Request, res: Response) => {
   try {
-    const authActor = resolveRequesterRole(req);
+    const authActor = await resolveAuthorizedActor(req);
     const hasServerSession = (() => {
       const { token } = extractSessionToken(req);
       if (!token) return false;
@@ -1428,7 +1429,8 @@ app.post('/api/upload/media', async (req: Request, res: Response) => {
     const safeFolder = allowedFolders.includes(safeFolderRaw) ? safeFolderRaw : 'materials';
     if (
       (safeFolder === 'live_recordings' || safeFolder === 'materials') &&
-      (!hasServerSession || (authActor.role !== 'teacher' && authActor.role !== 'admin'))
+      authActor.role !== 'teacher' &&
+      authActor.role !== 'admin'
     ) {
       return res.status(403).json({ error: 'Only teachers or admins can upload to this folder.' });
     }
@@ -1571,7 +1573,7 @@ app.post('/api/upload/media', async (req: Request, res: Response) => {
       });
     }
 
-    fs.writeFileSync(filePath, buffer);
+    await fs.promises.writeFile(filePath, buffer);
     const publicUrl = `/uploads/${safeFolder}/${safeName}`;
     return res.json({
       url: publicUrl,
@@ -2205,92 +2207,1724 @@ app.delete('/api/library/quizzes/:id', (req: Request, res: Response) => {
   return res.json({ ok: true, id });
 });
 
-// Binary Media Upload Endpoint (Stores recordings directly as binary files — never Base64)
-app.post(
-  '/api/upload/media-binary',
-  express.raw({ type: () => true, limit: '250mb' }),
-  (req: Request, res: Response) => {
-    try {
-      let buffer = req.body as Buffer;
-      if (!buffer || !Buffer.isBuffer(buffer)) {
-        if (typeof buffer === 'string' && (buffer as string).length > 0) {
-          buffer = Buffer.from(buffer, 'binary');
-        } else {
-          return res.status(400).json({ error: 'No binary media data provided.' });
-        }
-      }
-      if (buffer.length === 0) {
-        return res.status(400).json({ error: 'Recording payload was empty (0 bytes).' });
-      }
+// ---------------------------------------------------------------------------
+// Test Leaderboard & Student Ranking Store (Teacher / Admin Tests only)
+// ---------------------------------------------------------------------------
+interface TestLeaderboardEntry {
+  userId: string;
+  userName: string;
+  score: number;
+  total: number;
+  percentage: number;
+  timeTakenSeconds: number;
+  updatedAt: string;
+}
 
-      const rawFolder = String(req.query.folder || 'live_recordings').replace(/[^a-zA-Z0-9_-]/g, '');
-      const allowedFolders = ['live_recordings', 'videos', 'audio', 'materials'];
-      const folder = allowedFolders.includes(rawFolder) ? rawFolder : 'live_recordings';
-      if (folder === 'live_recordings' || folder === 'videos' || folder === 'audio') {
-        const actor = resolveRelayActor(req);
-        if (actor.role !== 'teacher' && actor.role !== 'admin') {
-          return res.status(403).json({ error: 'Only teachers or admins can upload class recordings or media.' });
-        }
-      }
-      if (folder === 'materials') {
-        const actor = resolveRequesterRole(req);
-        if (actor.role !== 'teacher' && actor.role !== 'admin') {
-          return res.status(403).json({ error: 'Only teachers or admins can upload study materials.' });
-        }
-      }
-      const targetFolder = path.resolve(UPLOADS_DIR, folder);
-      if (!targetFolder.startsWith(UPLOADS_DIR + path.sep)) {
-        return res.status(400).json({ error: 'Invalid upload folder.' });
-      }
-      if (!fs.existsSync(targetFolder)) {
-        fs.mkdirSync(targetFolder, { recursive: true });
-      }
+const TEST_LEADERBOARD_FILE = path.join(DATA_DIR, 'test_leaderboard.json');
+let testLeaderboards: Record<string, TestLeaderboardEntry[]> = {};
+try {
+  const loadedBoards = readJsonWithRollback<Record<string, TestLeaderboardEntry[]>>(TEST_LEADERBOARD_FILE, {});
+  if (loadedBoards && typeof loadedBoards === 'object') {
+    testLeaderboards = loadedBoards;
+  }
+} catch {
+  testLeaderboards = {};
+}
 
-      const rawMime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim().toLowerCase();
-      const mimeType = rawMime || 'application/octet-stream';
-      const rawFileName = String(req.query.fileName || '').toLowerCase();
-      const uploadSpec = resolveBinaryUploadSpec({ folder, mimeType, fileName: rawFileName });
-      if (!uploadSpec.ok) {
-        return res.status(400).json({ error: uploadSpec.error || 'Unsupported file type.' });
-      }
+function saveTestLeaderboards() {
+  try {
+    writeJsonAtomic(TEST_LEADERBOARD_FILE, testLeaderboards);
+  } catch (err) {
+    logger.warn('test_leaderboard_save_failed', { error: String((err as Error)?.message || err) });
+  }
+}
 
-      if (uploadSpec.isPdf) {
-        const MAX_PDF_BYTES = 100 * 1024 * 1024;
-        if (buffer.length > MAX_PDF_BYTES) {
-          return res.status(413).json({ error: 'PDF file must be 100 MB or smaller.' });
-        }
-        // Verify PDF magic header (%PDF-) to prevent disguised non-PDF uploads
-        if (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
-          return res.status(400).json({ error: 'Invalid PDF file. Please upload a valid .pdf document.' });
-        }
-      }
+function sortLeaderboardEntries(entries: TestLeaderboardEntry[]): TestLeaderboardEntry[] {
+  return [...entries].sort((a, b) => {
+    if (b.percentage !== a.percentage) return b.percentage - a.percentage;
+    if (b.score !== a.score) return b.score - a.score;
+    return a.timeTakenSeconds - b.timeTakenSeconds;
+  });
+}
 
-      const ext = uploadSpec.ext;
-      const safeName = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
-      const filePath = path.resolve(targetFolder, safeName);
-      if (!filePath.startsWith(targetFolder + path.sep)) {
-        return res.status(400).json({ error: 'Invalid target file path.' });
-      }
+function buildLeaderboardPayload(quizId: string, userId?: string) {
+  const sorted = sortLeaderboardEntries(testLeaderboards[quizId] || []);
+  const totalParticipants = sorted.length;
+  const idx = userId ? sorted.findIndex((e) => e.userId === userId) : -1;
+  const myRank = idx >= 0 ? idx + 1 : null;
+  const percentile =
+    myRank !== null && totalParticipants > 0
+      ? Math.round(((totalParticipants - myRank + 1) / totalParticipants) * 100)
+      : null;
+  return {
+    ok: true,
+    quizId,
+    totalParticipants,
+    myRank,
+    percentile,
+    entries: sorted.slice(0, 25).map((e, i) => ({
+      rank: i + 1,
+      userId: e.userId,
+      userName: e.userName,
+      score: e.score,
+      total: e.total,
+      percentage: e.percentage,
+      timeTakenSeconds: e.timeTakenSeconds,
+      updatedAt: e.updatedAt,
+    })),
+  };
+}
 
-      fs.writeFileSync(filePath, buffer);
-      if (folder === 'live_recordings') {
-        void cacheService.invalidatePrefix('recordings:');
-      }
-      const publicUrl = `/uploads/${folder}/${safeName}`;
+app.get('/api/tests/:quizId/leaderboard', (req: Request, res: Response) => {
+  const { quizId } = req.params;
+  if (!isSafeLibraryId(quizId)) return res.status(400).json({ error: 'Invalid test ID.' });
+  const userId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+  return res.json(buildLeaderboardPayload(quizId, userId));
+});
 
-      return res.json({
-        success: true,
-        url: publicUrl,
-        size: buffer.length,
-        mimeType,
-        fileName: safeName,
+app.post('/api/tests/:quizId/score', (req: Request, res: Response) => {
+  const { quizId } = req.params;
+  if (!isSafeLibraryId(quizId)) return res.status(400).json({ error: 'Invalid test ID.' });
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(body.userId || '').trim().slice(0, 128);
+  const userName = String(body.userName || 'Student').trim().slice(0, 80) || 'Student';
+  const total = Math.max(1, Math.min(500, Math.round(Number(body.total) || 1)));
+  const score = Math.max(0, Math.min(total, Math.round(Number(body.score) || 0)));
+  const timeTakenSeconds = Math.max(1, Math.min(86400, Math.round(Number(body.timeTakenSeconds) || 1)));
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+
+  const percentage = Math.round((score / total) * 100);
+  const nowIso = new Date().toISOString();
+  const list = Array.isArray(testLeaderboards[quizId]) ? [...testLeaderboards[quizId]] : [];
+  const existingIdx = list.findIndex((e) => e.userId === userId);
+  const incoming: TestLeaderboardEntry = {
+    userId,
+    userName,
+    score,
+    total,
+    percentage,
+    timeTakenSeconds,
+    updatedAt: nowIso,
+  };
+  if (existingIdx >= 0) {
+    const prev = list[existingIdx];
+    const isBetter =
+      incoming.percentage > prev.percentage ||
+      (incoming.percentage === prev.percentage && incoming.timeTakenSeconds <= prev.timeTakenSeconds);
+    list[existingIdx] = isBetter ? incoming : { ...prev, userName };
+  } else {
+    list.push(incoming);
+  }
+  testLeaderboards[quizId] = sortLeaderboardEntries(list).slice(0, 500);
+  saveTestLeaderboards();
+  return res.json(buildLeaderboardPayload(quizId, userId));
+});
+
+// ==================== ATTENDANCE, ENGAGEMENT (STREAKS/XP/GOALS) & PARENT REPORTS ====================
+interface ServerAttendanceRecord {
+  classId: string;
+  classTitle: string;
+  subjectName: string;
+  teacherName: string;
+  classLevel?: string;
+  userId: string;
+  userName: string;
+  joinedAt: string;
+  lastSeenAt: string;
+  leftAt?: string;
+  durationSeconds: number;
+  status: 'present' | 'partial' | 'brief';
+}
+
+interface ServerEngagementEvent {
+  id: string;
+  type: 'class_join' | 'class_duration' | 'test_complete' | 'lecture_complete';
+  label: string;
+  xpDelta: number;
+  minutesDelta: number;
+  createdAt: string;
+  refId?: string;
+}
+
+interface ServerEngagementRecord {
+  userId: string;
+  userName: string;
+  xp: number;
+  streakDays: number;
+  longestStreak: number;
+  lastActiveDate: string | null;
+  dailyGoalMinutes: number;
+  todayMinutes: number;
+  todayDate: string;
+  classesAttended: number;
+  testsCompleted: number;
+  lecturesCompleted: number;
+  events: ServerEngagementEvent[];
+}
+
+interface ServerParentShareEntry {
+  token: string;
+  userId: string;
+  studentName: string;
+  classLevel?: string;
+  createdAt: string;
+}
+
+const ATTENDANCE_STORE_FILE = path.join(DATA_DIR, 'attendance_store.json');
+const ENGAGEMENT_STORE_FILE = path.join(DATA_DIR, 'engagement_store.json');
+const PARENT_SHARES_FILE = path.join(DATA_DIR, 'parent_shares.json');
+
+let attendanceStore: Record<string, Record<string, ServerAttendanceRecord>> = {};
+let engagementStore: Record<string, ServerEngagementRecord> = {};
+let parentSharesStore: Record<string, ServerParentShareEntry> = {};
+
+try {
+  const loadedAtt = readJsonWithRollback<Record<string, Record<string, ServerAttendanceRecord>>>(ATTENDANCE_STORE_FILE, {});
+  if (loadedAtt && typeof loadedAtt === 'object') attendanceStore = loadedAtt;
+} catch {
+  attendanceStore = {};
+}
+try {
+  const loadedEng = readJsonWithRollback<Record<string, ServerEngagementRecord>>(ENGAGEMENT_STORE_FILE, {});
+  if (loadedEng && typeof loadedEng === 'object') engagementStore = loadedEng;
+} catch {
+  engagementStore = {};
+}
+try {
+  const loadedShares = readJsonWithRollback<Record<string, ServerParentShareEntry>>(PARENT_SHARES_FILE, {});
+  if (loadedShares && typeof loadedShares === 'object') parentSharesStore = loadedShares;
+} catch {
+  parentSharesStore = {};
+}
+
+function saveAttendanceStore() {
+  try {
+    writeJsonAtomic(ATTENDANCE_STORE_FILE, attendanceStore);
+  } catch (err) {
+    logger.warn('attendance_store_save_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+function saveEngagementStore() {
+  try {
+    writeJsonAtomic(ENGAGEMENT_STORE_FILE, engagementStore);
+  } catch (err) {
+    logger.warn('engagement_store_save_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+function saveParentSharesStore() {
+  try {
+    writeJsonAtomic(PARENT_SHARES_FILE, parentSharesStore);
+  } catch (err) {
+    logger.warn('parent_shares_save_failed', { error: String((err as Error)?.message || err) });
+  }
+}
+
+function getIsoDay(date: Date = new Date()): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function dayDiff(fromDay: string, toDay: string): number {
+  const a = Date.parse(`${fromDay}T00:00:00Z`);
+  const b = Date.parse(`${toDay}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 999;
+  return Math.round((b - a) / 86400000);
+}
+
+function computeLevelInfo(xp: number): { level: number; xpForNextLevel: number; levelProgressPct: number } {
+  const safeXp = Math.max(0, Math.floor(xp));
+  const perLevel = 250;
+  const level = Math.floor(safeXp / perLevel) + 1;
+  const currentLevelXp = safeXp % perLevel;
+  return {
+    level,
+    xpForNextLevel: perLevel - currentLevelXp,
+    levelProgressPct: Math.min(100, Math.round((currentLevelXp / perLevel) * 100)),
+  };
+}
+
+function ensureEngagementRecord(userId: string, userName?: string): ServerEngagementRecord {
+  const today = getIsoDay();
+  const existing = engagementStore[userId];
+  if (existing) {
+    if (userName && userName.trim()) existing.userName = userName.trim().slice(0, 80);
+    if (existing.todayDate !== today) {
+      existing.todayDate = today;
+      existing.todayMinutes = 0;
+    }
+    if (existing.lastActiveDate && dayDiff(existing.lastActiveDate, today) > 1) {
+      existing.streakDays = 0;
+    }
+    return existing;
+  }
+  const created: ServerEngagementRecord = {
+    userId,
+    userName: (userName || 'Student').trim().slice(0, 80) || 'Student',
+    xp: 0,
+    streakDays: 0,
+    longestStreak: 0,
+    lastActiveDate: null,
+    dailyGoalMinutes: 45,
+    todayMinutes: 0,
+    todayDate: today,
+    classesAttended: 0,
+    testsCompleted: 0,
+    lecturesCompleted: 0,
+    events: [],
+  };
+  engagementStore[userId] = created;
+  return created;
+}
+
+function serializeEngagement(rec: ServerEngagementRecord) {
+  const lvl = computeLevelInfo(rec.xp);
+  return {
+    userId: rec.userId,
+    userName: rec.userName,
+    xp: rec.xp,
+    level: lvl.level,
+    xpForNextLevel: lvl.xpForNextLevel,
+    levelProgressPct: lvl.levelProgressPct,
+    streakDays: rec.streakDays,
+    longestStreak: rec.longestStreak,
+    lastActiveDate: rec.lastActiveDate,
+    dailyGoalMinutes: rec.dailyGoalMinutes,
+    todayMinutes: rec.todayMinutes,
+    todayDate: rec.todayDate,
+    classesAttended: rec.classesAttended,
+    testsCompleted: rec.testsCompleted,
+    lecturesCompleted: rec.lecturesCompleted,
+    recentEvents: rec.events.slice(0, 15),
+  };
+}
+
+function applyAttendanceStatus(durationSeconds: number): 'present' | 'partial' | 'brief' {
+  if (durationSeconds >= 600) return 'present';
+  if (durationSeconds >= 120) return 'partial';
+  return 'brief';
+}
+
+function buildParentReport(userId: string, studentName?: string, classLevel?: string) {
+  const eng = ensureEngagementRecord(userId, studentName);
+  const recentClasses: ServerAttendanceRecord[] = [];
+  let totalAttSeconds = 0;
+  let presentCount = 0;
+
+  for (const classMap of Object.values(attendanceStore)) {
+    const rec = classMap[userId];
+    if (!rec) continue;
+    recentClasses.push(rec);
+    totalAttSeconds += rec.durationSeconds || 0;
+    if (rec.status === 'present' || rec.status === 'partial') presentCount += 1;
+  }
+  recentClasses.sort((a, b) => Date.parse(b.lastSeenAt || b.joinedAt) - Date.parse(a.lastSeenAt || a.joinedAt));
+
+  const recentScores: Array<{
+    quizId: string;
+    quizTitle: string;
+    score: number;
+    total: number;
+    percentage: number;
+    classAvgPercentage: number;
+    rank: number | null;
+    totalParticipants: number;
+    updatedAt: string;
+  }> = [];
+
+  for (const [quizId, entries] of Object.entries(testLeaderboards)) {
+    if (!Array.isArray(entries)) continue;
+    const sorted = sortLeaderboardEntries(entries);
+    const idx = sorted.findIndex((e) => e.userId === userId);
+    if (idx < 0) continue;
+    const mine = sorted[idx];
+    const matchedQuiz = libraryStore.quizzes.find((q: any) => q?.id === quizId);
+    const classAvgPercentage =
+      sorted.length > 0
+        ? Math.round(sorted.reduce((sum, e) => sum + (Number(e.percentage) || 0), 0) / sorted.length)
+        : 0;
+    recentScores.push({
+      quizId,
+      quizTitle: matchedQuiz?.title || quizId,
+      score: mine.score,
+      total: mine.total,
+      percentage: mine.percentage,
+      classAvgPercentage,
+      rank: idx + 1,
+      totalParticipants: sorted.length,
+      updatedAt: mine.updatedAt,
+    });
+  }
+  recentScores.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+
+  const testsTaken = recentScores.length;
+  const avgPercentage = testsTaken > 0
+    ? Math.round(recentScores.reduce((sum, s) => sum + s.percentage, 0) / testsTaken)
+    : 0;
+  const overallClassAvgPercentage = testsTaken > 0
+    ? Math.round(recentScores.reduce((sum, s) => sum + s.classAvgPercentage, 0) / testsTaken)
+    : 0;
+  const bestPercentage = testsTaken > 0
+    ? Math.max(...recentScores.map((s) => s.percentage))
+    : 0;
+  const classesJoined = recentClasses.length;
+  const attendancePct = classesJoined > 0 ? Math.round((presentCount / classesJoined) * 100) : 0;
+  const teacherRemark = typeof parentRemarksStore !== 'undefined' ? parentRemarksStore[userId] || null : null;
+
+  return {
+    userId,
+    studentName: (studentName || eng.userName || 'Student').trim().slice(0, 80),
+    classLevel: classLevel ? String(classLevel).trim().slice(0, 40) : undefined,
+    generatedAt: new Date().toISOString(),
+    teacherRemark,
+    engagement: serializeEngagement(eng),
+    attendance: {
+      classesJoined,
+      presentCount,
+      attendancePct,
+      totalMinutes: Math.round(totalAttSeconds / 60),
+      recentClasses: recentClasses.slice(0, 12),
+    },
+    tests: {
+      testsTaken,
+      avgPercentage,
+      overallClassAvgPercentage,
+      bestPercentage,
+      recentScores: recentScores.slice(0, 12),
+    },
+  };
+}
+
+app.post('/api/live/classes/:classId/attendance', (req: Request, res: Response) => {
+  const { classId } = req.params;
+  if (!isSafeLibraryId(classId)) return res.status(400).json({ error: 'Invalid class ID.' });
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(body.userId || '').trim().slice(0, 128);
+  const userName = String(body.userName || 'Student').trim().slice(0, 80) || 'Student';
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+
+  const durationSeconds = Math.max(0, Math.min(86400, Math.round(Number(body.durationSeconds) || 0)));
+  const eventKind = body.event === 'leave' ? 'leave' : body.event === 'heartbeat' ? 'heartbeat' : 'join';
+  const nowIso = new Date().toISOString();
+
+  if (!attendanceStore[classId]) attendanceStore[classId] = {};
+  const prev = attendanceStore[classId][userId];
+  const mergedDuration = prev ? Math.max(prev.durationSeconds || 0, durationSeconds) : durationSeconds;
+  const record: ServerAttendanceRecord = {
+    classId,
+    classTitle: String(body.classTitle || prev?.classTitle || 'Live Class').trim().slice(0, 120),
+    subjectName: String(body.subjectName || prev?.subjectName || 'General').trim().slice(0, 80),
+    teacherName: String(body.teacherName || prev?.teacherName || 'Faculty').trim().slice(0, 80),
+    classLevel: String(body.classLevel || prev?.classLevel || '').trim().slice(0, 40) || undefined,
+    userId,
+    userName,
+    joinedAt: prev?.joinedAt || nowIso,
+    lastSeenAt: nowIso,
+    leftAt: eventKind === 'leave' ? nowIso : prev?.leftAt,
+    durationSeconds: mergedDuration,
+    status: applyAttendanceStatus(mergedDuration),
+  };
+  attendanceStore[classId][userId] = record;
+  saveAttendanceStore();
+
+  // Award real engagement XP on first join or meaningful attendance duration
+  const eng = ensureEngagementRecord(userId, userName);
+  const today = getIsoDay();
+  const prevMin = prev ? Math.floor((prev.durationSeconds || 0) / 60) : 0;
+  const nextMin = Math.floor(mergedDuration / 60);
+  const deltaMin = Math.max(0, nextMin - prevMin);
+  if (!prev || eventKind === 'join' && !eng.events.some((e) => e.type === 'class_join' && e.refId === `${classId}:${today}`)) {
+    if (eng.lastActiveDate !== today) {
+      eng.streakDays = eng.lastActiveDate && dayDiff(eng.lastActiveDate, today) === 1 ? eng.streakDays + 1 : 1;
+      eng.longestStreak = Math.max(eng.longestStreak, eng.streakDays);
+      eng.lastActiveDate = today;
+    }
+    if (!prev) {
+      eng.classesAttended += 1;
+      eng.xp += 30;
+      eng.events.unshift({
+        id: `att-${Date.now().toString(36)}`,
+        type: 'class_join',
+        label: `Joined ${record.classTitle}`,
+        xpDelta: 30,
+        minutesDelta: 0,
+        createdAt: nowIso,
+        refId: `${classId}:${today}`,
       });
-    } catch (error: any) {
-      console.error('Binary media upload error:', error);
-      return res.status(500).json({ error: error?.message || 'Failed to save recording.' });
+      eng.events = eng.events.slice(0, 40);
+    }
+    saveEngagementStore();
+  } else if (deltaMin > 0) {
+    eng.todayMinutes += deltaMin;
+    eng.xp += deltaMin * 2;
+    if (eng.lastActiveDate !== today) {
+      eng.streakDays = eng.lastActiveDate && dayDiff(eng.lastActiveDate, today) === 1 ? eng.streakDays + 1 : 1;
+      eng.longestStreak = Math.max(eng.longestStreak, eng.streakDays);
+      eng.lastActiveDate = today;
+    }
+    saveEngagementStore();
+  }
+
+  return res.json({ ok: true, record });
+});
+
+app.get('/api/live/classes/:classId/attendance', (req: Request, res: Response) => {
+  const { classId } = req.params;
+  if (!isSafeLibraryId(classId)) return res.status(400).json({ error: 'Invalid class ID.' });
+  const map = attendanceStore[classId] || {};
+  const records = Object.values(map).sort((a, b) => (b.durationSeconds || 0) - (a.durationSeconds || 0));
+  const totalStudents = records.length;
+  const presentCount = records.filter((r) => r.status === 'present' || r.status === 'partial').length;
+  const avgDurationSeconds = totalStudents > 0
+    ? Math.round(records.reduce((sum, r) => sum + (r.durationSeconds || 0), 0) / totalStudents)
+    : 0;
+  return res.json({ ok: true, classId, totalStudents, presentCount, avgDurationSeconds, records });
+});
+
+app.get('/api/attendance/summary', (req: Request, res: Response) => {
+  const filterClassId = typeof req.query.classId === 'string' ? req.query.classId.trim() : '';
+  const classes = Object.entries(attendanceStore)
+    .filter(([cid]) => !filterClassId || cid === filterClassId)
+    .map(([classId, map]) => {
+      const records = Object.values(map).sort((a, b) => (b.durationSeconds || 0) - (a.durationSeconds || 0));
+      const sample = records[0];
+      const totalStudents = records.length;
+      const presentCount = records.filter((r) => r.status === 'present' || r.status === 'partial').length;
+      const avgDurationSeconds = totalStudents > 0
+        ? Math.round(records.reduce((sum, r) => sum + (r.durationSeconds || 0), 0) / totalStudents)
+        : 0;
+      const lastUpdatedAt = records.reduce(
+        (max, r) => (Date.parse(r.lastSeenAt) > Date.parse(max) ? r.lastSeenAt : max),
+        sample?.lastSeenAt || ''
+      );
+      return {
+        classId,
+        classTitle: sample?.classTitle || 'Live Class',
+        subjectName: sample?.subjectName || 'General',
+        teacherName: sample?.teacherName || 'Faculty',
+        totalStudents,
+        presentCount,
+        avgDurationSeconds,
+        lastUpdatedAt,
+        records,
+      };
+    })
+    .filter((item) => item.totalStudents > 0)
+    .sort((a, b) => Date.parse(b.lastUpdatedAt) - Date.parse(a.lastUpdatedAt));
+
+  return res.json({ ok: true, classes });
+});
+
+app.get('/api/engagement/:userId', (req: Request, res: Response) => {
+  const userId = String(req.params.userId || '').trim().slice(0, 128);
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+  const userName = typeof req.query.userName === 'string' ? req.query.userName : undefined;
+  const rec = ensureEngagementRecord(userId, userName);
+  return res.json({ ok: true, engagement: serializeEngagement(rec) });
+});
+
+app.post('/api/engagement/event', (req: Request, res: Response) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(body.userId || '').trim().slice(0, 128);
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+  const type = String(body.type || '').trim() as ServerEngagementEvent['type'];
+  if (!['class_join', 'class_duration', 'test_complete', 'lecture_complete'].includes(type)) {
+    return res.status(400).json({ error: 'Invalid engagement event type.' });
+  }
+  const userName = typeof body.userName === 'string' ? body.userName : undefined;
+  const refId = typeof body.refId === 'string' ? body.refId.trim().slice(0, 120) : undefined;
+  const label = String(body.label || 'Study Activity').trim().slice(0, 120);
+  const defaultXp = type === 'test_complete' ? 50 : type === 'lecture_complete' ? 40 : type === 'class_join' ? 30 : 10;
+  const xpDelta = Math.max(0, Math.min(200, Math.round(Number(body.xpDelta ?? defaultXp) || 0)));
+  const minutesDelta = Math.max(0, Math.min(240, Math.round(Number(body.minutesDelta) || 0)));
+
+  const rec = ensureEngagementRecord(userId, userName);
+  const today = getIsoDay();
+  if (refId && rec.events.some((e) => e.type === type && e.refId === refId)) {
+    return res.json({ ok: true, deduplicated: true, engagement: serializeEngagement(rec) });
+  }
+
+  if (rec.lastActiveDate !== today) {
+    rec.streakDays = rec.lastActiveDate && dayDiff(rec.lastActiveDate, today) === 1 ? rec.streakDays + 1 : 1;
+    rec.longestStreak = Math.max(rec.longestStreak, rec.streakDays);
+    rec.lastActiveDate = today;
+  }
+  rec.xp += xpDelta;
+  rec.todayMinutes += minutesDelta;
+  if (type === 'class_join') rec.classesAttended += 1;
+  if (type === 'test_complete') rec.testsCompleted += 1;
+  if (type === 'lecture_complete') rec.lecturesCompleted += 1;
+
+  rec.events.unshift({
+    id: `evt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    type,
+    label,
+    xpDelta,
+    minutesDelta,
+    createdAt: new Date().toISOString(),
+    refId,
+  });
+  rec.events = rec.events.slice(0, 40);
+  saveEngagementStore();
+
+  return res.json({ ok: true, engagement: serializeEngagement(rec) });
+});
+
+app.post('/api/engagement/goal', (req: Request, res: Response) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(body.userId || '').trim().slice(0, 128);
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+  const dailyGoalMinutes = Math.max(10, Math.min(360, Math.round(Number(body.dailyGoalMinutes) || 45)));
+  const rec = ensureEngagementRecord(userId);
+  rec.dailyGoalMinutes = dailyGoalMinutes;
+  saveEngagementStore();
+  return res.json({ ok: true, engagement: serializeEngagement(rec) });
+});
+
+app.get('/api/progress/report/:userId', (req: Request, res: Response) => {
+  const userId = String(req.params.userId || '').trim().slice(0, 128);
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+  const studentName = typeof req.query.studentName === 'string' ? req.query.studentName : undefined;
+  const classLevel = typeof req.query.classLevel === 'string' ? req.query.classLevel : undefined;
+  return res.json({ ok: true, report: buildParentReport(userId, studentName, classLevel) });
+});
+
+async function authorizeTeacherOrAdmin(
+  req: Request
+): Promise<{ ok: boolean; role?: 'teacher' | 'admin'; displayName?: string; uid?: string }> {
+  const ownerOrAdmin = await authorizeOwnerOrAdmin(req);
+  if (ownerOrAdmin.ok) {
+    return {
+      ok: true,
+      role: 'admin',
+      displayName: ownerOrAdmin.email === 'admin@edunova.edu' ? 'EduNova Admin' : (ownerOrAdmin.email || 'Admin'),
+      uid: ownerOrAdmin.uid,
+    };
+  }
+  const { token } = extractSessionToken(req);
+  if (token && activeSessions.has(token)) {
+    const sess = activeSessions.get(token)!;
+    if ((sess.role === 'teacher' || sess.role === 'admin') && sess.expiresAt > Date.now()) {
+      return {
+        ok: true,
+        role: sess.role,
+        displayName: sess.displayName || (sess.role === 'admin' ? 'Admin' : 'Teacher'),
+        uid: sess.uid,
+      };
     }
   }
-);
+  return { ok: false };
+}
+
+app.get('/api/progress/students', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can view the student report directory.' });
+  }
+
+  const studentMap = new Map<
+    string,
+    {
+      userId: string;
+      studentName: string;
+      classLevel?: string;
+      xp: number;
+      streakDays: number;
+      classesJoined: number;
+      testsTaken: number;
+      avgPercentage: number;
+      hasShareLink: boolean;
+      shareToken?: string;
+    }
+  >();
+
+  const ensureStudent = (uid: string, name?: string, level?: string) => {
+    const cleanUid = String(uid || '').trim();
+    if (!cleanUid || cleanUid === 'admin' || cleanUid === 'edunova-admin-master') return null;
+    const existing = studentMap.get(cleanUid);
+    if (existing) {
+      if (name && (!existing.studentName || existing.studentName === 'Student')) existing.studentName = name;
+      if (level && !existing.classLevel) existing.classLevel = level;
+      return existing;
+    }
+    const created = {
+      userId: cleanUid,
+      studentName: (name || 'Student').trim().slice(0, 80) || 'Student',
+      classLevel: level ? String(level).trim().slice(0, 40) : undefined,
+      xp: 0,
+      streakDays: 0,
+      classesJoined: 0,
+      testsTaken: 0,
+      avgPercentage: 0,
+      hasShareLink: false,
+      shareToken: undefined as string | undefined,
+    };
+    studentMap.set(cleanUid, created);
+    return created;
+  };
+
+  for (const [uid, rec] of Object.entries(engagementStore)) {
+    const item = ensureStudent(uid, rec?.userName);
+    if (item && rec) {
+      item.xp = rec.xp || 0;
+      item.streakDays = rec.streakDays || 0;
+    }
+  }
+
+  for (const classMap of Object.values(attendanceStore)) {
+    for (const rec of Object.values(classMap || {})) {
+      const item = ensureStudent(rec.userId, rec.userName, rec.classLevel);
+      if (item) {
+        item.classesJoined += 1;
+      }
+    }
+  }
+
+  const scoreBuckets = new Map<string, number[]>();
+  for (const entries of Object.values(testLeaderboards)) {
+    if (!Array.isArray(entries)) continue;
+    for (const e of entries) {
+      const item = ensureStudent(e.userId, e.userName);
+      if (item) {
+        const list = scoreBuckets.get(e.userId) || [];
+        list.push(Number(e.percentage) || 0);
+        scoreBuckets.set(e.userId, list);
+      }
+    }
+  }
+  for (const [uid, pcts] of scoreBuckets.entries()) {
+    const item = studentMap.get(uid);
+    if (item && pcts.length > 0) {
+      item.testsTaken = pcts.length;
+      item.avgPercentage = Math.round(pcts.reduce((a, b) => a + b, 0) / pcts.length);
+    }
+  }
+
+  for (const share of Object.values(parentSharesStore)) {
+    const item = studentMap.get(share.userId);
+    if (item) {
+      item.hasShareLink = true;
+      item.shareToken = share.token;
+    }
+  }
+
+  const students = Array.from(studentMap.values()).sort((a, b) =>
+    a.studentName.localeCompare(b.studentName)
+  );
+  return res.json({ ok: true, students });
+});
+
+app.post('/api/progress/share', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({
+      error: 'Only teachers and admins can send or share student progress reports with parents.',
+    });
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(body.userId || '').trim().slice(0, 128);
+  const studentName = String(body.studentName || 'Student').trim().slice(0, 80) || 'Student';
+  const classLevel = body.classLevel ? String(body.classLevel).trim().slice(0, 40) : undefined;
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+
+  const nowIso = new Date().toISOString();
+  const existing = Object.values(parentSharesStore).find((s) => s.userId === userId);
+  const token = existing?.token || crypto.randomBytes(9).toString('base64url');
+  const shareEntry = {
+    token,
+    userId,
+    studentName,
+    classLevel,
+    createdAt: nowIso,
+    sharedByName: authz.displayName || (authz.role === 'admin' ? 'Admin' : 'Teacher'),
+    sharedByRole: authz.role || 'teacher',
+  };
+  parentSharesStore[token] = shareEntry as ServerParentShareEntry;
+  saveParentSharesStore();
+  return res.json({
+    ok: true,
+    token,
+    report: {
+      ...buildParentReport(userId, studentName, classLevel),
+      sharedBy: {
+        name: shareEntry.sharedByName,
+        role: shareEntry.sharedByRole,
+        sharedAt: shareEntry.createdAt,
+      },
+    },
+  });
+});
+
+app.get('/api/progress/shared/:token', (req: Request, res: Response) => {
+  const token = String(req.params.token || '').trim();
+  const entry = parentSharesStore[token] as (ServerParentShareEntry & {
+    sharedByName?: string;
+    sharedByRole?: 'teacher' | 'admin';
+  }) | undefined;
+  if (!entry) return res.status(404).json({ error: 'Shared progress report not found.' });
+  return res.json({
+    ok: true,
+    report: {
+      ...buildParentReport(entry.userId, entry.studentName, entry.classLevel),
+      ...(entry.sharedByName
+        ? {
+            sharedBy: {
+              name: entry.sharedByName,
+              role: entry.sharedByRole || 'teacher',
+              sharedAt: entry.createdAt,
+            },
+          }
+        : {}),
+    },
+  });
+});
+
+// =============================================================================
+// Study Ops & Live Classroom Extensions:
+//   - Lecture chapter timestamps & auto-generated summary notes
+//   - Student focus & tab-switch tracking during live class
+//   - Personal timestamped video notes during replay
+//   - Batch homework checklist with due dates
+//   - Pinned institute announcements with read receipts
+// =============================================================================
+
+interface ServerLectureChapter {
+  id: string;
+  tsSec: number;
+  title: string;
+  note?: string;
+  createdAt: string;
+}
+
+interface ServerLectureSummaryEntry {
+  classId: string;
+  title?: string;
+  subject?: string;
+  chapters: ServerLectureChapter[];
+  summaryText: string;
+  updatedAt: string;
+}
+
+interface ServerLiveFocusEntry {
+  userId: string;
+  userName: string;
+  tabSwitches: number;
+  awaySeconds: number;
+  focusPct: number;
+  updatedAt: string;
+}
+
+interface ServerVideoNoteEntry {
+  id: string;
+  tsSec: number;
+  text: string;
+  createdAt: string;
+}
+
+interface ServerHomeworkItem {
+  id: string;
+  title: string;
+  subject: string;
+  classLevel: string;
+  dueDate: string;
+  description: string;
+  createdBy: string;
+  createdAt: string;
+  completedBy: string[];
+}
+
+interface ServerAnnouncementItem {
+  id: string;
+  title: string;
+  body: string;
+  pinned: boolean;
+  classLevel: string;
+  createdBy: string;
+  createdAt: string;
+  readBy: string[];
+}
+
+const LECTURE_SUMMARIES_FILE = path.join(DATA_DIR, 'lecture_summaries.json');
+const LIVE_FOCUS_FILE = path.join(DATA_DIR, 'live_focus_store.json');
+const VIDEO_NOTES_FILE = path.join(DATA_DIR, 'video_notes_store.json');
+const HOMEWORK_FILE = path.join(DATA_DIR, 'homework_store.json');
+const ANNOUNCEMENTS_FILE = path.join(DATA_DIR, 'announcements_store.json');
+
+let lectureSummariesStore: Record<string, ServerLectureSummaryEntry> = {};
+let liveFocusStore: Record<string, Record<string, ServerLiveFocusEntry>> = {};
+let videoNotesStore: Record<string, Record<string, ServerVideoNoteEntry[]>> = {};
+let homeworkStore: ServerHomeworkItem[] = [];
+let announcementsStore: ServerAnnouncementItem[] = [];
+
+try {
+  const loaded = readJsonWithRollback<Record<string, ServerLectureSummaryEntry>>(LECTURE_SUMMARIES_FILE, {});
+  if (loaded && typeof loaded === 'object') lectureSummariesStore = loaded;
+} catch {
+  lectureSummariesStore = {};
+}
+try {
+  const loaded = readJsonWithRollback<Record<string, Record<string, ServerLiveFocusEntry>>>(LIVE_FOCUS_FILE, {});
+  if (loaded && typeof loaded === 'object') liveFocusStore = loaded;
+} catch {
+  liveFocusStore = {};
+}
+try {
+  const loaded = readJsonWithRollback<Record<string, Record<string, ServerVideoNoteEntry[]>>>(VIDEO_NOTES_FILE, {});
+  if (loaded && typeof loaded === 'object') videoNotesStore = loaded;
+} catch {
+  videoNotesStore = {};
+}
+try {
+  const loaded = readJsonWithRollback<ServerHomeworkItem[]>(HOMEWORK_FILE, []);
+  if (Array.isArray(loaded)) homeworkStore = loaded;
+} catch {
+  homeworkStore = [];
+}
+try {
+  const loaded = readJsonWithRollback<ServerAnnouncementItem[]>(ANNOUNCEMENTS_FILE, []);
+  if (Array.isArray(loaded)) announcementsStore = loaded;
+} catch {
+  announcementsStore = [];
+}
+
+function saveLectureSummariesStore() {
+  writeJsonAtomic(LECTURE_SUMMARIES_FILE, lectureSummariesStore);
+}
+function saveLiveFocusStore() {
+  writeJsonAtomic(LIVE_FOCUS_FILE, liveFocusStore);
+}
+function saveVideoNotesStore() {
+  writeJsonAtomic(VIDEO_NOTES_FILE, videoNotesStore);
+}
+function saveHomeworkStore() {
+  writeJsonAtomic(HOMEWORK_FILE, homeworkStore);
+}
+function saveAnnouncementsStore() {
+  writeJsonAtomic(ANNOUNCEMENTS_FILE, announcementsStore);
+}
+
+function formatChapterStamp(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hrs > 0) return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function buildAutoSummaryText(entry: ServerLectureSummaryEntry): string {
+  const title = entry.title || 'Live Lecture';
+  const subj = entry.subject ? ` (${entry.subject})` : '';
+  const sorted = [...(entry.chapters || [])].sort((a, b) => a.tsSec - b.tsSec);
+  if (sorted.length === 0) {
+    return `${title}${subj} — No chapter markers recorded yet. Teachers can drop timestamped markers during class to build an automatic study outline.`;
+  }
+  const lines = sorted.map(
+    (ch, i) => `${i + 1}. [${formatChapterStamp(ch.tsSec)}] ${ch.title}${ch.note ? ` — ${ch.note}` : ''}`
+  );
+  return `${title}${subj} · ${sorted.length} key checkpoint${sorted.length === 1 ? '' : 's'} covered:\n${lines.join('\n')}`;
+}
+
+// 1) Lecture timestamps & auto-generated summary notes
+app.get('/api/live/classes/:classId/summary', (req: Request, res: Response) => {
+  const classId = String(req.params.classId || '').trim().slice(0, 128);
+  if (!classId || !isSafeLibraryId(classId)) return res.status(400).json({ error: 'Invalid classId.' });
+  const existing = lectureSummariesStore[classId];
+  return res.json({
+    ok: true,
+    summary: existing || {
+      classId,
+      chapters: [],
+      summaryText: '',
+      updatedAt: '',
+    },
+  });
+});
+
+app.post('/api/live/classes/:classId/summary', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can update lecture chapters and summaries.' });
+  }
+  const classId = String(req.params.classId || '').trim().slice(0, 128);
+  if (!classId || !isSafeLibraryId(classId)) return res.status(400).json({ error: 'Invalid classId.' });
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const existing: ServerLectureSummaryEntry = lectureSummariesStore[classId] || {
+    classId,
+    title: typeof body.lectureTitle === 'string' ? body.lectureTitle.trim().slice(0, 140) : undefined,
+    subject: typeof body.subject === 'string' ? body.subject.trim().slice(0, 80) : undefined,
+    chapters: [],
+    summaryText: '',
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (typeof body.lectureTitle === 'string' && body.lectureTitle.trim()) {
+    existing.title = body.lectureTitle.trim().slice(0, 140);
+  }
+  if (typeof body.subject === 'string' && body.subject.trim()) {
+    existing.subject = body.subject.trim().slice(0, 80);
+  }
+
+  if (body.action === 'delete_chapter' && body.chapterId) {
+    const cid = String(body.chapterId);
+    existing.chapters = existing.chapters.filter((c) => c.id !== cid);
+    existing.summaryText = buildAutoSummaryText(existing);
+  } else if (body.action === 'generate_summary') {
+    existing.summaryText = buildAutoSummaryText(existing);
+  } else if (typeof body.title === 'string' && body.title.trim()) {
+    const tsSec = Math.max(0, Math.round(Number(body.tsSec) || 0));
+    const chapter: ServerLectureChapter = {
+      id: `ch_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      tsSec,
+      title: body.title.trim().slice(0, 120),
+      note: typeof body.note === 'string' ? body.note.trim().slice(0, 280) : undefined,
+      createdAt: new Date().toISOString(),
+    };
+    existing.chapters = [...existing.chapters, chapter].sort((a, b) => a.tsSec - b.tsSec).slice(0, 100);
+    existing.summaryText = buildAutoSummaryText(existing);
+  }
+
+  if (typeof body.summaryText === 'string' && body.summaryText.trim() && body.action === 'set_summary') {
+    existing.summaryText = body.summaryText.trim().slice(0, 4000);
+  }
+
+  existing.updatedAt = new Date().toISOString();
+  lectureSummariesStore[classId] = existing;
+  saveLectureSummariesStore();
+  return res.json({ ok: true, summary: existing });
+});
+
+// 2) Student focus & tab-switch tracking during live class
+app.post('/api/live/classes/:classId/focus', (req: Request, res: Response) => {
+  const classId = String(req.params.classId || '').trim().slice(0, 128);
+  if (!classId || !isSafeLibraryId(classId)) return res.status(400).json({ error: 'Invalid classId.' });
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(body.userId || '').trim().slice(0, 128);
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+  const userName = String(body.userName || 'Student').trim().slice(0, 80) || 'Student';
+  const tabSwitches = Math.max(0, Math.min(999, Math.round(Number(body.tabSwitches) || 0)));
+  const awaySeconds = Math.max(0, Math.min(86400, Math.round(Number(body.awaySeconds) || 0)));
+  const focusPct = Math.max(0, Math.min(100, Math.round(Number(body.focusPct) ?? 100)));
+
+  if (!liveFocusStore[classId]) liveFocusStore[classId] = {};
+  liveFocusStore[classId][userId] = {
+    userId,
+    userName,
+    tabSwitches,
+    awaySeconds,
+    focusPct,
+    updatedAt: new Date().toISOString(),
+  };
+  saveLiveFocusStore();
+  return res.json({ ok: true, entry: liveFocusStore[classId][userId] });
+});
+
+app.get('/api/live/classes/:classId/focus', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can view live student focus reports.' });
+  }
+  const classId = String(req.params.classId || '').trim().slice(0, 128);
+  if (!classId || !isSafeLibraryId(classId)) return res.status(400).json({ error: 'Invalid classId.' });
+  const records = Object.values(liveFocusStore[classId] || {}).sort((a, b) => a.focusPct - b.focusPct);
+  const avgFocusPct =
+    records.length > 0 ? Math.round(records.reduce((sum, r) => sum + r.focusPct, 0) / records.length) : 100;
+  const totalSwitches = records.reduce((sum, r) => sum + r.tabSwitches, 0);
+  return res.json({ ok: true, records, avgFocusPct, totalSwitches });
+});
+
+// 3) Personal timestamped video notes during replay
+app.get('/api/replay/:classId/notes', (req: Request, res: Response) => {
+  const classId = String(req.params.classId || '').trim().slice(0, 128);
+  const userId = String(req.query.userId || '').trim().slice(0, 128);
+  if (!classId || !isSafeLibraryId(classId) || !userId) {
+    return res.status(400).json({ error: 'classId and userId are required.' });
+  }
+  const notes = (videoNotesStore[userId]?.[classId] || []).slice().sort((a, b) => a.tsSec - b.tsSec);
+  return res.json({ ok: true, notes });
+});
+
+app.post('/api/replay/:classId/notes', (req: Request, res: Response) => {
+  const classId = String(req.params.classId || '').trim().slice(0, 128);
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(body.userId || '').trim().slice(0, 128);
+  const text = String(body.text || '').trim().slice(0, 600);
+  const tsSec = Math.max(0, Math.round(Number(body.tsSec) || 0));
+  if (!classId || !isSafeLibraryId(classId) || !userId || !text) {
+    return res.status(400).json({ error: 'classId, userId, and note text are required.' });
+  }
+  if (!videoNotesStore[userId]) videoNotesStore[userId] = {};
+  const existing = videoNotesStore[userId][classId] || [];
+  const note: ServerVideoNoteEntry = {
+    id: `vn_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    tsSec,
+    text,
+    createdAt: new Date().toISOString(),
+  };
+  const next = [...existing, note].sort((a, b) => a.tsSec - b.tsSec).slice(0, 200);
+  videoNotesStore[userId][classId] = next;
+  saveVideoNotesStore();
+  return res.json({ ok: true, note, notes: next });
+});
+
+app.delete('/api/replay/:classId/notes/:noteId', (req: Request, res: Response) => {
+  const classId = String(req.params.classId || '').trim().slice(0, 128);
+  const noteId = String(req.params.noteId || '').trim().slice(0, 128);
+  const userId = String(req.query.userId || '').trim().slice(0, 128);
+  if (!classId || !isSafeLibraryId(classId) || !userId || !noteId) {
+    return res.status(400).json({ error: 'classId, noteId, and userId are required.' });
+  }
+  if (videoNotesStore[userId]?.[classId]) {
+    videoNotesStore[userId][classId] = videoNotesStore[userId][classId].filter((n) => n.id !== noteId);
+    saveVideoNotesStore();
+  }
+  return res.json({ ok: true, notes: (videoNotesStore[userId]?.[classId] || []).slice().sort((a, b) => a.tsSec - b.tsSec) });
+});
+
+// 4) Batch homework checklist with due-date tracking
+app.get('/api/homework', (req: Request, res: Response) => {
+  const classLevel = typeof req.query.classLevel === 'string' ? req.query.classLevel.trim() : '';
+  const items = homeworkStore
+    .filter((item) => {
+      if (!classLevel || classLevel === 'All Classes' || item.classLevel === 'All Classes') return true;
+      return item.classLevel.toLowerCase() === classLevel.toLowerCase();
+    })
+    .slice()
+    .sort((a, b) => new Date(a.dueDate || a.createdAt).getTime() - new Date(b.dueDate || b.createdAt).getTime());
+  return res.json({ ok: true, items });
+});
+
+app.post('/api/homework', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can assign homework.' });
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const title = String(body.title || '').trim().slice(0, 160);
+  if (!title) return res.status(400).json({ error: 'Homework title is required.' });
+  const item: ServerHomeworkItem = {
+    id: `hw_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    title,
+    subject: String(body.subject || 'General').trim().slice(0, 60) || 'General',
+    classLevel: String(body.classLevel || 'All Classes').trim().slice(0, 40) || 'All Classes',
+    dueDate: String(body.dueDate || new Date(Date.now() + 86400000 * 2).toISOString()).slice(0, 40),
+    description: String(body.description || '').trim().slice(0, 600),
+    createdBy: authz.displayName || 'Faculty',
+    createdAt: new Date().toISOString(),
+    completedBy: [],
+  };
+  homeworkStore = [item, ...homeworkStore].slice(0, 200);
+  saveHomeworkStore();
+  return res.json({ ok: true, item });
+});
+
+app.post('/api/homework/:id/toggle', (req: Request, res: Response) => {
+  const id = String(req.params.id || '').trim();
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(body.userId || '').trim().slice(0, 128);
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+  const idx = homeworkStore.findIndex((h) => h.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Homework item not found.' });
+  const cur = homeworkStore[idx];
+  const hasDone = cur.completedBy.includes(userId);
+  const completedBy = hasDone
+    ? cur.completedBy.filter((u) => u !== userId)
+    : [...cur.completedBy, userId];
+  homeworkStore[idx] = { ...cur, completedBy };
+  saveHomeworkStore();
+  return res.json({ ok: true, item: homeworkStore[idx], completed: !hasDone });
+});
+
+app.delete('/api/homework/:id', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can delete homework.' });
+  }
+  const id = String(req.params.id || '').trim();
+  homeworkStore = homeworkStore.filter((h) => h.id !== id);
+  saveHomeworkStore();
+  return res.json({ ok: true });
+});
+
+// 5) Pinned institute announcements with read receipts
+app.get('/api/announcements', (req: Request, res: Response) => {
+  const classLevel = typeof req.query.classLevel === 'string' ? req.query.classLevel.trim() : '';
+  const items = announcementsStore
+    .filter((a) => {
+      if (!classLevel || classLevel === 'All Classes' || a.classLevel === 'All Classes') return true;
+      return a.classLevel.toLowerCase() === classLevel.toLowerCase();
+    })
+    .slice()
+    .sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+  return res.json({ ok: true, items });
+});
+
+app.post('/api/announcements', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can post announcements.' });
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const title = String(body.title || '').trim().slice(0, 160);
+  const text = String(body.body || '').trim().slice(0, 1200);
+  if (!title || !text) return res.status(400).json({ error: 'Title and message are required.' });
+  const item: ServerAnnouncementItem = {
+    id: `ann_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    title,
+    body: text,
+    pinned: Boolean(body.pinned),
+    classLevel: String(body.classLevel || 'All Classes').trim().slice(0, 40) || 'All Classes',
+    createdBy: authz.displayName || 'Institute Admin',
+    createdAt: new Date().toISOString(),
+    readBy: [],
+  };
+  announcementsStore = [item, ...announcementsStore].slice(0, 150);
+  saveAnnouncementsStore();
+  return res.json({ ok: true, item });
+});
+
+app.post('/api/announcements/:id/read', (req: Request, res: Response) => {
+  const id = String(req.params.id || '').trim();
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(body.userId || '').trim().slice(0, 128);
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+  const idx = announcementsStore.findIndex((a) => a.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Announcement not found.' });
+  const cur = announcementsStore[idx];
+  if (!cur.readBy.includes(userId)) {
+    announcementsStore[idx] = { ...cur, readBy: [...cur.readBy, userId] };
+    saveAnnouncementsStore();
+  }
+  return res.json({ ok: true, item: announcementsStore[idx] });
+});
+
+app.post('/api/announcements/:id/pin', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can pin announcements.' });
+  }
+  const id = String(req.params.id || '').trim();
+  const idx = announcementsStore.findIndex((a) => a.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Announcement not found.' });
+  announcementsStore[idx] = { ...announcementsStore[idx], pinned: !announcementsStore[idx].pinned };
+  saveAnnouncementsStore();
+  return res.json({ ok: true, item: announcementsStore[idx] });
+});
+
+app.delete('/api/announcements/:id', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can delete announcements.' });
+  }
+  const id = String(req.params.id || '').trim();
+  announcementsStore = announcementsStore.filter((a) => a.id !== id);
+  saveAnnouncementsStore();
+  return res.json({ ok: true });
+});
+
+// =============================================================================
+// Institute Ops & Exam Extensions:
+//   - Reusable Question Bank (staff-only)
+//   - Student Fee Tracking & Due-Date Reminders (staff-only)
+//   - Study Timetable & Exam Countdown Planner (per user)
+//   - Teacher-to-Parent Remarks on Shared Reports (staff-only write)
+//   - Weekly Batch Leaderboard & Top Learners
+// =============================================================================
+
+interface ServerQuestionBankItem {
+  id: string;
+  subject: string;
+  chapter: string;
+  section?: string;
+  difficulty: 'Easy' | 'Medium' | 'Hard';
+  question: string;
+  options: string[];
+  correctOption: number;
+  explanation: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+interface ServerFeeRecord {
+  id: string;
+  studentName: string;
+  classLevel: string;
+  amount: number;
+  dueDate: string;
+  status: 'pending' | 'paid';
+  note?: string;
+  paidAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface ServerPlannerEntry {
+  id: string;
+  kind: 'exam' | 'slot';
+  title: string;
+  subject: string;
+  dateOrDay: string; // YYYY-MM-DD for exam, e.g. 'Mon 6:00 PM' for slot
+  targetTime?: string;
+  createdAt: string;
+}
+
+interface ServerParentRemark {
+  remark: string;
+  authorName: string;
+  authorRole: 'teacher' | 'admin';
+  updatedAt: string;
+}
+
+const QUESTION_BANK_FILE = path.join(DATA_DIR, 'question_bank.json');
+const FEES_STORE_FILE = path.join(DATA_DIR, 'fees_store.json');
+const PLANNER_STORE_FILE = path.join(DATA_DIR, 'planner_store.json');
+const PARENT_REMARKS_FILE = path.join(DATA_DIR, 'parent_remarks.json');
+
+let questionBankStore: ServerQuestionBankItem[] = [];
+let feesStore: ServerFeeRecord[] = [];
+let plannerStore: Record<string, ServerPlannerEntry[]> = {};
+let parentRemarksStore: Record<string, ServerParentRemark> = {};
+
+try {
+  const loaded = readJsonWithRollback<ServerQuestionBankItem[]>(QUESTION_BANK_FILE, []);
+  if (Array.isArray(loaded)) questionBankStore = loaded;
+} catch {
+  questionBankStore = [];
+}
+try {
+  const loaded = readJsonWithRollback<ServerFeeRecord[]>(FEES_STORE_FILE, []);
+  if (Array.isArray(loaded)) feesStore = loaded;
+} catch {
+  feesStore = [];
+}
+try {
+  const loaded = readJsonWithRollback<Record<string, ServerPlannerEntry[]>>(PLANNER_STORE_FILE, {});
+  if (loaded && typeof loaded === 'object') plannerStore = loaded;
+} catch {
+  plannerStore = {};
+}
+try {
+  const loaded = readJsonWithRollback<Record<string, ServerParentRemark>>(PARENT_REMARKS_FILE, {});
+  if (loaded && typeof loaded === 'object') parentRemarksStore = loaded;
+} catch {
+  parentRemarksStore = {};
+}
+
+function saveQuestionBankStore() {
+  writeJsonAtomic(QUESTION_BANK_FILE, questionBankStore);
+}
+function saveFeesStore() {
+  writeJsonAtomic(FEES_STORE_FILE, feesStore);
+}
+function savePlannerStore() {
+  writeJsonAtomic(PLANNER_STORE_FILE, plannerStore);
+}
+function saveParentRemarksStore() {
+  writeJsonAtomic(PARENT_REMARKS_FILE, parentRemarksStore);
+}
+
+// 1) Reusable Question Bank
+app.get('/api/question-bank', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can access the question bank.' });
+  }
+  const subjectFilter = typeof req.query.subject === 'string' ? req.query.subject.trim().toLowerCase() : '';
+  const items = subjectFilter && subjectFilter !== 'all'
+    ? questionBankStore.filter((q) => q.subject.toLowerCase() === subjectFilter)
+    : questionBankStore;
+  return res.json({ ok: true, items });
+});
+
+app.post('/api/question-bank', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can add questions to the bank.' });
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const question = String(body.question || '').trim().slice(0, 1000);
+  const options = Array.isArray(body.options) ? body.options.map((o: any) => String(o || '').trim().slice(0, 300)).slice(0, 4) : [];
+  if (!question || options.filter(Boolean).length < 2) {
+    return res.status(400).json({ error: 'Question and at least 2 options are required.' });
+  }
+  while (options.length < 4) options.push('');
+  const diffRaw = String(body.difficulty || 'Medium');
+  const difficulty: 'Easy' | 'Medium' | 'Hard' =
+    diffRaw === 'Easy' || diffRaw === 'Hard' ? diffRaw : 'Medium';
+  const item: ServerQuestionBankItem = {
+    id: `qb_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    subject: String(body.subject || 'General').trim().slice(0, 60) || 'General',
+    chapter: String(body.chapter || 'General').trim().slice(0, 80) || 'General',
+    section: body.section ? String(body.section).trim().slice(0, 60) : undefined,
+    difficulty,
+    question,
+    options,
+    correctOption: Math.max(0, Math.min(3, Number(body.correctOption) || 0)),
+    explanation: String(body.explanation || '').trim().slice(0, 600),
+    createdBy: authz.displayName || 'Faculty',
+    createdAt: new Date().toISOString(),
+  };
+  questionBankStore = [item, ...questionBankStore].slice(0, 1000);
+  saveQuestionBankStore();
+  return res.json({ ok: true, item });
+});
+
+app.delete('/api/question-bank/:id', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can delete bank questions.' });
+  }
+  const id = String(req.params.id || '').trim();
+  questionBankStore = questionBankStore.filter((q) => q.id !== id);
+  saveQuestionBankStore();
+  return res.json({ ok: true });
+});
+
+// 2) Fee Tracking & Due-Date Reminders (Staff only)
+app.get('/api/admin/fees', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can view fee records.' });
+  }
+  const items = feesStore.slice().sort((a, b) => {
+    if (a.status !== b.status) return a.status === 'pending' ? -1 : 1;
+    return new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime();
+  });
+  return res.json({ ok: true, items });
+});
+
+app.post('/api/admin/fees', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can create fee records.' });
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const studentName = String(body.studentName || '').trim().slice(0, 100);
+  const amount = Math.max(0, Number(body.amount) || 0);
+  if (!studentName || amount <= 0) {
+    return res.status(400).json({ error: 'Student name and positive fee amount are required.' });
+  }
+  const now = new Date().toISOString();
+  const item: ServerFeeRecord = {
+    id: `fee_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    studentName,
+    classLevel: String(body.classLevel || 'All Classes').trim().slice(0, 40) || 'All Classes',
+    amount,
+    dueDate: String(body.dueDate || now.slice(0, 10)).slice(0, 40),
+    status: body.status === 'paid' ? 'paid' : 'pending',
+    note: body.note ? String(body.note).trim().slice(0, 200) : undefined,
+    paidAt: body.status === 'paid' ? now : undefined,
+    createdAt: now,
+    updatedAt: now,
+  };
+  feesStore = [item, ...feesStore].slice(0, 500);
+  saveFeesStore();
+  return res.json({ ok: true, item });
+});
+
+app.patch('/api/admin/fees/:id', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can update fee records.' });
+  }
+  const id = String(req.params.id || '').trim();
+  const idx = feesStore.findIndex((f) => f.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Fee record not found.' });
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const nextStatus: 'pending' | 'paid' = body.status === 'paid' ? 'paid' : 'pending';
+  const now = new Date().toISOString();
+  feesStore[idx] = {
+    ...feesStore[idx],
+    status: nextStatus,
+    paidAt: nextStatus === 'paid' ? now : undefined,
+    updatedAt: now,
+  };
+  saveFeesStore();
+  return res.json({ ok: true, item: feesStore[idx] });
+});
+
+app.delete('/api/admin/fees/:id', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can delete fee records.' });
+  }
+  const id = String(req.params.id || '').trim();
+  feesStore = feesStore.filter((f) => f.id !== id);
+  saveFeesStore();
+  return res.json({ ok: true });
+});
+
+// 3) Study Timetable & Exam Countdown Planner
+app.get('/api/planner/events', (req: Request, res: Response) => {
+  const userId = String(req.query.userId || '').trim().slice(0, 128);
+  if (!userId) return res.status(400).json({ error: 'userId is required.' });
+  const items = (plannerStore[userId] || []).slice().sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'exam' ? -1 : 1;
+    return a.dateOrDay.localeCompare(b.dateOrDay);
+  });
+  return res.json({ ok: true, items });
+});
+
+app.post('/api/planner/events', (req: Request, res: Response) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(body.userId || '').trim().slice(0, 128);
+  const title = String(body.title || '').trim().slice(0, 120);
+  if (!userId || !title) return res.status(400).json({ error: 'userId and title are required.' });
+  const item: ServerPlannerEntry = {
+    id: `pl_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    kind: body.kind === 'slot' ? 'slot' : 'exam',
+    title,
+    subject: String(body.subject || 'General').trim().slice(0, 60) || 'General',
+    dateOrDay: String(body.dateOrDay || new Date().toISOString().slice(0, 10)).trim().slice(0, 60),
+    targetTime: body.targetTime ? String(body.targetTime).trim().slice(0, 40) : undefined,
+    createdAt: new Date().toISOString(),
+  };
+  plannerStore[userId] = [item, ...(plannerStore[userId] || [])].slice(0, 100);
+  savePlannerStore();
+  return res.json({ ok: true, item });
+});
+
+app.delete('/api/planner/events/:id', (req: Request, res: Response) => {
+  const id = String(req.params.id || '').trim();
+  const userId = String(req.query.userId || '').trim().slice(0, 128);
+  if (!userId || !id) return res.status(400).json({ error: 'userId and id are required.' });
+  if (plannerStore[userId]) {
+    plannerStore[userId] = plannerStore[userId].filter((p) => p.id !== id);
+    savePlannerStore();
+  }
+  return res.json({ ok: true });
+});
+
+// 4) Teacher-to-Parent Remarks on Shared Reports
+app.post('/api/progress/remarks', async (req: Request, res: Response) => {
+  const authz = await authorizeTeacherOrAdmin(req);
+  if (!authz.ok) {
+    return res.status(403).json({ error: 'Only teachers and admins can add parent report remarks.' });
+  }
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const userId = String(body.userId || '').trim().slice(0, 128);
+  const remark = String(body.remark || '').trim().slice(0, 800);
+  if (!userId || !remark) return res.status(400).json({ error: 'userId and remark are required.' });
+  const entry: ServerParentRemark = {
+    remark,
+    authorName: authz.displayName || (authz.role === 'admin' ? 'Admin' : 'Teacher'),
+    authorRole: authz.role || 'teacher',
+    updatedAt: new Date().toISOString(),
+  };
+  parentRemarksStore[userId] = entry;
+  saveParentRemarksStore();
+  return res.json({ ok: true, teacherRemark: entry });
+});
+
+// 5) Weekly Batch Leaderboard & Top Learners
+app.get('/api/leaderboard/weekly', (_req: Request, res: Response) => {
+  const cutoffMs = Date.now() - 7 * 86400000;
+  const rows: Array<{
+    userId: string;
+    userName: string;
+    xp: number;
+    weeklyXp: number;
+    streakDays: number;
+    avgScorePct: number;
+    testsCount: number;
+  }> = [];
+
+  const testBuckets = new Map<string, number[]>();
+  for (const entries of Object.values(testLeaderboards)) {
+    if (!Array.isArray(entries)) continue;
+    for (const e of entries) {
+      const list = testBuckets.get(e.userId) || [];
+      list.push(Number(e.percentage) || 0);
+      testBuckets.set(e.userId, list);
+    }
+  }
+
+  for (const [uid, rec] of Object.entries(engagementStore)) {
+    if (!rec || uid === 'admin' || uid === 'edunova-admin-master') continue;
+    const weeklyXp = (rec.events || [])
+      .filter((ev: any) => Date.parse(ev.createdAt || '') >= cutoffMs)
+      .reduce((sum: number, ev: any) => sum + (Number(ev.xpDelta) || 0), 0);
+    const pcts = testBuckets.get(uid) || [];
+    rows.push({
+      userId: uid,
+      userName: (rec.userName || 'Student').trim().slice(0, 80) || 'Student',
+      xp: Number(rec.xp) || 0,
+      weeklyXp,
+      streakDays: Number(rec.streakDays) || 0,
+      avgScorePct: pcts.length > 0 ? Math.round(pcts.reduce((a, b) => a + b, 0) / pcts.length) : 0,
+      testsCount: pcts.length,
+    });
+  }
+
+  rows.sort((a, b) => {
+    if (b.weeklyXp !== a.weeklyXp) return b.weeklyXp - a.weeklyXp;
+    if (b.xp !== a.xp) return b.xp - a.xp;
+    return b.avgScorePct - a.avgScorePct;
+  });
+
+  return res.json({ ok: true, leaders: rows.slice(0, 15) });
+});
+
+// Binary Media Upload Endpoint (Streams recordings directly to disk — constant ~64KB RAM, never buffers 250MB in heap)
+app.post('/api/upload/media-binary', async (req: Request, res: Response) => {
+  let tmpPath = '';
+  let writeStream: fs.WriteStream | null = null;
+  let cleaned = false;
+  const cleanupTmp = () => {
+    if (cleaned || !tmpPath) return;
+    cleaned = true;
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+  };
+  try {
+    const rawFolder = String(req.query.folder || 'live_recordings').replace(/[^a-zA-Z0-9_-]/g, '');
+    const allowedFolders = ['live_recordings', 'videos', 'audio', 'materials'];
+    const folder = allowedFolders.includes(rawFolder) ? rawFolder : 'live_recordings';
+    const actor = await resolveAuthorizedActor(req);
+    if (actor.role !== 'teacher' && actor.role !== 'admin') {
+      req.resume();
+      return res.status(403).json({
+        error:
+          folder === 'materials'
+            ? 'Only teachers or admins can upload study materials.'
+            : 'Only teachers or admins can upload class recordings or media.',
+      });
+    }
+
+    const targetFolder = path.resolve(UPLOADS_DIR, folder);
+    if (!targetFolder.startsWith(UPLOADS_DIR + path.sep)) {
+      req.resume();
+      return res.status(400).json({ error: 'Invalid upload folder.' });
+    }
+    await fs.promises.mkdir(targetFolder, { recursive: true });
+
+    const rawMime = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const mimeType = rawMime || 'application/octet-stream';
+    const rawFileName = String(req.query.fileName || '').toLowerCase();
+    const uploadSpec = resolveBinaryUploadSpec({ folder, mimeType, fileName: rawFileName });
+    if (!uploadSpec.ok) {
+      req.resume();
+      return res.status(400).json({ error: uploadSpec.error || 'Unsupported file type.' });
+    }
+
+    const MAX_BYTES = uploadSpec.isPdf ? 100 * 1024 * 1024 : 250 * 1024 * 1024;
+    const declaredLength = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_BYTES) {
+      req.resume();
+      return res.status(413).json({
+        error: uploadSpec.isPdf
+          ? 'PDF file must be 100 MB or smaller.'
+          : 'Media file must be 250 MB or smaller.',
+      });
+    }
+
+    const ext = uploadSpec.ext;
+    const safeName = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
+    const filePath = path.resolve(targetFolder, safeName);
+    if (!filePath.startsWith(targetFolder + path.sep)) {
+      req.resume();
+      return res.status(400).json({ error: 'Invalid target file path.' });
+    }
+    tmpPath = `${filePath}.${process.pid}.part`;
+    writeStream = fs.createWriteStream(tmpPath);
+
+    let totalBytes = 0;
+    let firstBytes = Buffer.alloc(0);
+    let aborted = false;
+
+    await new Promise<void>((resolve, reject) => {
+      const fail = (err: Error & { statusCode?: number }) => {
+        if (aborted) return;
+        aborted = true;
+        try {
+          req.unpipe(writeStream!);
+        } catch {}
+        writeStream?.destroy();
+        cleanupTmp();
+        reject(err);
+      };
+
+      writeStream!.on('error', (err) => fail(err));
+      req.on('error', (err) => fail(err));
+      req.on('aborted', () => {
+        const err = new Error('Upload connection aborted.') as Error & { statusCode?: number };
+        err.statusCode = 499;
+        fail(err);
+      });
+
+      req.on('data', (chunk: Buffer) => {
+        if (aborted) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (firstBytes.length < 5) {
+          firstBytes = Buffer.concat([firstBytes, buf.subarray(0, 5 - firstBytes.length)]);
+          if (uploadSpec.isPdf && firstBytes.length === 5 && firstBytes.toString('ascii') !== '%PDF-') {
+            const err = new Error('Invalid PDF file. Please upload a valid .pdf document.') as Error & {
+              statusCode?: number;
+            };
+            err.statusCode = 400;
+            fail(err);
+            return;
+          }
+        }
+        totalBytes += buf.length;
+        if (totalBytes > MAX_BYTES) {
+          const err = new Error(
+            uploadSpec.isPdf ? 'PDF file must be 100 MB or smaller.' : 'Media file must be 250 MB or smaller.'
+          ) as Error & { statusCode?: number };
+          err.statusCode = 413;
+          fail(err);
+          return;
+        }
+        if (!writeStream!.write(buf)) {
+          req.pause();
+          writeStream!.once('drain', () => {
+            if (!aborted) req.resume();
+          });
+        }
+      });
+
+      req.on('end', () => {
+        if (aborted) return;
+        writeStream!.end(() => resolve());
+      });
+    });
+
+    if (totalBytes === 0) {
+      cleanupTmp();
+      return res.status(400).json({ error: 'Recording payload was empty (0 bytes).' });
+    }
+    if (uploadSpec.isPdf && (firstBytes.length < 5 || firstBytes.toString('ascii') !== '%PDF-')) {
+      cleanupTmp();
+      return res.status(400).json({ error: 'Invalid PDF file. Please upload a valid .pdf document.' });
+    }
+
+    await fs.promises.rename(tmpPath, filePath);
+    cleaned = true;
+    if (folder === 'live_recordings') {
+      void cacheService.invalidatePrefix('recordings:');
+    }
+    const publicUrl = `/uploads/${folder}/${safeName}`;
+
+    return res.json({
+      success: true,
+      url: publicUrl,
+      size: totalBytes,
+      mimeType,
+      fileName: safeName,
+    });
+  } catch (error: any) {
+    cleanupTmp();
+    const status = Number(error?.statusCode) || 500;
+    if (status === 499 || res.headersSent) return;
+    if (status >= 500) console.error('Binary media upload error:', error);
+    return res.status(status).json({ error: error?.message || 'Failed to save recording.' });
+  }
+});
 
 // -------------------------------------------------------------
 // LIVE CLASSROOM OS - WebRTC & Media Infrastructure Endpoints
@@ -2305,8 +3939,6 @@ type LiveSignalType =
   | 'stream_state'
   | 'reaction'
   | 'remove_participant'
-  | 'hand_raise'
-  | 'hand_response'
   | 'question_presented'
   | 'question_created'
   | 'question_updated'
@@ -2596,8 +4228,6 @@ app.post('/api/live/signal/send', (req: Request, res: Response) => {
     'stream_state',
     'reaction',
     'remove_participant',
-    'hand_raise',
-    'hand_response',
     'question_presented',
     'question_updated',
     'reactions_cleared',
@@ -2633,7 +4263,6 @@ app.post('/api/live/signal/send', (req: Request, res: Response) => {
   // Enforce teacher-only moderation signals authoritatively
   const teacherOnlySignals: LiveSignalType[] = [
     'remove_participant',
-    'hand_response',
     'question_presented',
     'question_updated',
     'reactions_cleared',
@@ -3407,8 +5036,8 @@ app.post('/api/live/classes/schedule', (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/live/classes/upload-recording', (req: Request, res: Response) => {
-  const actor = resolveRequesterRole(req);
+app.post('/api/live/classes/upload-recording', async (req: Request, res: Response) => {
+  const actor = await resolveAuthorizedActor(req);
   if (actor.role !== 'admin' && actor.role !== 'teacher') {
     return res.status(403).json({ error: 'Only teachers or admins can upload standalone recordings.' });
   }
@@ -4574,6 +6203,28 @@ function resolveRequesterRole(req: Request): { role: 'admin' | 'teacher' | 'stud
   };
 }
 
+async function resolveAuthorizedActor(req: Request): Promise<{ role: 'admin' | 'teacher' | 'student'; uid: string; name: string }> {
+  const base = resolveRequesterRole(req);
+  if (base.role === 'admin' || base.role === 'teacher') return base;
+  const authHeader = req.headers.authorization;
+  const bearer =
+    typeof authHeader === 'string' && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (bearer && bearer.includes('.')) {
+    const fb = await verifyAnyFirebaseIdToken(bearer, getFirebaseProjectId());
+    if (fb.valid && fb.email && fb.emailVerified) {
+      if (isAuthorizedAdminEmail(fb.email)) {
+        return { role: 'admin', uid: fb.uid || 'admin', name: fb.name || fb.email };
+      }
+      const matchedTeacher = teacherAssignmentService.findActiveTeacherByEmail(fb.email);
+      if (matchedTeacher) {
+        return { role: 'teacher', uid: matchedTeacher.id, name: matchedTeacher.name || fb.name || fb.email };
+      }
+      return { role: 'student', uid: fb.uid || base.uid, name: fb.name || base.name };
+    }
+  }
+  return base;
+}
+
 function resolveRequesterClassLevel(req: Request): string {
   const { token } = extractSessionToken(req);
   if (token && studentHandoffSessions.has(token)) {
@@ -5123,8 +6774,8 @@ app.post('/api/admin/vault/delete-item', (req: Request, res: Response) => {
 });
 
 // 2. Class Lifecycle APIs
-app.post('/api/classes/create', (req: Request, res: Response) => {
-  const actor = resolveRequesterRole(req);
+app.post('/api/classes/create', async (req: Request, res: Response) => {
+  const actor = await resolveAuthorizedActor(req);
   if (actor.role !== 'teacher' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Only teachers or admins can create live classes.' });
   }
@@ -5151,8 +6802,8 @@ app.post('/api/classes/create', (req: Request, res: Response) => {
   return res.json({ success: true, class: { ...item, activeParticipants: item.activeParticipants.size } });
 });
 
-app.post('/api/classes/:id/start', (req: Request, res: Response) => {
-  const actor = resolveRequesterRole(req);
+app.post('/api/classes/:id/start', async (req: Request, res: Response) => {
+  const actor = await resolveAuthorizedActor(req);
   if (actor.role !== 'teacher' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Only the assigned teacher or admin can start a live class.' });
   }
@@ -5277,8 +6928,8 @@ app.post('/api/classes/:id/leave', (req: Request, res: Response) => {
   return res.json({ success: true, participantCount: item.activeParticipants.size, event: ev });
 });
 
-app.post('/api/classes/:id/end', (req: Request, res: Response) => {
-  const actor = resolveRequesterRole(req);
+app.post('/api/classes/:id/end', async (req: Request, res: Response) => {
+  const actor = await resolveAuthorizedActor(req);
   if (actor.role !== 'teacher' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Only the instructor or admin can end a live class.' });
   }
@@ -5335,8 +6986,8 @@ app.post('/api/classes/:id/end', (req: Request, res: Response) => {
   });
 });
 
-app.patch('/api/classes/:id', (req: Request, res: Response) => {
-  const actor = resolveRequesterRole(req);
+app.patch('/api/classes/:id', async (req: Request, res: Response) => {
+  const actor = await resolveAuthorizedActor(req);
   if (actor.role !== 'teacher' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Only teachers or admins can edit or reschedule classes.' });
   }
@@ -5403,8 +7054,8 @@ app.patch('/api/classes/:id', (req: Request, res: Response) => {
   return res.json({ success: true, liveClass: serverLiveClasses.find((c) => c.id === classId) });
 });
 
-app.post('/api/classes/:id/cancel', (req: Request, res: Response) => {
-  const actor = resolveRequesterRole(req);
+app.post('/api/classes/:id/cancel', async (req: Request, res: Response) => {
+  const actor = await resolveAuthorizedActor(req);
   if (actor.role !== 'teacher' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Only teachers or admins can cancel classes.' });
   }
@@ -5431,8 +7082,8 @@ app.post('/api/classes/:id/cancel', (req: Request, res: Response) => {
 });
 
 // Persist recording metadata (status, URL, duration, published status) on server store
-app.post('/api/classes/:id/recording', (req: Request, res: Response) => {
-  const actor = resolveRequesterRole(req);
+app.post('/api/classes/:id/recording', async (req: Request, res: Response) => {
+  const actor = await resolveAuthorizedActor(req);
   if (actor.role !== 'teacher' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Only the instructor or admin can update recording status.' });
   }
@@ -5488,8 +7139,8 @@ app.post('/api/classes/:id/recording', (req: Request, res: Response) => {
   return res.json({ success: true, liveClass: serverLiveClasses.find((c) => c.id === classId) });
 });
 
-app.delete('/api/classes/:id/recording', (req: Request, res: Response) => {
-  const actor = resolveRequesterRole(req);
+app.delete('/api/classes/:id/recording', async (req: Request, res: Response) => {
+  const actor = await resolveAuthorizedActor(req);
   if (actor.role !== 'teacher' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Only the instructor or admin can delete recordings.' });
   }
@@ -5559,32 +7210,6 @@ app.get('/api/classes/:id/status', (req: Request, res: Response) => {
     endTime: item.endTime,
     updatedAt: item.updatedAt,
   });
-});
-
-app.post('/api/classes/:id/raise-hand', (req: Request, res: Response) => {
-  const actor = resolveRequesterRole(req);
-  const raised = Boolean(req.body?.raised);
-  const ev = emitClassEvent(raised ? 'hand.raised' : 'hand.lowered', String(req.params.id), actor.uid, {
-    name: actor.name,
-  });
-  return res.json({ success: true, raised, event: ev });
-});
-
-app.post('/api/classes/:id/grant-mic', (req: Request, res: Response) => {
-  const actor = resolveRequesterRole(req);
-  if (actor.role !== 'teacher' && actor.role !== 'admin') {
-    return res.status(403).json({ error: 'Only teachers or admins can grant or revoke microphone access.' });
-  }
-  const granted = Boolean(req.body?.granted);
-  const targetUserId = String(req.body?.targetUserId || '');
-  if (!targetUserId) return res.status(400).json({ error: 'targetUserId is required.' });
-  const ev = emitClassEvent(
-    granted ? 'student.mic.granted' : 'student.mic.revoked',
-    String(req.params.id),
-    actor.uid,
-    { targetUserId }
-  );
-  return res.json({ success: true, granted, targetUserId, event: ev });
 });
 
 app.post('/api/classes/:id/polls', (req: Request, res: Response) => {
@@ -6031,6 +7656,7 @@ interface RelayAudioChunk {
 interface RoomRelayState {
   frame: RelayFrame | null;
   dvrFrames: RelayFrame[];
+  dvrBytes: number;
   audioSeq: number;
   audioChunks: RelayAudioChunk[];
   updatedAt: number;
@@ -6105,6 +7731,7 @@ function getOrCreateRelayRoom(roomId: string): RoomRelayState | null {
   const state: RoomRelayState = {
     frame: null,
     dvrFrames: [],
+    dvrBytes: 0,
     audioSeq: 0,
     audioChunks: [],
     updatedAt: Date.now(),
@@ -6149,13 +7776,13 @@ app.post(
     const lastDvr = room.dvrFrames[room.dvrFrames.length - 1];
     if (!lastDvr || now - lastDvr.timestamp >= RELAY_DVR_SAMPLE_MS) {
       room.dvrFrames.push(frameRecord);
-      let totalBytes = room.dvrFrames.reduce((acc, f) => acc + f.buffer.length, 0);
+      room.dvrBytes += frameRecord.buffer.length;
       while (
         room.dvrFrames.length > RELAY_DVR_MAX_FRAMES ||
-        (room.dvrFrames.length > 5 && totalBytes > RELAY_DVR_MAX_BYTES)
+        (room.dvrFrames.length > 5 && room.dvrBytes > RELAY_DVR_MAX_BYTES)
       ) {
         const removed = room.dvrFrames.shift();
-        if (removed) totalBytes -= removed.buffer.length;
+        if (removed) room.dvrBytes = Math.max(0, room.dvrBytes - removed.buffer.length);
       }
     }
     room.updatedAt = now;
@@ -6395,6 +8022,9 @@ async function startServer() {
 
   backupManager.startScheduled(Number(process.env.BACKUP_INTERVAL_MINUTES) || 60);
 
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     logger.info('server_started', {
       port: PORT,
@@ -6402,6 +8032,14 @@ async function startServer() {
       cacheMode: cacheService.getMode(),
       compression: 'brotli',
     });
+  });
+
+  // Prevent transient unhandled promise rejections from crashing the server for all connected users
+  process.on('unhandledRejection', (reason) => {
+    logger.error('unhandled_rejection', { error: reason instanceof Error ? reason.message : String(reason) });
+  });
+  process.on('uncaughtExceptionMonitor', (err) => {
+    logger.error('uncaught_exception', { error: err?.message || String(err), stack: err?.stack?.slice(0, 600) });
   });
 
   // Graceful shutdown for zero-downtime horizontal scaling / container deploys

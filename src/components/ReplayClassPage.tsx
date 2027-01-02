@@ -39,7 +39,15 @@ import {
   SkipBack,
   SkipForward,
   X,
+  HardDriveDownload,
 } from 'lucide-react';
+import {
+  getOfflineBlobUrl,
+  isCacheApiSupported,
+  isSavedOffline,
+  removeOfflineItem,
+  saveItemOffline,
+} from '../lib/offlineVault';
 import { addDoc, collection, doc, onSnapshot, updateDoc } from 'firebase/firestore';
 import { auth, db } from '../lib/firebase';
 import type { LiveClass, LiveResource, Quiz, QuizAttempt, StudyMaterial } from '../types';
@@ -47,6 +55,7 @@ import { useAuth } from '../context/AuthContext';
 import { matchesStudentClass } from '../lib/constants';
 import { uploadMedia } from '../lib/storage';
 import { StudyVideoPlayer } from './StudyVideoPlayer';
+import { ReplayNotesAndChaptersPanel } from './ReplayNotesAndChaptersPanel';
 import { HistoricalWhiteboardOverlay, type HistoricalWhiteboardSnapshot } from './HistoricalWhiteboardOverlay';
 import {
   enterLiveFullscreenAndLandscape,
@@ -107,6 +116,71 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     setClassDoc(liveClass);
   }, [liveClass]);
   const [resources, setResources] = useState<LiveResource[]>([]);
+  const rawVideoUrl = classDoc.recordingUrl || classDoc.videoUrl || '';
+  const [savedOffline, setSavedOffline] = useState<boolean>(() => isSavedOffline('video', rawVideoUrl));
+  const [savingOffline, setSavingOffline] = useState<boolean>(false);
+  const [offlineProgress, setOfflineProgress] = useState<number>(0);
+  const [offlineVideoSrc, setOfflineVideoSrc] = useState<string | null>(null);
+  const [videoTimeSec, setVideoTimeSec] = useState<number>(0);
+
+  useEffect(() => {
+    let active = true;
+    const saved = isSavedOffline('video', rawVideoUrl);
+    setSavedOffline(saved);
+    if (!saved || !rawVideoUrl) {
+      setOfflineVideoSrc((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      return;
+    }
+    getOfflineBlobUrl(rawVideoUrl).then((blobUrl) => {
+      if (!active) {
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+        return;
+      }
+      setOfflineVideoSrc((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return blobUrl;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [rawVideoUrl]);
+
+  const handleToggleOfflineReplay = async () => {
+    if (!rawVideoUrl || savingOffline) return;
+    if (savedOffline) {
+      await removeOfflineItem('video', rawVideoUrl);
+      setSavedOffline(false);
+      setOfflineVideoSrc((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      return;
+    }
+    setSavingOffline(true);
+    setOfflineProgress(0);
+    try {
+      await saveItemOffline(
+        {
+          kind: 'video',
+          url: rawVideoUrl,
+          title: classDoc.title,
+          subtitle: [classDoc.subjectName, classDoc.teacherName].filter(Boolean).join(' · '),
+        },
+        (pct) => setOfflineProgress(pct)
+      );
+      setSavedOffline(true);
+      const blobUrl = await getOfflineBlobUrl(rawVideoUrl);
+      if (blobUrl) setOfflineVideoSrc(blobUrl);
+    } catch (err) {
+      console.warn('Offline replay save failed:', err);
+    } finally {
+      setSavingOffline(false);
+    }
+  };
   const [mobileTab, setMobileTab] = useState<MobileTab>('comments');
   const [fullscreenDrawerTab, setFullscreenDrawerTab] = useState<MobileTab | null>(null);
   const [dvrQuality, setDvrQuality] = useState<'auto' | '240p' | '360p' | '480p' | '720p'>(() => {
@@ -256,7 +330,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
 
   // Check if disk-backed DVR replay exists when no direct recordingUrl is present
   useEffect(() => {
-    if (!liveClass.id || classDoc.recordingUrl) return;
+    if (!liveClass.id || classDoc.recordingUrl || classDoc.videoUrl) return;
     let cancelled = false;
     (async () => {
       try {
@@ -307,7 +381,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [liveClass.id, classDoc.recordingUrl]);
+  }, [liveClass.id, classDoc.recordingUrl, classDoc.videoUrl]);
 
   // Safe HTML escaper for printable Board PDF export
   const escapeHtml = (input: string) =>
@@ -1126,7 +1200,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
     try {
       const url = await uploadMedia(file, `live_resources/${Date.now()}_${file.name}`, (p: number) => setUploadPct(p), { folder: 'materials' });
       const createdAt = new Date().toISOString();
-      const token =
+      let token =
         sessionToken ||
         (() => {
           try {
@@ -1135,6 +1209,9 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
             return '';
           }
         })();
+      if (!token && auth.currentUser) {
+        token = await auth.currentUser.getIdToken().catch(() => '');
+      }
       const isPdf = (file.type || '').toLowerCase().includes('pdf') || file.name.toLowerCase().endsWith('.pdf');
       const srvPromise = fetch('/api/library/materials', {
         method: 'POST',
@@ -1244,7 +1321,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
         }
       });
 
-      const token =
+      let token =
         sessionToken ||
         (() => {
           try {
@@ -1253,6 +1330,9 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
             return '';
           }
         })();
+      if (!token && auth.currentUser) {
+        token = await auth.currentUser.getIdToken().catch(() => '');
+      }
 
       // Upload raw binary video directly (fast, zero Base64 overhead, supports MP4/MOV/WebM/MKV up to 250 MB)
       const uploadResp = await new Promise<{ ok: boolean; status: number; body: any }>((resolve, reject) => {
@@ -1915,6 +1995,36 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
         <span>·</span>
         <span className="tabular-nums">Duration: {classDoc.expectedDurationMinutes} min</span>
       </div>
+      {!compactDark ? (
+        <div className="pt-2">
+          <ReplayNotesAndChaptersPanel
+            classId={classDoc.id}
+            userId={currentUid}
+            currentTimeSec={
+              rawVideoUrl
+                ? videoTimeSec
+                : dvrMeta?.exists
+                ? Math.max(0, Math.round((dvrCursorTs - dvrMeta.oldestTs) / 1000))
+                : videoTimeSec
+            }
+            onJumpToSecond={(sec) => {
+              if (!rawVideoUrl && dvrMeta?.exists) {
+                const targetTs = Math.min(dvrMeta.newestTs, dvrMeta.oldestTs + sec * 1000);
+                setDvrCursorTs(targetTs);
+                void loadDvrAt(targetTs, dvrPlaying);
+                return;
+              }
+              const vid = document.querySelector('video');
+              if (vid) {
+                try {
+                  vid.currentTime = Math.max(0, sec);
+                  void vid.play().catch(() => {});
+                } catch {}
+              }
+            }}
+          />
+        </div>
+      ) : null}
     </div>
   );
 
@@ -1979,6 +2089,37 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
             </span>
           ) : null}
 
+          {isCacheApiSupported() && Boolean(rawVideoUrl) && (
+            <button
+              type="button"
+              onClick={handleToggleOfflineReplay}
+              disabled={savingOffline}
+              title={savedOffline ? 'Saved offline (click to remove)' : 'Save replay for offline watching'}
+              className={`h-8 px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                savedOffline
+                  ? 'bg-emerald-600 hover:bg-rose-600 text-white'
+                  : 'border border-slate-200 dark:border-slate-700 bg-slate-100/90 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100'
+              }`}
+            >
+              {savingOffline ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span className="tabular-nums">{offlineProgress}%</span>
+                </>
+              ) : savedOffline ? (
+                <>
+                  <Check className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Saved Offline</span>
+                </>
+              ) : (
+                <>
+                  <HardDriveDownload className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Save Offline</span>
+                </>
+              )}
+            </button>
+          )}
+
           {isModerator && Boolean(classDoc.recordingUrl || classDoc.videoUrl) && onDeleteRecording && (
             <button
               type="button"
@@ -2034,7 +2175,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                 classId={classDoc.id}
                 lectureId={classDoc.id}
                 isLive={false}
-                src={classDoc.recordingUrl || classDoc.videoUrl || ''}
+                src={offlineVideoSrc || rawVideoUrl}
                 title={classDoc.title}
                 subtitle={[classDoc.teacherName, classDoc.subjectName, classDoc.chapterTitle].filter(Boolean).join(' · ')}
                 studentInfo={{
@@ -2097,6 +2238,7 @@ export const ReplayClassPage: React.FC<ReplayClassPageProps> = ({
                   ) : null
                 }
                 onCloseFullscreenDrawer={() => setFullscreenDrawerTab(null)}
+                onTimeChange={(sec) => setVideoTimeSec(sec)}
                 onProgressUpdate={(rec) => {
                   setWatchRecord(rec);
                   onWatchProgressUpdated?.(rec);

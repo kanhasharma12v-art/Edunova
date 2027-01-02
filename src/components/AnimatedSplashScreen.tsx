@@ -10,15 +10,49 @@ interface AnimatedSplashScreenProps {
   allowSkip?: boolean;
 }
 
-const INTRO_VIDEO_SRC = '/assets/aistudio/clean_by_devriq_tools_1000105264_49705758.mp4';
+const INTRO_VIDEO_FAST_SRC = '/assets/aistudio/edunova_intro_fast.mp4';
+const INTRO_VIDEO_ORIGINAL_SRC = '/assets/aistudio/clean_by_devriq_tools_1000105264_49705758.mp4';
 const INTRO_POSTER_SRC = '/assets/aistudio/edunova_intro_poster.jpg';
+const SPLASH_CACHE_NAME = 'edunova-splash-media-v1';
+
+const START_TIMEOUT_MS = 6500;
+const STALL_TIMEOUT_MS = 5000;
 
 /**
- * Full-screen responsive intro video splash playing the original uploaded MP4
- * untouched (zero re-encoding, full native sharpness). Adapts cleanly to every
- * screen aspect ratio with an ambient matching backdrop on landscape screens,
- * plays audio automatically (with a gentle one-tap unlock if blocked by the
- * browser's autoplay policy), and shows only a Skip button and progress bar.
+ * Silently warms the Cache API with the splash poster & fast-start MP4 so
+ * repeat sessions play in 0ms straight from local disk without waiting on network.
+ */
+async function warmSplashCache(): Promise<string | null> {
+  if (typeof window === 'undefined' || !('caches' in window)) return null;
+  try {
+    const cache = await caches.open(SPLASH_CACHE_NAME);
+    const cached = await cache.match(INTRO_VIDEO_FAST_SRC);
+    if (cached) {
+      const blob = await cached.blob();
+      if (blob.size > 100_000) {
+        return URL.createObjectURL(blob);
+      }
+    }
+    // Warm in background without blocking playback start
+    void cache.add(INTRO_POSTER_SRC).catch(() => {});
+    void fetch(INTRO_VIDEO_FAST_SRC, { cache: 'force-cache' })
+      .then((res) => {
+        if (res.ok && res.status === 200) {
+          void cache.put(INTRO_VIDEO_FAST_SRC, res.clone()).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  } catch {
+    // Ignore storage/quota errors on private browsing modes
+  }
+  return null;
+}
+
+/**
+ * Full-screen responsive intro video splash using the fast-start streaming MP4
+ * (2.9 MB vs 7.6 MB original, moov atom at byte 28) with Cache API pre-warming,
+ * instant poster backdrop, zero second decoder overhead, and a strict stall
+ * watchdog so no user is ever stuck waiting 1–2 minutes.
  */
 export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
   onComplete,
@@ -27,10 +61,15 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
 }) => {
   const mainVideoRef = useRef<HTMLVideoElement | null>(null);
   const exitCalledRef = useRef(false);
+  const playedOnceRef = useRef(false);
+  const lastProgressAtRef = useRef<number>(Date.now());
+  const objectUrlRef = useRef<string | null>(null);
 
+  const [videoSrc, setVideoSrc] = useState<string>(INTRO_VIDEO_FAST_SRC);
   const [exiting, setExiting] = useState(false);
   const [needsSoundTap, setNeedsSoundTap] = useState(false);
   const [videoReady, setVideoReady] = useState(false);
+  const [usedFallbackSrc, setUsedFallbackSrc] = useState(false);
 
   const handleExit = () => {
     if (exitCalledRef.current || holdOpen || !onComplete) return;
@@ -41,15 +80,37 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
       // ignore
     }
     setExiting(true);
-    window.setTimeout(() => onComplete(), 320);
+    window.setTimeout(() => onComplete(), 280);
   };
 
-  // Attempt unmuted playback immediately; fall back gracefully only if browser blocks autoplay audio
+  // Pre-warm or load directly from Cache API for instant 0ms playback on repeat visits
+  useEffect(() => {
+    let active = true;
+    void warmSplashCache().then((cachedBlobUrl) => {
+      if (!active || !cachedBlobUrl) return;
+      if (!playedOnceRef.current) {
+        objectUrlRef.current = cachedBlobUrl;
+        setVideoSrc(cachedBlobUrl);
+      } else {
+        URL.revokeObjectURL(cachedBlobUrl);
+      }
+    });
+    return () => {
+      active = false;
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  // Attempt playback immediately + strict startup/stall watchdog so it never hangs
   useEffect(() => {
     const vid = mainVideoRef.current;
     if (!vid) return;
 
     let cancelled = false;
+    lastProgressAtRef.current = Date.now();
 
     const startPlayback = async () => {
       vid.volume = 1;
@@ -58,7 +119,7 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
         await vid.play();
         if (!cancelled) setNeedsSoundTap(false);
       } catch {
-        // Browser blocked unmuted autoplay before gesture: play muted smoothly so user isn't stuck on frame 0
+        // Autoplay with audio blocked before gesture: start muted immediately so frame 1 flows
         try {
           vid.muted = true;
           await vid.play();
@@ -70,6 +131,16 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
     };
 
     void startPlayback();
+
+    const watchdog = window.setInterval(() => {
+      if (cancelled || exitCalledRef.current || holdOpen || !onComplete) return;
+      const elapsed = Date.now() - lastProgressAtRef.current;
+      if (!playedOnceRef.current && elapsed > START_TIMEOUT_MS) {
+        handleExit();
+      } else if (playedOnceRef.current && !vid.paused && !vid.ended && elapsed > STALL_TIMEOUT_MS) {
+        handleExit();
+      }
+    }, 1000);
 
     const unlockOnGesture = () => {
       const el = mainVideoRef.current;
@@ -88,13 +159,19 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
 
     return () => {
       cancelled = true;
+      window.clearInterval(watchdog);
       window.removeEventListener('pointerdown', unlockOnGesture);
       window.removeEventListener('keydown', unlockOnGesture);
     };
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [videoSrc, holdOpen]);
 
-  // Safety fallback if video completely fails to load (e.g., offline)
   const handleVideoError = () => {
+    if (!usedFallbackSrc && videoSrc !== INTRO_VIDEO_ORIGINAL_SRC) {
+      setUsedFallbackSrc(true);
+      setVideoSrc(INTRO_VIDEO_ORIGINAL_SRC);
+      return;
+    }
     if (!holdOpen && onComplete) {
       handleExit();
     }
@@ -112,7 +189,7 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
           'radial-gradient(ellipse 80% 70% at 50% 48%, #2e18b5 0%, #160a52 55%, #07041c 100%)',
       }}
     >
-      {/* Instant 0ms ambient backdrop using preloaded poster image (eliminates second 7.6MB video decoder!) */}
+      {/* Instant 0ms ambient backdrop using preloaded poster image */}
       <img
         src={INTRO_POSTER_SRC}
         alt=""
@@ -122,30 +199,42 @@ export const AnimatedSplashScreen: React.FC<AnimatedSplashScreenProps> = ({
         {...({ fetchPriority: 'high' } as React.ImgHTMLAttributes<HTMLImageElement>)}
       />
 
-      {/* Crisp foreground video stage — untouched original quality, zero cropping on any aspect ratio */}
+      {/* Crisp foreground video stage */}
       <div className="relative z-10 w-full h-full flex items-center justify-center">
         <video
           ref={mainVideoRef}
-          src={INTRO_VIDEO_SRC}
+          src={videoSrc}
           poster={INTRO_POSTER_SRC}
           playsInline
           autoPlay
           preload="auto"
-          onCanPlay={() => setVideoReady(true)}
-          onLoadedData={() => setVideoReady(true)}
+          onCanPlay={() => {
+            lastProgressAtRef.current = Date.now();
+            setVideoReady(true);
+          }}
+          onPlaying={() => {
+            playedOnceRef.current = true;
+            lastProgressAtRef.current = Date.now();
+            setVideoReady(true);
+          }}
+          onTimeUpdate={() => {
+            lastProgressAtRef.current = Date.now();
+          }}
+          onLoadedData={() => {
+            lastProgressAtRef.current = Date.now();
+            setVideoReady(true);
+          }}
           onEnded={() => handleExit()}
           onError={handleVideoError}
           className={`w-full h-full object-cover sm:object-contain drop-shadow-[0_24px_60px_rgba(0,0,0,0.58)] transition-opacity duration-200 will-change-transform ${
             videoReady ? 'opacity-100' : 'opacity-95'
           }`}
-          style={{
-            transform: 'translateZ(0)',
-          }}
+          style={{ transform: 'translateZ(0)' }}
           {...({ fetchPriority: 'high' } as React.VideoHTMLAttributes<HTMLVideoElement>)}
         />
       </div>
 
-      {/* Clean Minimal Top Overlay: Brand badge + Skip button ONLY (no progress line) */}
+      {/* Minimal Top Overlay */}
       <div className="pointer-events-none fixed top-0 left-0 right-0 z-20 p-3 sm:p-5 bg-gradient-to-b from-black/45 via-black/15 to-transparent">
         <div className="max-w-5xl w-full mx-auto flex items-center justify-between gap-3">
           <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/38 backdrop-blur-md border border-white/20 text-white shadow-sm">

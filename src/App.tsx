@@ -96,6 +96,10 @@ const DoubtDetailModal = lazy(() =>
 const NotificationsModal = lazy(() =>
   import('./components/NotificationsModal').then((m) => ({ default: m.NotificationsModal }))
 );
+const SharedParentReportView = lazy(() =>
+  import('./components/SharedParentReportView').then((m) => ({ default: m.SharedParentReportView }))
+);
+import { useClassReminders } from './hooks/useClassReminders';
 
 const TAB_PREFETCHERS: Partial<Record<TabType, () => Promise<unknown>>> = {
   live: () => import('./components/LiveClassesView'),
@@ -256,6 +260,7 @@ function MainApp() {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [liveClasses, setLiveClasses] = useState<LiveClass[]>([]);
+  const { activeReminder, dismissReminder } = useClassReminders(liveClasses);
   const [subjectFolders, setSubjectFolders] = useState<SubjectFolder[]>(() => {
     try {
       const raw = localStorage.getItem('edunova_subject_folders_v1');
@@ -620,8 +625,13 @@ function MainApp() {
   // Authoritative Server Sync + Public Live Classes listener (re-runs on sign-in, role switch, or class change)
   useEffect(() => {
     let cancelledSync = false;
+    let doubtsInFlight = false;
+    let libraryInFlight = false;
+    let liveInFlight = false;
 
     const syncDoubtsFromServer = async () => {
+      if (doubtsInFlight || (typeof document !== 'undefined' && document.hidden)) return;
+      doubtsInFlight = true;
       try {
         const res = await fetch('/api/doubts/sync', {
           cache: 'no-store',
@@ -647,10 +657,14 @@ function MainApp() {
         if (Array.isArray(data.doubts) && data.doubts.length > 0) {
           setDoubts((prev) => mergeDoubtsByPrecedence(prev, data.doubts));
         }
-      } catch {}
+      } catch {} finally {
+        doubtsInFlight = false;
+      }
     };
 
     const syncLibraryFromServer = async () => {
+      if (libraryInFlight || (typeof document !== 'undefined' && document.hidden)) return;
+      libraryInFlight = true;
       try {
         const res = await fetch('/api/library/sync', { headers: { Accept: 'application/json' }, cache: 'no-store' });
         const ct = res.headers.get('content-type') || '';
@@ -681,7 +695,9 @@ function MainApp() {
             mergeLibraryById(prev, data.quizzes, 'edunova_quizzes_v1', true)
           );
         }
-      } catch {}
+      } catch {} finally {
+        libraryInFlight = false;
+      }
     };
 
     // Live Classes listener merged with persisted server store & tombstones (prevents resurrection & clears last deleted class)
@@ -721,6 +737,8 @@ function MainApp() {
     };
 
     const syncLiveClassesFromServer = async () => {
+      if (liveInFlight || (typeof document !== 'undefined' && document.hidden)) return;
+      liveInFlight = true;
       try {
         const res = await fetch('/api/live/classes', {
           cache: 'no-store',
@@ -743,7 +761,9 @@ function MainApp() {
         }
         latestSrvLive = Array.isArray(data?.liveClasses) ? data.liveClasses : [];
         setLiveClasses(mergeLiveLists(latestFsLive, latestSrvLive));
-      } catch {}
+      } catch {} finally {
+        liveInFlight = false;
+      }
     };
 
     void syncDoubtsFromServer();
@@ -751,12 +771,12 @@ function MainApp() {
     void syncLiveClassesFromServer();
 
     const stopAutoBackup = startAutomaticBackupLoop();
-    const syncTimer = setInterval(syncDoubtsFromServer, 12000);
-    const libSyncTimer = setInterval(syncLibraryFromServer, 8000);
-    const liveSyncTimer = setInterval(syncLiveClassesFromServer, 8000);
+    const syncTimer = setInterval(syncDoubtsFromServer, 20000);
+    const libSyncTimer = setInterval(syncLibraryFromServer, 20000);
+    const liveSyncTimer = setInterval(syncLiveClassesFromServer, 15000);
 
     const liveUnsub = onSnapshot(
-      collection(db, 'liveClasses'),
+      query(collection(db, 'liveClasses'), limit(250)),
       (snapshot) => {
         const loaded: LiveClass[] = [];
         snapshot.forEach((docSnap) => {
@@ -886,22 +906,21 @@ function MainApp() {
 
     // 2. Solutions listener
     const solUnsub = onSnapshot(
-      collection(db, 'solutions'),
+      query(collection(db, 'solutions'), limit(500)),
       (snapshot) => {
         const loaded: Solution[] = [];
         snapshot.forEach((docSnap) => {
           loaded.push({ id: docSnap.id, ...(docSnap.data() as any) });
         });
-        setSolutions((prev) => {
-          const merged = mergeSolutions(prev, loaded);
-          const solvedIds = new Set(merged.map((s) => s.doubtId));
-          if (solvedIds.size > 0) {
-            setDoubts((curr) =>
-              curr.map((d) => (solvedIds.has(d.id) && d.status !== 'solved' ? { ...d, status: 'solved' } : d))
-            );
-          }
-          return merged;
-        });
+        setSolutions((prev) => mergeSolutions(prev, loaded));
+        const solvedIds = new Set(loaded.map((s) => s.doubtId).filter(Boolean));
+        if (solvedIds.size > 0) {
+          setDoubts((curr) =>
+            curr.some((d) => solvedIds.has(d.id) && d.status !== 'solved')
+              ? curr.map((d) => (solvedIds.has(d.id) && d.status !== 'solved' ? { ...d, status: 'solved' } : d))
+              : curr
+          );
+        }
       },
       () => {}
     );
@@ -925,7 +944,7 @@ function MainApp() {
 
     // 4. Topics listener
     const topicsUnsub = onSnapshot(
-      collection(db, 'topics'),
+      query(collection(db, 'topics'), limit(500)),
       (snapshot) => {
         const loaded: TopicItem[] = [];
         snapshot.forEach((docSnap) => {
@@ -938,7 +957,7 @@ function MainApp() {
 
     // 5. Materials listener (merged so passcode-auth writes or server items are never wiped)
     const materialsUnsub = onSnapshot(
-      collection(db, 'materials'),
+      query(collection(db, 'materials'), limit(500)),
       (snapshot) => {
         const loaded: StudyMaterial[] = [];
         snapshot.forEach((docSnap) => {
@@ -953,7 +972,7 @@ function MainApp() {
 
     // 5b. Quizzes listener
     const quizzesUnsub = onSnapshot(
-      collection(db, 'quizzes'),
+      query(collection(db, 'quizzes'), limit(250)),
       (snapshot) => {
         const loaded: Quiz[] = [];
         snapshot.forEach((docSnap) => {
@@ -986,7 +1005,7 @@ function MainApp() {
 
     // 7. Hierarchical Subject & Chapter Folders listeners (merged with server + local cache)
     const subjFoldersUnsub = onSnapshot(
-      collection(db, 'subjectFolders'),
+      query(collection(db, 'subjectFolders'), limit(200)),
       (snapshot) => {
         const loaded: SubjectFolder[] = [];
         snapshot.forEach((docSnap) => {
@@ -1002,7 +1021,7 @@ function MainApp() {
     );
 
     const chapFoldersUnsub = onSnapshot(
-      collection(db, 'chapterFolders'),
+      query(collection(db, 'chapterFolders'), limit(500)),
       (snapshot) => {
         const loaded: ChapterFolder[] = [];
         snapshot.forEach((docSnap) => {
@@ -1848,6 +1867,10 @@ function MainApp() {
       createdBy: cleanQuiz.createdBy || currentUser?.uid || userProfile?.id || '',
       createdAt: new Date().toISOString(),
     };
+    // AI-generated quizzes stay purely ephemeral (never saved into Subject/Chapter Tests library)
+    if (cleanQuiz.source === 'ai') {
+      return newQuiz;
+    }
     const prevSnapshot = quizzes;
     unrecordLibraryDeleted(newQuiz.id);
     setQuizzes((prev) => {
@@ -2818,6 +2841,9 @@ function MainApp() {
               doubts={scopedDoubtsForRole}
               liveClasses={scopedLiveClassesForRole}
               mistakes={mistakes}
+              quizzes={scopedQuizzesForRole}
+              quizAttempts={quizAttempts}
+              onResolveMistake={handleResolveMistake}
               subjectFoldersCount={scopedSubjectFoldersForRole.length}
               materialsCount={scopedMaterialsForRole.length}
               stats={stats}
@@ -3126,11 +3152,91 @@ function MainApp() {
           </button>
         </div>
       )}
+      {activeReminder && !hideAppChrome && (
+        <div
+          role="status"
+          className="fixed top-16 right-4 z-[125] max-w-sm w-[calc(100%-2rem)] bg-white dark:bg-slate-900 border border-violet-300/80 dark:border-violet-700/70 rounded-2xl shadow-2xl p-4 flex flex-col gap-2.5"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-[10px] font-extrabold uppercase tracking-wider text-violet-600 dark:text-violet-400">
+                Class Reminder · {activeReminder.minutesAway <= 1 ? 'Starting Now' : `In ${activeReminder.minutesAway} min`}
+              </p>
+              <p className="text-sm font-extrabold text-slate-900 dark:text-white truncate mt-0.5">
+                {activeReminder.title}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                {activeReminder.subjectName} · {activeReminder.teacherName}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={dismissReminder}
+              className="text-xs font-bold text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+            >
+              ×
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setPendingJoinLiveClass(activeReminder.liveClass);
+                setCurrentTab('live');
+                dismissReminder();
+              }}
+              className="h-8 px-3.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold cursor-pointer"
+            >
+              Open Class
+            </button>
+            <button
+              type="button"
+              onClick={dismissReminder}
+              className="h-8 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-bold cursor-pointer"
+            >
+              Later
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
 export default function App() {
+  const [sharedReportToken, setSharedReportToken] = useState<string | null>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get('parentReport');
+    } catch {
+      return null;
+    }
+  });
+
+  if (sharedReportToken) {
+    return (
+      <ThemeProvider>
+        <ErrorBoundary>
+          <Suspense fallback={<PageLoader />}>
+            <SharedParentReportView
+              token={sharedReportToken}
+              onExit={() => {
+                try {
+                  const url = new URL(window.location.href);
+                  url.searchParams.delete('parentReport');
+                  window.history.replaceState({}, '', url.toString());
+                } catch {
+                  // ignore
+                }
+                setSharedReportToken(null);
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      </ThemeProvider>
+    );
+  }
+
   return (
     <ThemeProvider>
       <ErrorBoundary>

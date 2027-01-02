@@ -1113,3 +1113,52 @@ html.dark ::-webkit-scrollbar-thumb:hover {
     transform: none;
   }
 }
+
+/* Low-end phone & slow 4G/3G/Save-Data lightweight rendering mode */
+html[data-lite-net="1"] .edunova-canvas {
+  background-image: none !important;
+}
+html[data-lite-net="1"] .glass-panel,
+html[data-lite-net="1"] .glass-bar,
+html[data-lite-net="1"] [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html[data-lite-net="1"] .animate-pulse,
+html[data-lite-net="1"] .animate-bounce,
+html[data-lite-net="1"] .animate-mascot-book-pulse,
+html[data-lite-net="1"] .animate-mascot-sparkle-1,
+html[data-lite-net="1"] .animate-mascot-sparkle-2,
+html[data-lite-net="1"] .animate-mascot-sparkle-3,
+html[data-lite-net="1"] .animate-progress-glow {
+  animation: none !important;
+}
+html[data-lite-net="1"] .card-3d-hover {
+  transition: none !important;
+}
+
+/* Smooth mobile horizontal tab scrolling without scrollbar clutter */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Clean printable PDF report cards & answer keys */
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+  .edunova-canvas {
+    background: #ffffff !important;
+    padding: 0 !important;
+  }
+  .print\:hidden {
+    display: none !important;
+  }
+}
+
+

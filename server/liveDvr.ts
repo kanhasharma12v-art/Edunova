@@ -13,6 +13,7 @@ const QUALITY_PROFILES: Record<string, { width: number; quality: number }> = {
 };
 
 const qualityCache = new Map<string, { buf: Buffer; contentType: string; ts: number }>();
+const qualityInFlight = new Map<string, Promise<{ buffer: Buffer; contentType: string; appliedQuality: string }>>();
 
 export async function resizeFrameForQuality(
   buffer: Buffer,
@@ -25,28 +26,41 @@ export async function resizeFrameForQuality(
   if (!profile) {
     return { buffer, contentType, appliedQuality: 'auto' };
   }
-  if (cacheKey) {
-    const hit = qualityCache.get(`${cacheKey}:${q}`);
-    if (hit && Date.now() - hit.ts < 60_000) {
+  const fullKey = cacheKey ? `${cacheKey}:${q}` : '';
+  if (fullKey) {
+    const hit = qualityCache.get(fullKey);
+    if (hit && Date.now() - hit.ts < 120_000) {
       return { buffer: hit.buf, contentType: hit.contentType, appliedQuality: q };
     }
-  }
-  try {
-    const out = await sharp(buffer)
-      .resize({ width: profile.width, withoutEnlargement: true })
-      .jpeg({ quality: profile.quality, mozjpeg: false })
-      .toBuffer();
-    if (cacheKey) {
-      if (qualityCache.size > 160) {
-        const oldest = qualityCache.keys().next().value;
-        if (oldest) qualityCache.delete(oldest);
-      }
-      qualityCache.set(`${cacheKey}:${q}`, { buf: out, contentType: 'image/jpeg', ts: Date.now() });
+    const pending = qualityInFlight.get(fullKey);
+    if (pending) {
+      return pending;
     }
-    return { buffer: out, contentType: 'image/jpeg', appliedQuality: q };
-  } catch {
-    return { buffer, contentType, appliedQuality: 'auto' };
   }
+  const task = (async () => {
+    try {
+      const out = await sharp(buffer)
+        .resize({ width: profile.width, withoutEnlargement: true })
+        .jpeg({ quality: profile.quality, mozjpeg: false })
+        .toBuffer();
+      if (fullKey) {
+        if (qualityCache.size > 320) {
+          const oldest = qualityCache.keys().next().value;
+          if (oldest) qualityCache.delete(oldest);
+        }
+        qualityCache.set(fullKey, { buf: out, contentType: 'image/jpeg', ts: Date.now() });
+      }
+      return { buffer: out, contentType: 'image/jpeg', appliedQuality: q };
+    } catch {
+      return { buffer, contentType, appliedQuality: 'auto' };
+    } finally {
+      if (fullKey) qualityInFlight.delete(fullKey);
+    }
+  })();
+  if (fullKey) {
+    qualityInFlight.set(fullKey, task);
+  }
+  return task;
 }
 
 export interface DvrFrameEntry {
@@ -137,7 +151,7 @@ export interface LiveDvrOptions {
 }
 
 const GAP_THRESHOLD_MS = 12_000;
-const MIN_FRAME_INTERVAL_MS = 1_500;
+const MIN_FRAME_INTERVAL_MS = 700;
 const MIN_WB_INTERVAL_MS = 450;
 const MAX_EVENTS_PER_CLASS = 1_500;
 const MAX_FRAMES_PER_CLASS = 10_800; // 3 hours @ 1 frame/sec or 6 hours @ 1 frame/2s

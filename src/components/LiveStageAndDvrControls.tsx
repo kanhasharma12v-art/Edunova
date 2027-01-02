@@ -7,7 +7,6 @@ import {
   Volume1,
   Volume2,
   VolumeX,
-  Hand,
   X,
   History,
   BookmarkCheck,
@@ -379,7 +378,6 @@ export interface LiveStudentDockProps {
   resumePromptMs?: number | null;
   teacherAudioMuted: boolean;
   teacherAudioVolume: number;
-  isHandRaised: boolean;
   activeDrawer: string | null;
   chatMinimized: boolean;
   unreadChatCount: number;
@@ -397,7 +395,6 @@ export interface LiveStudentDockProps {
   onVolumeChange?: (volume: number) => void;
   isFullscreen?: boolean;
   onToggleFullscreen?: () => void;
-  onToggleHand: () => void;
   onToggleChat: () => void;
   onToggleDoubts: () => void;
   onTogglePolls: () => void;
@@ -423,7 +420,6 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
   resumePromptMs = null,
   teacherAudioMuted,
   teacherAudioVolume,
-  isHandRaised,
   activeDrawer,
   chatMinimized,
   unreadChatCount,
@@ -441,7 +437,6 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
   onVolumeChange,
   isFullscreen = false,
   onToggleFullscreen,
-  onToggleHand,
   onToggleChat,
   onToggleDoubts,
   onTogglePolls,
@@ -735,22 +730,8 @@ export const LiveStudentDock = React.memo<LiveStudentDockProps>(({
           ) : null}
         </div>
 
-        {/* Right: Hand, Chat, Doubts, Poll, React, Settings, Fullscreen */}
+        {/* Right: Chat, Doubts, Poll, React, Settings, Fullscreen */}
         <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={onToggleHand}
-            aria-label={isHandRaised ? 'Lower hand' : 'Raise hand'}
-            title={isHandRaised ? 'Lower hand' : 'Raise hand'}
-            className={`w-9 h-9 rounded-full flex items-center justify-center active:scale-90 transition-transform cursor-pointer shrink-0 ${
-              isHandRaised
-                ? 'bg-amber-400 text-slate-950 shadow'
-                : 'bg-white/10 hover:bg-white/20 text-white'
-            }`}
-          >
-            <Hand className="w-4 h-4" />
-          </button>
-
           <button
             type="button"
             onClick={onToggleChat}

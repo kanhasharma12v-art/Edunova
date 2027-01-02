@@ -116,6 +116,7 @@ export interface QuizQuestion {
   options: string[];
   correctOption: number; // 0-indexed
   explanation: string;
+  section?: string;
 }
 
 export interface Quiz {
@@ -128,6 +129,16 @@ export interface Quiz {
   category?: 'dpp' | 'test';
   classLevel?: string;
   durationMinutes?: number;
+  availableFrom?: string;
+  availableUntil?: string;
+  maxAttempts?: number;
+  positiveMarks?: number;
+  negativeMarks?: number;
+  gradingLabel?: string;
+  passingPercentage?: number;
+  shuffleQuestions?: boolean;
+  shuffleOptions?: boolean;
+  antiCheatTabWarnings?: boolean;
   source?: 'ai' | 'teacher';
   createdBy?: string;
   attachmentUrl?: string;
@@ -678,8 +689,6 @@ export interface LiveParticipant {
   totalConnectedSeconds: number;
   rejoinCount: number;
   attendanceStatus: 'present' | 'late' | 'rejoined';
-  isHandRaised?: boolean;
-  handRaisedAt?: string | null;
   isMuted?: boolean;
   hasVideo?: boolean;
   isScreenSharing?: boolean;
@@ -687,8 +696,6 @@ export interface LiveParticipant {
   connectionState?: LiveConnectionState;
   isOnline?: boolean;
   removed?: boolean;
-  muteRequestedAt?: string | null;
-  handAcceptedAt?: string | null;
   lastReaction?: {
     id: string;
     emoji: string;

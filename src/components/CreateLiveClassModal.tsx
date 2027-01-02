@@ -493,16 +493,44 @@ export const CreateLiveClassModal: React.FC<CreateLiveClassModalProps> = ({
       setFormError('Please pick a valid image file (PNG, JPG, or WebP) for the class poster.');
       return;
     }
+    if (file.size > 10 * 1024 * 1024) {
+      setFormError('Poster image must be 10 MB or smaller.');
+      return;
+    }
     setUploadingPoster(true);
     setFormError(null);
     try {
-      const formData = new FormData();
-      formData.append('file', file);
-      const token = sessionToken || localStorage.getItem('edunova_session_token') || '';
-      const res = await fetch('/api/upload', {
+      let tok = sessionToken || '';
+      if (!tok) {
+        try {
+          tok = localStorage.getItem('edunova_session_token') || '';
+        } catch {}
+      }
+      const uploadHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (tok) {
+        uploadHeaders.Authorization = `Bearer ${tok}`;
+      } else if (currentUser) {
+        try {
+          const idTok = await currentUser.getIdToken();
+          if (idTok) uploadHeaders.Authorization = `Bearer ${idTok}`;
+        } catch {}
+      }
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not read poster image.'));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch('/api/upload/media', {
         method: 'POST',
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        body: formData,
+        credentials: 'same-origin',
+        headers: uploadHeaders,
+        body: JSON.stringify({
+          fileBase64: dataUrl,
+          fileName: file.name,
+          mimeType: file.type,
+          folder: 'images',
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.url) {

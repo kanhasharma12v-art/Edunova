@@ -26,6 +26,15 @@ export default defineConfig(() => {
           entryFileNames: 'assets/[name]-[hash].js',
           chunkFileNames: 'assets/[name]-[hash].js',
           assetFileNames: 'assets/[name]-[hash].[ext]',
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('livekit')) return 'vendor-livekit';
+            if (id.includes('pdfjs') || id.includes('pdf-lib') || id.includes('jspdf')) return 'vendor-pdf';
+            if (id.includes('firebase')) return 'vendor-firebase';
+            if (id.includes('hls.js')) return 'vendor-hls';
+            if (id.includes('lucide-react')) return 'vendor-icons';
+            return undefined;
+          },
         },
       },
     },

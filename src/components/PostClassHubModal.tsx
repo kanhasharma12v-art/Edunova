@@ -224,7 +224,7 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
     setHubError(null);
     setUploadSuccess(null);
     try {
-      const token =
+      let token =
         sessionToken ||
         (() => {
           try {
@@ -233,6 +233,9 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
             return '';
           }
         })();
+      if (!token && auth.currentUser) {
+        token = await auth.currentUser.getIdToken().catch(() => '');
+      }
       const res = await fetch('/api/upload/media-binary?folder=live_recordings', {
         method: 'POST',
         credentials: 'same-origin',
@@ -261,7 +264,9 @@ export const PostClassHubModal: React.FC<PostClassHubModalProps> = ({
         },
         body: JSON.stringify({
           recordingStatus: 'READY',
+          status: 'AVAILABLE',
           recordingUrl: data.url,
+          videoUrl: data.url,
           title: currentClass.title,
           classLevel: currentClass.classLevel,
           subjectId: currentClass.subjectId,

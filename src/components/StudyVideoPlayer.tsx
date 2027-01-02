@@ -3,6 +3,7 @@ import Hls from 'hls.js';
 import {
   AlertCircle,
   ArrowLeft,
+  Camera,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -33,6 +34,7 @@ import {
   type ReplayAuthContext,
   type WatchProgressRecord,
 } from '../lib/replayClient';
+import { computeLiveCatchupAction, getRecommendedBufferTargets } from '../lib/hybridMediaEngine';
 
 export interface StudyQualitySource {
   label: string;
@@ -258,9 +260,19 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
   const [seekRipple, setSeekRipple] = useState<{ side: 'left' | 'right'; delta: number; key: number } | null>(null);
   const [actionHud, setActionHud] = useState<{ label: string; key: number } | null>(null);
   const [reloadNonce, setReloadNonce] = useState<number>(0);
+  const [videoBrightness, setVideoBrightness] = useState<number>(1);
+  const [isCatchingUp, setIsCatchingUp] = useState<boolean>(false);
+  const catchingUpRef = useRef<boolean>(false);
+  const touchSwipeRef = useRef<{
+    startX: number;
+    startY: number;
+    mode: 'none' | 'volume' | 'brightness';
+    startVal: number;
+  } | null>(null);
 
   const hasHls = isHlsStream(activeSrc);
-  const shouldPreloadAuto = isLive || /\.webm(\?|#|$)/i.test(activeSrc) || /live_recordings|\/recordings\//i.test(activeSrc);
+  // Always preload active media immediately for instant playback start
+  const shouldPreloadAuto = true;
 
   const showActionHud = useCallback((label: string) => {
     if (hudTimerRef.current !== null) window.clearTimeout(hudTimerRef.current);
@@ -343,10 +355,35 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
         const behind = Math.max(0, range.end - rawCurrent);
         const atLive = behind <= LIVE_EDGE_THRESHOLD_SEC;
         if (timeTextRef.current) {
-          timeTextRef.current.textContent = atLive ? 'Live' : formatOffsetBehindLive(behind);
+          timeTextRef.current.textContent = atLive
+            ? 'Live'
+            : catchingUpRef.current
+            ? `Syncing • ${formatOffsetBehindLive(behind)}`
+            : formatOffsetBehindLive(behind);
         }
         if (liveEdgeBtnRef.current) {
           liveEdgeBtnRef.current.setAttribute('data-at-live', atLive ? 'true' : 'false');
+        }
+        // Adaptive live-edge catch-up: gently nudge rate when drifting behind (PW-style)
+        if (!video.paused && !isDraggingRef.current && overrideTimeSec === undefined) {
+          const action = computeLiveCatchupAction(behind);
+          if (action.mode === 'catchup') {
+            if (Math.abs(video.playbackRate - action.targetRate) > 0.01) {
+              video.playbackRate = action.targetRate;
+            }
+            if (!catchingUpRef.current) {
+              catchingUpRef.current = true;
+              setIsCatchingUp(true);
+            }
+          } else if (action.mode === 'live') {
+            if (Math.abs(video.playbackRate - 1.0) > 0.01) {
+              video.playbackRate = 1.0;
+            }
+            if (catchingUpRef.current) {
+              catchingUpRef.current = false;
+              setIsCatchingUp(false);
+            }
+          }
         }
       } else if (timeTextRef.current) {
         timeTextRef.current.textContent = `${formatVideoTime(current)} / ${total > 0 ? formatVideoTime(total) : '--:--'}`;
@@ -578,21 +615,69 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
       });
     };
 
+    let preloadLink: HTMLLinkElement | null = null;
     if (isHlsStream(activeSrc)) {
+      // Hint browser to start fetching the HLS manifest immediately at high priority
+      try {
+        preloadLink = document.createElement('link');
+        preloadLink.rel = 'preload';
+        preloadLink.as = 'fetch';
+        preloadLink.href = activeSrc;
+        if (/^https?:\/\//i.test(activeSrc) && !activeSrc.startsWith(window.location.origin)) {
+          preloadLink.crossOrigin = 'anonymous';
+        }
+        document.head.appendChild(preloadLink);
+      } catch {
+        preloadLink = null;
+      }
       if (Hls.isSupported()) {
-        const hls = new Hls({
-          enableWorker: true,
-          lowLatencyMode: isLive,
-          backBufferLength: 90,
-          maxBufferLength: 30,
-          liveSyncDurationCount: 3,
-          fragLoadingRetryDelay: 800,
-          manifestLoadingRetryDelay: 800,
-        });
+        const targets = getRecommendedBufferTargets(isLive);
+        const hls = new Hls(
+          isLive
+            ? {
+                enableWorker: true,
+                lowLatencyMode: true,
+                startFragPrefetch: true,
+                progressive: true,
+                liveSyncDurationCount: 2,
+                liveMaxLatencyDurationCount: 5,
+                maxLiveSyncPlaybackRate: 1.15,
+                maxBufferLength: targets.maxBufferLength,
+                maxMaxBufferLength: targets.maxMaxBufferLength,
+                backBufferLength: targets.backBufferLength,
+                maxBufferHole: 0.3,
+                abrEwmaFastLive: 2.0,
+                abrEwmaSlowLive: 6.0,
+                abrEwmaDefaultEstimate: targets.abrEwmaDefaultEstimate,
+                manifestLoadingTimeOut: 8000,
+                fragLoadingTimeOut: 10000,
+                fragLoadingRetryDelay: 400,
+                manifestLoadingRetryDelay: 400,
+              }
+            : {
+                enableWorker: true,
+                lowLatencyMode: false,
+                startFragPrefetch: true,
+                progressive: true,
+                maxBufferLength: targets.maxBufferLength,
+                maxMaxBufferLength: targets.maxMaxBufferLength,
+                backBufferLength: targets.backBufferLength,
+                maxBufferHole: 0.5,
+                abrEwmaDefaultEstimate: targets.abrEwmaDefaultEstimate,
+                manifestLoadingTimeOut: 10000,
+                fragLoadingTimeOut: 14000,
+                fragLoadingRetryDelay: 500,
+                manifestLoadingRetryDelay: 500,
+              }
+        );
         hlsRef.current = hls;
 
         hls.loadSource(activeSrc);
         hls.attachMedia(video);
+
+        hls.on(Hls.Events.FRAG_LOADED, () => {
+          retryCountRef.current = 0;
+        });
 
         hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
           if (destroyed) return;
@@ -667,6 +752,11 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
     return () => {
       destroyed = true;
       stopRafLoop();
+      if (preloadLink && preloadLink.parentNode) {
+        try {
+          preloadLink.parentNode.removeChild(preloadLink);
+        } catch {}
+      }
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -981,6 +1071,15 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
     const video = videoRef.current;
     if (!video) return;
     isDraggingRef.current = true;
+    // Pause wasted forward downloads & downscale ABR cap for instant zero-lag scrubbing
+    if (hasHls && hlsRef.current) {
+      try {
+        hlsRef.current.stopLoad();
+        if (selectedQualityId === -1) {
+          hlsRef.current.autoLevelCapping = 1;
+        }
+      } catch {}
+    }
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -1014,12 +1113,36 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
     }
     const info = getTimeFromClientX(e.clientX);
     if (info && videoRef.current) {
+      const prevTime = videoRef.current.currentTime || 0;
+      const isLargeJump = Math.abs(info.timeSec - prevTime) > 10;
       try {
         videoRef.current.currentTime = info.timeSec;
       } catch {
         // ignore
       }
+      if (hasHls && hlsRef.current) {
+        const hls = hlsRef.current;
+        try {
+          const targets = getRecommendedBufferTargets(isLive);
+          // Discard old distant back-buffer segments immediately on large rewind/seek jumps
+          hls.config.backBufferLength = isLargeJump ? 12 : targets.backBufferLength;
+          hls.startLoad(info.timeSec);
+          if (selectedQualityId === -1) {
+            window.setTimeout(() => {
+              if (hlsRef.current === hls && !isDraggingRef.current) {
+                hls.autoLevelCapping = -1;
+                hls.config.backBufferLength = targets.backBufferLength;
+              }
+            }, 1400);
+          }
+        } catch {}
+      }
       paintTimeline(info.timeSec);
+    } else if (hasHls && hlsRef.current) {
+      try {
+        if (selectedQualityId === -1) hlsRef.current.autoLevelCapping = -1;
+        hlsRef.current.startLoad();
+      } catch {}
     }
     hideHoverPreview();
     scheduleAutoHide();
@@ -1083,12 +1206,27 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
       if (e.key === ' ' || key === 'k') {
         e.preventDefault();
         togglePlay();
-      } else if (e.key === 'ArrowLeft') {
+      } else if (e.key === 'ArrowLeft' || key === 'j') {
         e.preventDefault();
         seekBy(-10, 'left');
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         seekBy(10, 'right');
+      } else if (key === 'l') {
+        e.preventDefault();
+        if (isLive) jumpToLiveEdge();
+        else seekBy(10, 'right');
+      } else if (/^[0-9]$/.test(key) && !isLive && videoRef.current) {
+        const video = videoRef.current;
+        const range = getSeekableRange(video, fallbackDurationRef.current);
+        if (range.duration > 0) {
+          e.preventDefault();
+          const pct = Number(key) / 10;
+          video.currentTime = range.start + range.duration * pct;
+          paintTimeline();
+          showActionHud(`${Number(key) * 10}%`);
+          revealControls();
+        }
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         handleVolumeChange((isMutedRef.current ? 0 : volumeRef.current) + 0.05);
@@ -1104,14 +1242,38 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
       } else if (key === 'f') {
         e.preventDefault();
         void toggleFullscreen();
-      } else if (key === 'l' && isLive) {
-        e.preventDefault();
-        jumpToLiveEdge();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isLive, togglePlay, seekBy, handleVolumeChange, toggleMute, toggleFullscreen, jumpToLiveEdge, revealControls]);
+  }, [isLive, togglePlay, seekBy, handleVolumeChange, toggleMute, toggleFullscreen, jumpToLiveEdge, revealControls, paintTimeline, showActionHud]);
+
+  const handleCaptureSnapshot = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight) {
+      showActionHud('Frame not ready');
+      return;
+    }
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/png');
+      const link = document.createElement('a');
+      const safeName = (title || 'lecture').replace(/[^a-z0-9-_]+/gi, '_').slice(0, 40);
+      link.href = dataUrl;
+      link.download = `${safeName}_${Math.round(video.currentTime || 0)}s.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      showActionHud('Snapshot saved');
+    } catch {
+      showActionHud('Snapshot unavailable');
+    }
+  }, [title, showActionHud]);
 
   const VolumeIcon = isMuted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
   const activeQualityLabel = qualities.find((q) => q.id === selectedQualityId)?.label || 'Auto';
@@ -1142,6 +1304,39 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
             scheduleAutoHide();
           }
         }}
+        onTouchStart={(e) => {
+          if (isLockedRef.current || e.touches.length !== 1) return;
+          const t = e.touches[0];
+          const rect = e.currentTarget.getBoundingClientRect();
+          const isRight = t.clientX - rect.left > rect.width * 0.5;
+          touchSwipeRef.current = {
+            startX: t.clientX,
+            startY: t.clientY,
+            mode: isRight ? 'volume' : 'brightness',
+            startVal: isRight ? (isMutedRef.current ? 0 : volumeRef.current) : videoBrightness,
+          };
+        }}
+        onTouchMove={(e) => {
+          const sw = touchSwipeRef.current;
+          if (!sw || isLockedRef.current || e.touches.length !== 1) return;
+          const t = e.touches[0];
+          const dy = sw.startY - t.clientY;
+          const dx = Math.abs(t.clientX - sw.startX);
+          if (Math.abs(dy) < 14 || dx > Math.abs(dy)) return;
+          const delta = dy / 180;
+          if (sw.mode === 'volume') {
+            const nextVol = Math.max(0, Math.min(1, sw.startVal + delta));
+            handleVolumeChange(nextVol);
+            showActionHud(`Volume ${Math.round(nextVol * 100)}%`);
+          } else {
+            const nextB = Math.max(0.45, Math.min(1.5, sw.startVal + delta));
+            setVideoBrightness(nextB);
+            showActionHud(`Brightness ${Math.round(nextB * 100)}%`);
+          }
+        }}
+        onTouchEnd={() => {
+          touchSwipeRef.current = null;
+        }}
         className={`relative flex-1 min-w-0 h-full bg-black overflow-hidden ${
           !chromeShown && isPlaying && !isLocked ? 'cursor-none' : 'cursor-pointer'
         }`}
@@ -1150,7 +1345,14 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
           ref={videoRef}
           poster={poster}
           playsInline
+          crossOrigin={
+            typeof window !== 'undefined' &&
+            (activeSrc.startsWith('/') || activeSrc.startsWith(window.location.origin))
+              ? 'anonymous'
+              : undefined
+          }
           preload={shouldPreloadAuto ? 'auto' : 'metadata'}
+          style={videoBrightness !== 1 ? { filter: `brightness(${videoBrightness})` } : undefined}
           className="w-full h-full object-contain bg-black"
           onLoadedMetadata={() => {
             const pending = pendingSeekRef.current;
@@ -1410,7 +1612,7 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
                 <p className="text-xs sm:text-sm font-semibold truncate leading-tight drop-shadow">{title}</p>
                 {isLive && (
                   <span className="px-1.5 py-0.5 rounded bg-rose-600 text-[9px] font-bold uppercase tracking-wider text-white shrink-0">
-                    Live
+                    {isCatchingUp ? 'Syncing' : 'Live'}
                   </span>
                 )}
               </div>
@@ -1419,6 +1621,15 @@ export const StudyVideoPlayer: React.FC<StudyVideoPlayerProps> = ({
           </div>
 
           <div className="flex items-center gap-1 shrink-0 text-white relative">
+            <button
+              type="button"
+              onClick={handleCaptureSnapshot}
+              aria-label="Save board frame snapshot"
+              title="Save Frame Snapshot (PNG)"
+              className="w-9 h-9 rounded-xl bg-black/40 backdrop-blur-md border border-white/10 hover:bg-white/15 inline-flex items-center justify-center cursor-pointer transition-colors"
+            >
+              <Camera className="w-4 h-4 shrink-0" />
+            </button>
             <button
               type="button"
               onClick={() => {

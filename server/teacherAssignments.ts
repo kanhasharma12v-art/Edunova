@@ -363,6 +363,7 @@ export interface TeacherAssignmentService {
     assignments: TeacherAssignment[];
     permissionVersion: number;
   };
+  findActiveTeacherByEmail: (email: string) => { id: string; name: string } | null;
   hasMatchingCode: (rawCode: string) => boolean;
   verifyTeacherCodeForLogin: (rawCode: string, ip?: string) => TeacherUnifiedVerifyResult;
   purgeFullyDeletedDoubts: (maxAgeMs?: number) => { purgedDoubts: number; purgedSolutions: number };
@@ -428,12 +429,15 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
   let store: AssignmentStoreSchema = loadStore();
 
   function saveStore(): void {
+    const tmp = `${storePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
     try {
       store.updatedAt = new Date().toISOString();
-      const tmp = `${storePath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+      fs.writeFileSync(tmp, JSON.stringify(store), 'utf8');
       fs.renameSync(tmp, storePath);
     } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {}
       console.error('Failed to persist teacher assignments store:', err);
     }
   }
@@ -2601,11 +2605,26 @@ export function registerTeacherAssignmentSystem(deps: RegisterTeacherAssignmentD
     };
   }
 
+  function findActiveTeacherByEmail(email: string): { id: string; name: string } | null {
+    const clean = String(email || '').trim().toLowerCase();
+    if (!clean) return null;
+    const now = Date.now();
+    const match = store.assignments.find((a) => {
+      if (a.teacherEmail.toLowerCase() !== clean) return false;
+      if (a.status !== 'active') return false;
+      if (a.expiresAt && new Date(a.expiresAt).getTime() < now) return false;
+      return true;
+    });
+    if (!match) return null;
+    return { id: match.teacherId, name: match.teacherName };
+  }
+
   return {
     enforceTeacherClassSchedule,
     recordClassScheduledAudit,
     getActiveAssignmentsForTeacher,
     getTeacherPermissionSnapshot,
+    findActiveTeacherByEmail,
     hasMatchingCode,
     verifyTeacherCodeForLogin,
     purgeFullyDeletedDoubts,

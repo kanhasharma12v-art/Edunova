@@ -411,10 +411,14 @@ export const UploadRecordingModal: React.FC<UploadRecordingModalProps> = ({
       // Sync recording metadata to Firestore cloud for instant cross-device visibility
       if (currentUser) {
         try {
-          await setDoc(doc(db, 'liveClasses', created.id), {
-            ...created,
-            updatedAt: nowIso,
-          });
+          const cleanPayload = Object.fromEntries(
+            Object.entries({
+              ...created,
+              videoUrl: created.recordingUrl,
+              updatedAt: nowIso,
+            }).filter(([, v]) => v !== undefined)
+          );
+          await setDoc(doc(db, 'liveClasses', created.id), cleanPayload, { merge: true });
         } catch {
           // Server storage already saved the recording permanently
         }

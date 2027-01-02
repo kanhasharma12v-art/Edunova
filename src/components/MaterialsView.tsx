@@ -41,11 +41,22 @@ import {
 } from '../types';
 import { humanizeAIText } from '../lib/humanizeText';
 import { convertImageFileToWebP } from '../lib/imageOptimizer';
-import { CellViewer3D } from './CellViewer3D';
-import { PdfViewerPage } from './PdfViewerPage';
-import { CreateCustomTestModal } from './CreateCustomTestModal';
-import { TestRunnerPage, TestCompletionResult } from './TestRunnerPage';
-import { ReplayClassPage } from './ReplayClassPage';
+import type { TestCompletionResult } from './TestRunnerPage';
+const CellViewer3D = React.lazy(() =>
+  import('./CellViewer3D').then((m) => ({ default: m.CellViewer3D }))
+);
+const PdfViewerPage = React.lazy(() =>
+  import('./PdfViewerPage').then((m) => ({ default: m.PdfViewerPage }))
+);
+const CreateCustomTestModal = React.lazy(() =>
+  import('./CreateCustomTestModal').then((m) => ({ default: m.CreateCustomTestModal }))
+);
+const TestRunnerPage = React.lazy(() =>
+  import('./TestRunnerPage').then((m) => ({ default: m.TestRunnerPage }))
+);
+const ReplayClassPage = React.lazy(() =>
+  import('./ReplayClassPage').then((m) => ({ default: m.ReplayClassPage }))
+);
 import {
   LectureCard,
   QuizResultModal,
@@ -58,6 +69,8 @@ import {
   type QuizDraftRecord,
   type WatchProgressRecord,
 } from '../lib/replayClient';
+import { getTestAccessStatus } from '../lib/testAvailability';
+import { recordEngagementEvent } from '../lib/engagementClient';
 import { useAuth } from '../context/AuthContext';
 import { useDebounce } from '../hooks/useDebounce';
 import { matchesStudentClass } from '../lib/constants';
@@ -347,6 +360,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
     const validSubjectIds = new Set(mergedSubjectFolders.map((f) => f.id));
     const q = normalizeKey(debouncedSearch);
     return quizzes.filter((quiz) => {
+      if (quiz.source === 'ai') return false;
       if (quiz.subjectFolderId && validSubjectIds.has(quiz.subjectFolderId)) return false;
       if (!quiz.subjectFolderId && mergedSubjectFolders.some((f) => matchesSubject(quiz.subject, f))) return false;
       if (!isClassVisible(quiz.classLevel ? [quiz.classLevel] : [], effectiveClassFilter, !isTeacher)) return false;
@@ -406,6 +420,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
     });
 
     const chQuizzes = quizzes.filter((q) => {
+      if (q.source === 'ai') return false;
       if (q.chapterFolderId) return q.chapterFolderId === chapter.id;
       const subjOk =
         q.subjectFolderId === folder.id || (!q.subjectFolderId && matchesSubject(q.subject, folder));
@@ -960,56 +975,76 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
         });
       }
     }
+    if (currentUid) {
+      const pct = result.total > 0 ? Math.round((result.score / result.total) * 100) : 0;
+      void recordEngagementEvent({
+        userId: currentUid,
+        userName: userProfile?.displayName || currentUser?.displayName || 'Student',
+        type: 'test_complete',
+        label: `Completed ${runningQuiz.title} (${pct}%)`,
+        xpDelta: 50 + Math.round(pct / 5),
+        minutesDelta: Math.max(2, runningQuiz.durationMinutes || 10),
+        refId: `${runningQuiz.id}:${Date.now()}`,
+      });
+    }
   };
 
   // ================= Full-Screen Overlays =================
   if (viewingPdf && viewingPdf.fileUrl) {
     return (
-      <PdfViewerPage
-        url={viewingPdf.fileUrl}
-        title={viewingPdf.title}
-        subtitle={`${viewingPdf.subject} · ${viewingPdf.chapter}`}
-        fileName={viewingPdf.fileName}
-        onClose={() => setViewingPdf(null)}
-      />
+      <React.Suspense fallback={<div className="fixed inset-0 bg-slate-950 flex items-center justify-center text-white text-xs font-semibold">Loading PDF viewer...</div>}>
+        <PdfViewerPage
+          url={viewingPdf.fileUrl}
+          title={viewingPdf.title}
+          subtitle={`${viewingPdf.subject} · ${viewingPdf.chapter}`}
+          fileName={viewingPdf.fileName}
+          onClose={() => setViewingPdf(null)}
+        />
+      </React.Suspense>
     );
   }
 
   if (runningQuiz) {
     return (
-      <TestRunnerPage
-        quiz={runningQuiz}
-        initialAnswers={quizDrafts[runningQuiz.id]?.answers}
-        initialIndex={quizDrafts[runningQuiz.id]?.currentIndex}
-        onDraftChange={
-          onSaveQuizDraft
-            ? (answers, idx) => onSaveQuizDraft(runningQuiz.id, answers, idx)
-            : undefined
-        }
-        onClose={() => setRunningQuiz(null)}
-        onComplete={handleTestComplete}
-      />
+      <React.Suspense fallback={<div className="fixed inset-0 bg-white dark:bg-slate-950 flex items-center justify-center text-xs font-semibold text-slate-500">Loading test...</div>}>
+        <TestRunnerPage
+          quiz={runningQuiz}
+          initialAnswers={quizDrafts[runningQuiz.id]?.answers}
+          initialIndex={quizDrafts[runningQuiz.id]?.currentIndex}
+          onDraftChange={
+            onSaveQuizDraft
+              ? (answers, idx) => onSaveQuizDraft(runningQuiz.id, answers, idx)
+              : undefined
+          }
+          onClose={() => setRunningQuiz(null)}
+          onComplete={handleTestComplete}
+          userId={currentUid || undefined}
+          userName={userProfile?.displayName || currentUser?.displayName || 'Student'}
+        />
+      </React.Suspense>
     );
   }
 
   if (selectedReplayClass) {
     const matchedQuiz = matchAssignedQuiz(selectedReplayClass, quizzes);
     return (
-      <ReplayClassPage
-        liveClass={selectedReplayClass}
-        relatedMaterials={matchLectureMaterials(selectedReplayClass, materials)}
-        assignedQuiz={matchedQuiz}
-        quizAttempts={matchedQuiz ? quizAttempts.filter((a) => a.quizId === matchedQuiz.id) : []}
-        quizDraft={matchedQuiz ? quizDrafts[matchedQuiz.id] || null : null}
-        onStartQuiz={(quiz) => setRunningQuiz(quiz)}
-        onViewQuizResult={(quiz) => setResultQuiz(quiz)}
-        onOpenMaterial={(mat) => {
-          if (mat.fileUrl) setViewingPdf(mat);
-          else setViewingLegacyMaterial(mat);
-        }}
-        onWatchProgressUpdated={handleWatchProgressUpdated}
-        onClose={() => setSelectedReplayClass(null)}
-      />
+      <React.Suspense fallback={<div className="fixed inset-0 bg-slate-950 flex items-center justify-center text-white text-xs font-semibold">Loading lecture replay...</div>}>
+        <ReplayClassPage
+          liveClass={selectedReplayClass}
+          relatedMaterials={matchLectureMaterials(selectedReplayClass, materials)}
+          assignedQuiz={matchedQuiz}
+          quizAttempts={matchedQuiz ? quizAttempts.filter((a) => a.quizId === matchedQuiz.id) : []}
+          quizDraft={matchedQuiz ? quizDrafts[matchedQuiz.id] || null : null}
+          onStartQuiz={(quiz) => setRunningQuiz(quiz)}
+          onViewQuizResult={(quiz) => setResultQuiz(quiz)}
+          onOpenMaterial={(mat) => {
+            if (mat.fileUrl) setViewingPdf(mat);
+            else setViewingLegacyMaterial(mat);
+          }}
+          onWatchProgressUpdated={handleWatchProgressUpdated}
+          onClose={() => setSelectedReplayClass(null)}
+        />
+      </React.Suspense>
     );
   }
 
@@ -1053,7 +1088,9 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
         <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6">
           <div className="max-w-3xl mx-auto space-y-5">
             {viewingLegacyMaterial.type === '3d-model' ? (
-              <CellViewer3D />
+              <React.Suspense fallback={<div className="p-8 text-center text-xs text-slate-500">Loading 3D viewer...</div>}>
+                <CellViewer3D />
+              </React.Suspense>
             ) : (
               <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm">
                 <div className="prose prose-slate dark:prose-invert max-w-none whitespace-pre-wrap text-sm sm:text-[15px] leading-relaxed">
@@ -1193,53 +1230,91 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   };
 
   // Helper to render a Quiz / Test card
-  const renderQuizCard = (quiz: Quiz) => (
-    <div
-      key={quiz.id}
-      className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:border-indigo-300 dark:hover:border-indigo-700/70 transition-colors"
-    >
-      <div className="flex items-start gap-3.5 min-w-0">
-        <div className="w-11 h-11 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
-          <ClipboardList className="w-5 h-5" />
+  const renderQuizCard = (quiz: Quiz) => {
+    const access = getTestAccessStatus(quiz, quizAttempts, currentUid || userProfile?.id, Date.now(), isTeacher);
+    return (
+      <div
+        key={quiz.id}
+        className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:border-indigo-300 dark:hover:border-indigo-700/70 transition-colors"
+      >
+        <div className="flex items-start gap-3.5 min-w-0">
+          <div className="w-11 h-11 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+            <ClipboardList className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <h3 className="text-sm sm:text-[15px] font-bold text-slate-900 dark:text-white truncate">
+              {quiz.title}
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-1">
+              <span className="tabular-nums">{quiz.questions?.length || 0} questions</span>
+              <span>·</span>
+              <span className="inline-flex items-center gap-1 tabular-nums">
+                <Clock className="w-3 h-3" />
+                {quiz.durationMinutes || 15} min
+              </span>
+              <span>·</span>
+              <span>{quiz.source === 'teacher' ? 'Faculty' : 'Practice'}</span>
+              {(quiz.availableFrom || quiz.availableUntil || quiz.maxAttempts) && (
+                <span
+                  className={`ml-1 px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                    access.status === 'open'
+                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                      : access.status === 'upcoming'
+                        ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
+                        : 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
+                  }`}
+                >
+                  {access.badgeLabel}
+                </span>
+              )}
+            </p>
+            {(quiz.availableFrom || quiz.availableUntil || quiz.maxAttempts) && (
+              <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1">{access.detail}</p>
+            )}
+          </div>
         </div>
-        <div className="min-w-0">
-          <h3 className="text-sm sm:text-[15px] font-bold text-slate-900 dark:text-white truncate">
-            {quiz.title}
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
-            <span className="tabular-nums">{quiz.questions?.length || 0} questions</span>
-            <span>·</span>
-            <span className="inline-flex items-center gap-1 tabular-nums">
-              <Clock className="w-3 h-3" />
-              {quiz.durationMinutes || 15} min
-            </span>
-            <span>·</span>
-            <span>{quiz.source === 'teacher' ? 'Faculty' : 'Practice'}</span>
-          </p>
-        </div>
-      </div>
-      <div className="flex items-center gap-2 shrink-0">
-        <button
-          type="button"
-          onClick={() => setRunningQuiz(quiz)}
-          className="h-9 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <Play className="w-3.5 h-3.5" />
-          <span>Start</span>
-        </button>
-        {isTeacher && onDeleteQuiz && (
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setConfirmDelete({ kind: 'quiz', id: quiz.id, label: quiz.title })}
-            className="h-9 w-9 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center justify-center cursor-pointer shrink-0"
-            title="Delete Test"
+            disabled={!access.allowed}
+            onClick={() => {
+              if (!access.allowed) {
+                showToast(access.detail, 'error');
+                return;
+              }
+              setRunningQuiz(quiz);
+            }}
+            className={`h-9 px-4 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+              access.allowed
+                ? 'bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer'
+                : 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+            }`}
           >
-            <Trash2 className="w-3.5 h-3.5" />
+            <Play className="w-3.5 h-3.5" />
+            <span>
+              {access.allowed
+                ? 'Start'
+                : access.status === 'upcoming'
+                  ? 'Upcoming'
+                  : access.status === 'expired'
+                    ? 'Closed'
+                    : 'Limit Reached'}
+            </span>
           </button>
-        )}
+          {isTeacher && onDeleteQuiz && (
+            <button
+              type="button"
+              onClick={() => setConfirmDelete({ kind: 'quiz', id: quiz.id, label: quiz.title })}
+              className="h-9 w-9 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center justify-center cursor-pointer shrink-0"
+              title="Delete Test"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   // ================= Level 3: Full-Screen Chapter Workspace =================
   if (selectedSubjectFolder && selectedChapterFolder) {
@@ -1578,28 +1653,30 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
           />
         )}
         {customTestCategory && onSaveQuiz && (
-          <CreateCustomTestModal
-            isOpen={Boolean(customTestCategory)}
-            onClose={() => setCustomTestCategory(null)}
-            onSaveQuiz={onSaveQuiz}
-            defaultSubject={selectedSubjectFolder.name}
-            defaultChapter={selectedChapterFolder.name}
-            defaultSubjectFolderId={
-              selectedSubjectFolder.id.startsWith('virtual-subj-')
-                ? undefined
-                : selectedSubjectFolder.id
-            }
-            defaultChapterFolderId={
-              selectedChapterFolder.id.startsWith('virtual-chap-')
-                ? undefined
-                : selectedChapterFolder.id
-            }
-            defaultCategory={customTestCategory}
-            defaultClassLevel={
-              selectedSubjectFolder.classLevels?.[0] || studentGrade
-            }
-            createdBy={userProfile?.displayName || 'Faculty'}
-          />
+          <React.Suspense fallback={null}>
+            <CreateCustomTestModal
+              isOpen={Boolean(customTestCategory)}
+              onClose={() => setCustomTestCategory(null)}
+              onSaveQuiz={onSaveQuiz}
+              defaultSubject={selectedSubjectFolder.name}
+              defaultChapter={selectedChapterFolder.name}
+              defaultSubjectFolderId={
+                selectedSubjectFolder.id.startsWith('virtual-subj-')
+                  ? undefined
+                  : selectedSubjectFolder.id
+              }
+              defaultChapterFolderId={
+                selectedChapterFolder.id.startsWith('virtual-chap-')
+                  ? undefined
+                  : selectedChapterFolder.id
+              }
+              defaultCategory={customTestCategory}
+              defaultClassLevel={
+                selectedSubjectFolder.classLevels?.[0] || studentGrade
+              }
+              createdBy={userProfile?.displayName || 'Faculty'}
+            />
+          </React.Suspense>
         )}
       </div>
     );
@@ -2469,27 +2546,46 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
             Other Saved Quizzes & Tests
           </h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {unassignedQuizzes.map((quiz) => (
-              <div
-                key={quiz.id}
-                className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-center justify-between gap-3"
-              >
-                <div className="min-w-0">
-                  <h3 className="text-sm font-bold text-slate-900 dark:text-white truncate">{quiz.title}</h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                    {quiz.subject} · {quiz.chapter} · {quiz.questions.length} Qs
-                    {quiz.classLevel ? ` · ${quiz.classLevel}` : ''}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setRunningQuiz(quiz)}
-                  className="shrink-0 px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer"
+            {unassignedQuizzes.map((quiz) => {
+              const access = getTestAccessStatus(quiz, quizAttempts, currentUid || userProfile?.id, Date.now(), isTeacher);
+              return (
+                <div
+                  key={quiz.id}
+                  className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex items-center justify-between gap-3"
                 >
-                  Start
-                </button>
-              </div>
-            ))}
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white truncate">{quiz.title}</h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                      {quiz.subject} · {quiz.chapter} · {quiz.questions.length} Qs
+                      {quiz.classLevel ? ` · ${quiz.classLevel}` : ''}
+                    </p>
+                    {(quiz.availableFrom || quiz.availableUntil || quiz.maxAttempts) && (
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold mt-0.5 truncate">
+                        {access.badgeLabel}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!access.allowed}
+                    onClick={() => {
+                      if (!access.allowed) {
+                        showToast(access.detail, 'error');
+                        return;
+                      }
+                      setRunningQuiz(quiz);
+                    }}
+                    className={`shrink-0 px-3.5 py-2 rounded-xl text-xs font-bold ${
+                      access.allowed
+                        ? 'bg-blue-600 hover:bg-blue-700 text-white cursor-pointer'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-500 cursor-not-allowed'
+                    }`}
+                  >
+                    {access.allowed ? 'Start' : access.status === 'upcoming' ? 'Upcoming' : access.status === 'expired' ? 'Closed' : 'Limit'}
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </section>
       )}

@@ -125,7 +125,21 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
     }
   };
 
+  const pickSupportedRecorderMimeType = (): string | undefined => {
+    if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+      return undefined;
+    }
+    const candidates = [
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm',
+      'video/mp4',
+    ];
+    return candidates.find((mime) => MediaRecorder.isTypeSupported(mime));
+  };
+
   const generateDemoVideo = async () => {
+    let interval: ReturnType<typeof setInterval> | null = null;
     try {
       setErrorMessage(null);
       const canvas = document.createElement('canvas');
@@ -135,7 +149,10 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
       if (!ctx) return;
 
       const stream = canvas.captureStream(25);
-      const recorder = new MediaRecorder(stream, { mimeType: 'video/webm' });
+      const preferredMime = pickSupportedRecorderMimeType();
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
       const chunks: Blob[] = [];
 
       recorder.ondataavailable = (e) => {
@@ -143,7 +160,7 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
       };
 
       let frame = 0;
-      const interval = setInterval(() => {
+      interval = setInterval(() => {
         frame++;
         ctx.fillStyle = '#0f172a';
         ctx.fillRect(0, 0, 640, 360);
@@ -168,11 +185,15 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
       recorder.start();
       await new Promise((r) => setTimeout(r, 1200));
       recorder.stop();
-      clearInterval(interval);
+      if (interval) {
+        clearInterval(interval);
+        interval = null;
+      }
 
       await new Promise<void>((r) => {
         recorder.onstop = () => {
-          const blob = new Blob(chunks, { type: 'video/webm' });
+          const blobType = recorder.mimeType || preferredMime || 'video/webm';
+          const blob = new Blob(chunks, { type: blobType });
           setVideoBlob(blob);
           const previewUrl = URL.createObjectURL(blob);
           setVideoPreviewUrl(previewUrl);
@@ -181,17 +202,20 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
       });
     } catch (err: any) {
       console.warn('Simulated video generation notice:', err);
+      setErrorMessage('Video demo recording is not supported in this browser. You can upload a video file instead.');
+    } finally {
+      if (interval) clearInterval(interval);
     }
   };
 
   const startRecording = () => {
     if (!mediaStreamRef.current) return;
     recordedChunksRef.current = [];
-    const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
-      ? 'video/webm;codecs=vp9,opus'
-      : 'video/webm';
+    const preferredMime = pickSupportedRecorderMimeType();
     try {
-      const recorder = new MediaRecorder(mediaStreamRef.current, { mimeType });
+      const recorder = preferredMime
+        ? new MediaRecorder(mediaStreamRef.current, { mimeType: preferredMime })
+        : new MediaRecorder(mediaStreamRef.current);
       mediaRecorderRef.current = recorder;
       recorder.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) {
@@ -199,7 +223,8 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
         }
       };
       recorder.onstop = () => {
-        const fullBlob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
+        const blobType = recorder.mimeType || preferredMime || 'video/webm';
+        const fullBlob = new Blob(recordedChunksRef.current, { type: blobType });
         setVideoBlob(fullBlob);
         const previewUrl = URL.createObjectURL(fullBlob);
         setVideoPreviewUrl(previewUrl);
@@ -266,16 +291,22 @@ export const TeacherSolutionModal: React.FC<TeacherSolutionModalProps> = ({
     try {
       setIsSubmitting(true);
       setErrorMessage(null);
-      let finalVideoUrl: string | null = videoPreviewUrl;
+      let finalVideoUrl: string | null =
+        videoPreviewUrl && !videoPreviewUrl.startsWith('blob:') ? videoPreviewUrl : null;
 
       if (videoBlob) {
-        const path = `teacher-videos/${userProfile?.id || 'teacher'}_${doubt.id}_${Date.now()}.webm`;
+        const ext = videoBlob.type?.includes('mp4') ? 'mp4' : 'webm';
+        const path = `teacher-videos/${userProfile?.id || 'teacher'}_${doubt.id}_${Date.now()}.${ext}`;
         try {
           finalVideoUrl = await uploadMedia(videoBlob, path, (progress) => {
             setUploadProgress(progress);
           });
-        } catch (uploadErr) {
-          console.warn('Video upload notice, proceeding with text:', uploadErr);
+        } catch (uploadErr: any) {
+          console.error('Video upload failed:', uploadErr);
+          setErrorMessage(
+            uploadErr?.message || 'Video upload failed. Please retry or remove the video before publishing.'
+          );
+          return;
         }
       }
 

@@ -21,6 +21,7 @@ import {
   RoomEvent,
   Track,
   VideoPresets,
+  VideoQuality,
   type LocalVideoTrack,
   type RemoteParticipant,
   type RemoteTrack,
@@ -820,7 +821,9 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
 
       pc = new RTCPeerConnection({
         iceServers: DEFAULT_ICE_SERVERS,
-        iceCandidatePoolSize: 4,
+        iceCandidatePoolSize: 10,
+        bundlePolicy: 'max-bundle',
+        rtcpMuxPolicy: 'require',
       });
       peerConnectionsRef.current.set(peerId, pc);
 
@@ -850,8 +853,41 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
         pc.addTrack(activeAudio, attachStream);
       }
       if (activeVideo) {
+        try {
+          activeVideo.contentHint = activeScreenVideo ? 'detail' : 'motion';
+        } catch {}
         attachStream.addTrack(activeVideo);
-        pc.addTrack(activeVideo, attachStream);
+        let videoSender: RTCRtpSender | null = null;
+        try {
+          if (typeof pc.addTransceiver === 'function' && !activeScreenVideo) {
+            // True 3-layer WebRTC simulcast ABR for smooth adaptation on slow student networks
+            const transceiver = pc.addTransceiver(activeVideo, {
+              direction: 'sendrecv',
+              streams: [attachStream],
+              sendEncodings: [
+                { rid: 'low', maxBitrate: 150_000, scaleResolutionDownBy: 4, maxFramerate: 15 },
+                { rid: 'mid', maxBitrate: 500_000, scaleResolutionDownBy: 2, maxFramerate: 24 },
+                { rid: 'high', maxBitrate: 1_500_000, scaleResolutionDownBy: 1, maxFramerate: 30 },
+              ],
+            });
+            videoSender = transceiver.sender;
+          } else {
+            videoSender = pc.addTrack(activeVideo, attachStream);
+          }
+        } catch {
+          videoSender = pc.addTrack(activeVideo, attachStream);
+        }
+        if (videoSender) {
+          try {
+            const params = videoSender.getParameters();
+            if (params) {
+              (params as any).degradationPreference = activeScreenVideo
+                ? 'maintain-resolution'
+                : 'maintain-framerate';
+              void videoSender.setParameters(params).catch(() => {});
+            }
+          } catch {}
+        }
       }
 
       pc.onicecandidate = (event) => {
@@ -861,6 +897,19 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
       };
 
       pc.ontrack = (event) => {
+        // Low-latency jitter buffer & playout delay tuning for razor-tight A/V lip sync
+        try {
+          const receiver = event.receiver as any;
+          if (receiver) {
+            const isAudio = event.track.kind === 'audio';
+            if ('playoutDelayHint' in receiver) {
+              receiver.playoutDelayHint = isAudio ? 0.04 : 0.08;
+            }
+            if ('jitterBufferTarget' in receiver) {
+              receiver.jitterBufferTarget = isAudio ? 40 : 80;
+            }
+          }
+        } catch {}
         const current = remotePeersMapRef.current.get(peerId) || {
           userId: peerId,
           userName: peerMeta?.userName || 'Participant',
@@ -1511,7 +1560,7 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
         }
       }
 
-      // Forward classroom events (reactions, remove_participant, hand_raise, hand_response)
+      // Forward classroom events (reactions, remove_participant)
       onSignalEventRef.current?.(signal);
     };
 
@@ -1650,8 +1699,10 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
             },
             publishDefaults: {
               simulcast: true,
+              videoCodec: 'vp8',
               dtx: true,
-              red: false,
+              red: true,
+              degradationPreference: 'maintain-framerate',
               audioPreset: { maxBitrate: 64_000 },
               videoSimulcastLayers: [VideoPresets.h180, VideoPresets.h360, VideoPresets.h720],
             },
@@ -1694,6 +1745,19 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
                 readyState: track.mediaStreamTrack?.readyState,
                 canPlaybackAudio: room.canPlaybackAudio,
               });
+              // Low-latency playout & jitter buffer tuning on subscribed LiveKit media receivers
+              try {
+                const receiver = (track as any).receiver;
+                if (receiver) {
+                  const isAudio = track.kind === Track.Kind.Audio;
+                  if ('playoutDelayHint' in receiver) {
+                    receiver.playoutDelayHint = isAudio ? 0.04 : 0.08;
+                  }
+                  if ('jitterBufferTarget' in receiver) {
+                    receiver.jitterBufferTarget = isAudio ? 40 : 80;
+                  }
+                }
+              } catch {}
               if (track.kind === Track.Kind.Audio && !useRoomAudioRenderer) {
                 attachLkAudioTrack(track, publication.trackSid, room);
               }
@@ -1767,6 +1831,24 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
             connStateRef.current = effective;
             setConnectionState(effective);
             setConnectionStats((prev) => ({ ...prev, state: effective }));
+            // Dynamic subscriber simulcast ABR: step down video layer on slow networks when quality is Auto
+            if (qualityRef.current === 'auto') {
+              const targetLayer =
+                effective === 'POOR' || effective === 'RECONNECTING'
+                  ? VideoQuality.LOW
+                  : effective === 'MODERATE'
+                  ? VideoQuality.MEDIUM
+                  : VideoQuality.HIGH;
+              try {
+                room.remoteParticipants.forEach((rp) => {
+                  rp.videoTrackPublications.forEach((pub) => {
+                    if (pub.isSubscribed && typeof pub.setVideoQuality === 'function') {
+                      pub.setVideoQuality(targetLayer);
+                    }
+                  });
+                });
+              } catch {}
+            }
           });
           room.on(RoomEvent.Reconnecting, () => {
             if (isStale()) return;
@@ -1822,7 +1904,13 @@ export function useLiveMedia(options: UseLiveMediaOptions): UseLiveMediaReturn {
             }
           });
 
-          await room.connect(tokenData.livekitUrl, tokenData.token);
+          await room.connect(tokenData.livekitUrl, tokenData.token, {
+            rtcConfig: {
+              bundlePolicy: 'max-bundle',
+              rtcpMuxPolicy: 'require',
+              iceCandidatePoolSize: 10,
+            },
+          });
           if (isStale()) {
             room.removeAllListeners();
             void room.disconnect();

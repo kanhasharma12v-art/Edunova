@@ -10,9 +10,18 @@ import {
   CheckCircle2,
   Sparkles,
   AlertCircle,
+  Library,
+  BookmarkPlus,
 } from 'lucide-react';
 import { Quiz, QuizQuestion } from '../types';
 import { SUBJECTS } from '../lib/constants';
+import { useAuth } from '../context/AuthContext';
+import {
+  deleteFromQuestionBank,
+  fetchQuestionBank,
+  saveToQuestionBank,
+  type QuestionBankItem,
+} from '../lib/instituteOpsClient';
 
 interface CreateCustomTestModalProps {
   isOpen: boolean;
@@ -121,15 +130,27 @@ export const CreateCustomTestModal: React.FC<CreateCustomTestModalProps> = ({
   defaultClassLevel,
   createdBy,
 }) => {
-  const [mode, setMode] = useState<'builder' | 'bulk'>('builder');
+  const { sessionToken } = useAuth();
+  const [mode, setMode] = useState<'builder' | 'bulk' | 'bank'>('builder');
   const [title, setTitle] = useState('');
   const [subject, setSubject] = useState(defaultSubject || SUBJECTS[0].name);
   const [chapter, setChapter] = useState(defaultChapter || '');
   const [classLevel, setClassLevel] = useState(defaultClassLevel || 'Class 11');
   const [durationMinutes, setDurationMinutes] = useState(15);
+  const [availableFrom, setAvailableFrom] = useState('');
+  const [availableUntil, setAvailableUntil] = useState('');
+  const [maxAttempts, setMaxAttempts] = useState<number>(0); // 0 = unlimited
+  const [positiveMarks, setPositiveMarks] = useState<number>(1);
+  const [negativeMarks, setNegativeMarks] = useState<number>(0);
+  const [gradingLabel, setGradingLabel] = useState('');
+  const [passingPercentage, setPassingPercentage] = useState<number>(60);
+  const [shuffleOptions, setShuffleOptions] = useState<boolean>(true);
+  const [antiCheatTabWarnings, setAntiCheatTabWarnings] = useState<boolean>(true);
   const [description, setDescription] = useState('');
   const [questions, setQuestions] = useState<QuizQuestion[]>([createBlankQuestion()]);
   const [bulkText, setBulkText] = useState('');
+  const [bankItems, setBankItems] = useState<QuestionBankItem[]>([]);
+  const [loadingBank, setLoadingBank] = useState(false);
 
   const [attachmentUrl, setAttachmentUrl] = useState('');
   const [attachmentName, setAttachmentName] = useState('');
@@ -138,6 +159,14 @@ export const CreateCustomTestModal: React.FC<CreateCustomTestModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [bulkNotice, setBulkNotice] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (!isOpen || mode !== 'bank') return;
+    setLoadingBank(true);
+    void fetchQuestionBank(sessionToken)
+      .then((items) => setBankItems(items))
+      .finally(() => setLoadingBank(false));
+  }, [isOpen, mode, sessionToken]);
 
   if (!isOpen) return null;
 
@@ -241,6 +270,12 @@ export const CreateCustomTestModal: React.FC<CreateCustomTestModalProps> = ({
 
     setSaving(true);
     try {
+      if (availableFrom && availableUntil && new Date(availableUntil).getTime() <= new Date(availableFrom).getTime()) {
+        setSaving(false);
+        setError('Test close time must be after the open time.');
+        return;
+      }
+
       await onSaveQuiz({
         title: title.trim(),
         subject: subject.trim() || SUBJECTS[0].name,
@@ -250,6 +285,15 @@ export const CreateCustomTestModal: React.FC<CreateCustomTestModalProps> = ({
         category: defaultCategory,
         classLevel,
         durationMinutes: Math.max(1, Number(durationMinutes) || 15),
+        availableFrom: availableFrom ? new Date(availableFrom).toISOString() : undefined,
+        availableUntil: availableUntil ? new Date(availableUntil).toISOString() : undefined,
+        maxAttempts: maxAttempts > 0 ? maxAttempts : undefined,
+        positiveMarks: Math.max(0.25, Number(positiveMarks) || 1),
+        negativeMarks: Math.max(0, Number(negativeMarks) || 0),
+        gradingLabel: gradingLabel.trim() || undefined,
+        passingPercentage: Math.max(10, Math.min(100, Math.round(Number(passingPercentage) || 60))),
+        shuffleOptions,
+        antiCheatTabWarnings,
         description: description.trim() || undefined,
         source: 'teacher',
         createdBy: createdBy || 'Faculty',
@@ -262,6 +306,13 @@ export const CreateCustomTestModal: React.FC<CreateCustomTestModalProps> = ({
       setTitle('');
       setChapter('');
       setDescription('');
+      setAvailableFrom('');
+      setAvailableUntil('');
+      setMaxAttempts(0);
+      setPositiveMarks(1);
+      setNegativeMarks(0);
+      setGradingLabel('');
+      setPassingPercentage(60);
       setQuestions([createBlankQuestion()]);
       setBulkText('');
       setAttachmentUrl('');
@@ -372,6 +423,22 @@ export const CreateCustomTestModal: React.FC<CreateCustomTestModalProps> = ({
                 onChange={(e) => setDurationMinutes(Number(e.target.value))}
                 className="w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-xs font-bold text-slate-900 dark:text-white tabular-nums"
               />
+              <div className="flex flex-wrap gap-1 mt-1.5">
+                {[5, 10, 15, 30, 45, 60].map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setDurationMinutes(m)}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-colors cursor-pointer ${
+                      Number(durationMinutes) === m
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50'
+                    }`}
+                  >
+                    {m}m
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="sm:col-span-2">
@@ -385,6 +452,160 @@ export const CreateCustomTestModal: React.FC<CreateCustomTestModalProps> = ({
                 placeholder="e.g. Attempt all questions. No negative marking."
                 className="w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-xs text-slate-900 dark:text-white"
               />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                Window Opens (Optional)
+              </label>
+              <input
+                type="datetime-local"
+                value={availableFrom}
+                onChange={(e) => setAvailableFrom(e.target.value)}
+                className="w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 text-xs text-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                Window Closes (Optional)
+              </label>
+              <input
+                type="datetime-local"
+                value={availableUntil}
+                onChange={(e) => setAvailableUntil(e.target.value)}
+                className="w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 text-xs text-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
+                Student Attempt Limit
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { value: 0, label: 'Unlimited' },
+                  { value: 1, label: '1 Attempt' },
+                  { value: 2, label: '2 Attempts' },
+                  { value: 3, label: '3 Attempts' },
+                  { value: 5, label: '5 Attempts' },
+                ].map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setMaxAttempts(opt.value)}
+                    className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer border ${
+                      maxAttempts === opt.value
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Marking Scheme & Custom Grading */}
+            <div className="sm:col-span-2 p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                  Marking Scheme &amp; Grading
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: '+1 / 0 Standard', pos: 1, neg: 0, pass: 60 },
+                    { label: '+4 / -1 JEE/NEET', pos: 4, neg: 1, pass: 50 },
+                    { label: '+4 / 0 No Neg', pos: 4, neg: 0, pass: 60 },
+                  ].map((preset) => {
+                    const active = positiveMarks === preset.pos && negativeMarks === preset.neg;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          setPositiveMarks(preset.pos);
+                          setNegativeMarks(preset.neg);
+                          setPassingPercentage(preset.pass);
+                          setGradingLabel(preset.label);
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-bold cursor-pointer border transition ${
+                          active
+                            ? 'bg-violet-600 text-white border-violet-600'
+                            : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div>
+                  <label className="block text-[10px] font-semibold text-slate-500 mb-1">Correct (+)</label>
+                  <input
+                    type="number"
+                    min={0.25}
+                    step={0.25}
+                    value={positiveMarks}
+                    onChange={(e) => setPositiveMarks(Math.max(0.25, Number(e.target.value) || 1))}
+                    className="w-full h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs font-bold tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-slate-500 mb-1">Wrong (−)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={0.25}
+                    value={negativeMarks}
+                    onChange={(e) => setNegativeMarks(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs font-bold tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-slate-500 mb-1">Pass %</label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={100}
+                    value={passingPercentage}
+                    onChange={(e) => setPassingPercentage(Math.max(10, Math.min(100, Number(e.target.value) || 60)))}
+                    className="w-full h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs font-bold tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-slate-500 mb-1">Scale Label</label>
+                  <input
+                    type="text"
+                    value={gradingLabel}
+                    onChange={(e) => setGradingLabel(e.target.value)}
+                    placeholder="e.g. NEET Pattern"
+                    className="w-full h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs"
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-4 pt-1 border-t border-slate-200/70 dark:border-slate-700/70">
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={shuffleOptions}
+                    onChange={(e) => setShuffleOptions(e.target.checked)}
+                    className="rounded"
+                  />
+                  Shuffle options per student
+                </label>
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={antiCheatTabWarnings}
+                    onChange={(e) => setAntiCheatTabWarnings(e.target.checked)}
+                    className="rounded"
+                  />
+                  Warn on tab switch during exam
+                </label>
+              </div>
             </div>
           </div>
 
@@ -456,6 +677,18 @@ export const CreateCustomTestModal: React.FC<CreateCustomTestModalProps> = ({
               <Sparkles className="w-3.5 h-3.5" />
               <span>Quick Bulk Import</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setMode('bank')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition inline-flex items-center gap-1 ${
+                mode === 'bank'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Library className="w-3.5 h-3.5" />
+              <span>Question Bank</span>
+            </button>
           </div>
 
           {bulkNotice && (
@@ -465,7 +698,76 @@ export const CreateCustomTestModal: React.FC<CreateCustomTestModalProps> = ({
             </div>
           )}
 
-          {mode === 'bulk' ? (
+          {mode === 'bank' ? (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Import saved MCQs into this test with one tap.
+                </p>
+                <span className="text-[11px] font-bold text-slate-500 tabular-nums">
+                  {bankItems.length} saved
+                </span>
+              </div>
+              {loadingBank ? (
+                <p className="text-xs text-slate-500 py-4 text-center">Loading Question Bank...</p>
+              ) : bankItems.length === 0 ? (
+                <p className="text-xs text-slate-500 py-6 text-center rounded-2xl border border-dashed border-slate-300 dark:border-slate-700">
+                  No saved questions yet. In Question Builder, click &ldquo;Save to Bank&rdquo; on any question to reuse it later.
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {bankItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-start justify-between gap-2.5"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="text-[10px] font-bold uppercase tracking-wide text-indigo-600 dark:text-indigo-400">
+                          {item.subject} · {item.chapter} · {item.difficulty}
+                        </p>
+                        <p className="text-xs font-semibold text-slate-900 dark:text-white line-clamp-2">
+                          {item.question}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuestions((prev) => [
+                              ...prev.filter((q) => q.question.trim().length > 0),
+                              {
+                                question: item.question,
+                                options: item.options,
+                                correctOption: item.correctOption,
+                                explanation: item.explanation,
+                                section: item.section,
+                              },
+                            ]);
+                            setBulkNotice('Question imported from Question Bank!');
+                          }}
+                          className="h-7 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold cursor-pointer"
+                        >
+                          Add
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void deleteFromQuestionBank(item.id, sessionToken).then((ok) => {
+                              if (ok) setBankItems((prev) => prev.filter((b) => b.id !== item.id));
+                            })
+                          }
+                          className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                          title="Delete from bank"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : mode === 'bulk' ? (
             <div className="space-y-3">
               <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                 Paste questions in plain text (blank line between questions) or as a JSON array:
@@ -492,19 +794,57 @@ export const CreateCustomTestModal: React.FC<CreateCustomTestModalProps> = ({
                   key={qIdx}
                   className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/80 space-y-3"
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-extrabold text-indigo-600 dark:text-indigo-400">
                       Question {qIdx + 1}
                     </span>
-                    {questions.length > 1 && (
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={q.section || ''}
+                        onChange={(e) => updateQuestion(qIdx, { section: e.target.value })}
+                        placeholder="Section (e.g. Physics)"
+                        className="h-7 w-32 sm:w-40 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-[11px] text-slate-700 dark:text-slate-200"
+                      />
                       <button
                         type="button"
-                        onClick={() => setQuestions((prev) => prev.filter((_, i) => i !== qIdx))}
-                        className="text-xs text-slate-400 hover:text-rose-600 inline-flex items-center gap-1 cursor-pointer"
+                        onClick={async () => {
+                          if (!q.question.trim() || q.options.filter(Boolean).length < 2) {
+                            setError('Fill in the question and at least 2 options before saving to bank.');
+                            return;
+                          }
+                          const saved = await saveToQuestionBank(
+                            {
+                              subject: subject.trim() || 'General',
+                              chapter: chapter.trim() || 'General',
+                              section: q.section?.trim() || undefined,
+                              difficulty: 'Medium',
+                              question: q.question.trim(),
+                              options: q.options,
+                              correctOption: q.correctOption,
+                              explanation: q.explanation,
+                            },
+                            sessionToken
+                          );
+                          if (saved) {
+                            setBulkNotice(`Saved Q${qIdx + 1} to Question Bank.`);
+                          }
+                        }}
+                        className="h-7 px-2 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                        title="Save question for reuse in other tests"
                       >
-                        <Trash2 className="w-3.5 h-3.5" /> Remove
+                        <BookmarkPlus className="w-3 h-3" /> Save to Bank
                       </button>
-                    )}
+                      {questions.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setQuestions((prev) => prev.filter((_, i) => i !== qIdx))}
+                          className="text-xs text-slate-400 hover:text-rose-600 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" /> Remove
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <textarea

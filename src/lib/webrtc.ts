@@ -14,8 +14,6 @@ export type LiveSignalType =
   | 'stream_state'
   | 'reaction'
   | 'remove_participant'
-  | 'hand_raise'
-  | 'hand_response'
   | 'question_presented'
   | 'question_created'
   | 'question_updated'
